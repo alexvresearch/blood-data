@@ -9,7 +9,7 @@ recorded from the original.
 | [`arr`](blood-array) | NumPy 2.5.5, core only | 15,810 of 15,810 |
 | [`df`](blood-frame) | pandas 3.1.2 | 51,474 of 51,474 |
 | [`learn`](blood-learn) | scikit-learn 1.10.0 | 8,918 of 8,918 |
-| [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,875 of 4,875, in single and in double precision |
+| [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,889 of 4,889, in single and in double precision |
 
 The ports are unofficial and unfinished; [how much is there](#how-much-is-there) counts what is
 missing. Blood itself is pre-alpha.
@@ -154,12 +154,12 @@ that is not there yet. A name that counts can still lack some of its options.
 | pandas `Series.dt` | 32 of 42 |
 | scikit-learn estimators | 144 of 207 |
 | `sklearn.metrics` | 74 of 79 |
-| `torch.nn` layers | 98 of 118 |
+| `torch.nn` layers | 101 of 118 |
 | `torch.nn.functional` | 86 of 101 |
 | `torch.optim` | 14 of 15 |
-| `torch.optim.lr_scheduler` | 13 of 15 |
+| `torch.optim.lr_scheduler` | 15 of 15 |
 | `torch.nn.init` | 14 of 14 |
-| `torch.Tensor` methods | 233 of 424 |
+| `torch.Tensor` methods | 261 of 424 |
 
 Some of what is missing makes no sense in Blood, such as plotting, pickling, printing options and
 aliases. The larger gaps:

@@ -1,0 +1,231 @@
+// Made by scripts/double.py from blood-torch/extras.blood; change that file instead.
+/// Additional `torch.nn` layers, `lr_scheduler` classes and `torch64.Tensor` helpers.
+namespace torch64
+
+// --- Layers ---
+
+/// `nn.Identity`: returns its input unchanged.
+@derive(Copy)
+pub struct Identity {}
+pub fn Identity.forward(_l: Identity, _g: Graph, x: Tensor) -> Tensor { x }
+
+/// `nn.TransformerEncoder`: stacks `num_layers` of `TransformerEncoderLayer` with an optional final norm.
+pub struct TransformerEncoder { pub layers: Vec<TransformerEncoderLayer>, pub norm: Option<LayerNorm> }
+pub fn TransformerEncoder.new(
+    mut g: Graph, name: str, d_model: u64, nhead: u64, num_layers: u64,
+    o: TransformerOptions = TransformerOptions {}, with_norm: bool = false,
+) -> TransformerEncoder fails { Error } {
+    let layers: Vec<TransformerEncoderLayer> = []
+    for i in 0..num_layers { layers.push(TransformerEncoderLayer.new(mut g, "$name.layers.$i", d_model, nhead, o)?) }
+    let norm: Option<LayerNorm> = if with_norm { Option.Some(LayerNorm.new(mut g, "$name.norm", [d_model], o.layer_norm_eps)?) } else { Option.None }
+    TransformerEncoder { layers: move layers, norm: move norm }
+}
+pub fn TransformerEncoder.forward(l: TransformerEncoder, mut g: Graph, src: Tensor, how: Looking = Looking {}) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let x = src
+    for layer in l.layers { x = layer.forward(mut g, x, how)? }
+    if l.norm is .Some(n) { n.forward(mut g, x)? } else { x }
+}
+
+/// `nn.TransformerDecoder`: stacks `num_layers` of `TransformerDecoderLayer` with an optional final norm.
+pub struct TransformerDecoder { pub layers: Vec<TransformerDecoderLayer>, pub norm: Option<LayerNorm> }
+pub fn TransformerDecoder.new(
+    mut g: Graph, name: str, d_model: u64, nhead: u64, num_layers: u64,
+    o: TransformerOptions = TransformerOptions {}, with_norm: bool = false,
+) -> TransformerDecoder fails { Error } {
+    let layers: Vec<TransformerDecoderLayer> = []
+    for i in 0..num_layers { layers.push(TransformerDecoderLayer.new(mut g, "$name.layers.$i", d_model, nhead, o)?) }
+    let norm: Option<LayerNorm> = if with_norm { Option.Some(LayerNorm.new(mut g, "$name.norm", [d_model], o.layer_norm_eps)?) } else { Option.None }
+    TransformerDecoder { layers: move layers, norm: move norm }
+}
+pub fn TransformerDecoder.forward(
+    l: TransformerDecoder, mut g: Graph, tgt: Tensor, memory: Tensor,
+    how: Looking = Looking {}, memory_how: Looking = Looking {},
+) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let x = tgt
+    for layer in l.layers { x = layer.forward(mut g, x, memory, how, memory_how)? }
+    if l.norm is .Some(n) { n.forward(mut g, x)? } else { x }
+}
+
+// --- Learning rate schedulers ---
+
+/// `LambdaLR`: sets the learning rate to `base * lr_lambda(step)`.
+pub struct LambdaLR { pub base: f64, pub t: u64 }
+pub fn LambdaLR.new(mut o: Optimizer, lr_lambda: u64 -> f64) -> LambdaLR {
+    let base = o.lr
+    o.lr = base * lr_lambda(0)
+    LambdaLR { base, t: 0 }
+}
+pub fn LambdaLR.step(mut s: LambdaLR, mut o: Optimizer, lr_lambda: u64 -> f64) {
+    s.t = s.t + 1
+    o.lr = s.base * lr_lambda(s.t)
+}
+
+/// `MultiplicativeLR`: multiplies the current learning rate by `lr_lambda(step)` at every step.
+pub struct MultiplicativeLR { pub t: u64 }
+pub fn MultiplicativeLR.new() -> MultiplicativeLR { MultiplicativeLR { t: 0 } }
+pub fn MultiplicativeLR.step(mut s: MultiplicativeLR, mut o: Optimizer, lr_lambda: u64 -> f64) {
+    s.t = s.t + 1
+    o.lr = o.lr * lr_lambda(s.t)
+}
+
+// --- Tensor metadata & factory helpers ---
+
+pub fn Graph.dim(g: Graph, x: Tensor) -> u64 fails { Error } { g.shape(x)?.len() }
+pub fn Graph.ndimension(g: Graph, x: Tensor) -> u64 fails { Error } { g.shape(x)?.len() }
+pub fn Graph.size(g: Graph, x: Tensor, axis: i64) -> u64 fails { Error } {
+    let dims = g.shape(x)?
+    let d = dims.len().to_i64()
+    let a = if axis < 0 { axis + d } else { axis }
+    if a < 0 || a >= d { fail Error.BadArgument { name: "dim" } }
+    dims[a.to_u64()]
+}
+pub fn Graph.is_same_size(g: Graph, a: Tensor, b: Tensor) -> bool fails { Error } {
+    g.shape(a)? == g.shape(b)?
+}
+pub fn Graph.is_nonzero(g: Graph, x: Tensor) -> bool fails { Error } {
+    if g.numel(x)? != 1 { fail Error.BadArgument { name: "x" } }
+    g.item(x)? != 0.0
+}
+pub fn Graph.new_empty(mut g: Graph, shape: [u64]) -> Tensor { g.zeros(shape) }
+pub fn Graph.new_zeros(mut g: Graph, shape: [u64]) -> Tensor { g.zeros(shape) }
+pub fn Graph.new_ones(mut g: Graph, shape: [u64]) -> Tensor { g.ones(shape) }
+pub fn Graph.new_full(mut g: Graph, shape: [u64], value: f64) -> Tensor { g.full(shape, value) }
+
+// --- Differentiable shape & product helpers ---
+
+/// `true_divide`: floating-point elementwise division (alias of `div`).
+pub fn Graph.true_divide(mut g: Graph, a: Tensor, b: Tensor) -> Tensor fails { Error } { g.div(a, b)? }
+
+/// `fliplr`: reverses elements along axis 1 (columns). Requires rank >= 2.
+pub fn Graph.fliplr(mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    if g.shape(x)?.len() < 2 { fail Error.BadArgument { name: "x" } }
+    g.flip(x, [1])?
+}
+
+/// `flipud`: reverses elements along axis 0 (rows). Requires rank >= 1.
+pub fn Graph.flipud(mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    if g.shape(x)?.is_empty() { fail Error.BadArgument { name: "x" } }
+    g.flip(x, [0])?
+}
+
+/// `hsplit`: splits along axis 0 for 1-D tensors or axis 1 for >= 2-D tensors.
+pub fn Graph.hsplit(mut g: Graph, x: Tensor, parts: u64) -> Vec<Tensor> fails { Error } {
+    let rank = g.shape(x)?.len()
+    if rank == 0 { fail Error.BadArgument { name: "x" } }
+    let axis: i64 = if rank == 1 { 0 } else { 1 }
+    let len = g.shape(x)?[axis.to_u64()]
+    if parts == 0 || len % parts != 0 { fail Error.BadArgument { name: "parts" } }
+    g.split(x, len / parts, axis)?
+}
+
+/// `vsplit`: splits along axis 0. Requires rank >= 2.
+pub fn Graph.vsplit(mut g: Graph, x: Tensor, parts: u64) -> Vec<Tensor> fails { Error } {
+    let dims = g.shape(x)?
+    if dims.len() < 2 { fail Error.BadArgument { name: "x" } }
+    if parts == 0 || dims[0] % parts != 0 { fail Error.BadArgument { name: "parts" } }
+    g.split(x, dims[0] / parts, 0)?
+}
+
+/// `dsplit`: splits along axis 2. Requires rank >= 3.
+pub fn Graph.dsplit(mut g: Graph, x: Tensor, parts: u64) -> Vec<Tensor> fails { Error } {
+    let dims = g.shape(x)?
+    if dims.len() < 3 { fail Error.BadArgument { name: "x" } }
+    if parts == 0 || dims[2] % parts != 0 { fail Error.BadArgument { name: "parts" } }
+    g.split(x, dims[2] / parts, 2)?
+}
+
+/// `diagflat`: flattens `x` and builds a 2-D diagonal matrix with the given `offset`.
+pub fn Graph.diagflat(mut g: Graph, x: Tensor, offset: i64 = 0) -> Tensor fails { Error } {
+    let flat = g.flatten(x)?
+    g.diag(flat, offset)?
+}
+
+/// `vdot`: dot product of two 1-D tensors.
+pub fn Graph.vdot(mut g: Graph, a: Tensor, b: Tensor) -> Tensor fails { Error } { g.dot(a, b)? }
+
+/// `inner`: inner product over the last dimension of `a` and `b`.
+pub fn Graph.inner(mut g: Graph, a: Tensor, b: Tensor) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let da = g.shape(a)?.to_vec()
+    let db = g.shape(b)?.to_vec()
+    if da.is_empty() && db.is_empty() { return g.mul(a, b)? }
+    if da.is_empty() || db.is_empty() { return g.mul(a, b)? }
+    let k = da[da.len() - 1]
+    if k != db[db.len() - 1] { fail Error.Shape { left: da, right: db } }
+    if da.len() == 1 && db.len() == 1 { return g.dot(a, b)? }
+    let m = g.numel(a)? / k
+    let n = g.numel(b)? / k
+    let a2 = g.reshape(a, [m.to_i64(), k.to_i64()])?
+    let b2 = g.reshape(b, [n.to_i64(), k.to_i64()])?
+    let bt = g.transpose(b2, 0, 1)?
+    let out = g.matmul(a2, bt)?
+    let shape: Vec<i64> = []
+    for i in 0..da.len() - 1 { shape.push(da[i].to_i64()) }
+    for j in 0..db.len() - 1 { shape.push(db[j].to_i64()) }
+    if shape.is_empty() { g.reshape(out, [])? } else { g.reshape(out, shape)? }
+}
+
+/// `aminmax`: global minimum and maximum values of `x`.
+pub fn Graph.aminmax(mut g: Graph, x: Tensor) -> (Tensor, Tensor) fails { Error } {
+    (g.amin(x)?, g.amax(x)?)
+}
+
+/// `fill_diagonal`: returns a copy of `x` with its main diagonal replaced by `value`.
+pub fn Graph.fill_diagonal(mut g: Graph, x: Tensor, value: f64) -> Tensor fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() < 2 { fail Error.BadArgument { name: "x" } }
+    let same = dims[0]
+    let vals = g.values(x)?.to_vec()
+    let s = dims.len()
+    let strides: Vec<u64> = [1u64 for _ in 0..s]
+    let i = s - 1
+    while i > 0 { strides[i - 1] = strides[i] * dims[i]; i = i - 1 }
+    let diag_step: u64 = 0
+    for d in 0..s { same = std.num.min(same, dims[d]); diag_step = diag_step + strides[d] }
+    let fill_v = real(value)
+    for k in 0..same { vals[k * diag_step] = fill_v }
+    g.tensor(vals, dims)?
+}
+
+// --- Logical and floating-point predicates ---
+
+pub fn Graph.logical_and(g: Graph, a: Tensor, b: Tensor) -> Vec<bool> fails { Error } {
+    let va = g.values(a)?
+    let vb = g.values(b)?
+    if g.shape(a)? != g.shape(b)? { fail Error.Shape { left: g.shape(a)?.to_vec(), right: g.shape(b)?.to_vec() } }
+    [va[i] != 0.0 && vb[i] != 0.0 for i in 0..va.len()]
+}
+pub fn Graph.logical_or(g: Graph, a: Tensor, b: Tensor) -> Vec<bool> fails { Error } {
+    let va = g.values(a)?
+    let vb = g.values(b)?
+    if g.shape(a)? != g.shape(b)? { fail Error.Shape { left: g.shape(a)?.to_vec(), right: g.shape(b)?.to_vec() } }
+    [va[i] != 0.0 || vb[i] != 0.0 for i in 0..va.len()]
+}
+pub fn Graph.logical_xor(g: Graph, a: Tensor, b: Tensor) -> Vec<bool> fails { Error } {
+    let va = g.values(a)?
+    let vb = g.values(b)?
+    if g.shape(a)? != g.shape(b)? { fail Error.Shape { left: g.shape(a)?.to_vec(), right: g.shape(b)?.to_vec() } }
+    [(va[i] != 0.0) != (vb[i] != 0.0) for i in 0..va.len()]
+}
+pub fn Graph.logical_not(g: Graph, x: Tensor) -> Vec<bool> fails { Error } {
+    [v == 0.0 for v in g.values(x)?]
+}
+pub fn Graph.signbit(g: Graph, x: Tensor) -> Vec<bool> fails { Error } {
+    [wide(v).to_bits() >> 63 == 1 for v in g.values(x)?]
+}
+pub fn Graph.isposinf(g: Graph, x: Tensor) -> Vec<bool> fails { Error } {
+    [wide(v) == std.f64.INFINITY for v in g.values(x)?]
+}
+pub fn Graph.isneginf(g: Graph, x: Tensor) -> Vec<bool> fails { Error } {
+    [wide(v) == -std.f64.INFINITY for v in g.values(x)?]
+}
+
+/// `unique_consecutive`: collapses consecutive equal elements of flattened `x`.
+pub fn Graph.unique_consecutive(mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    let vals = g.values(x)?
+    let out: Vec<f64> = []
+    for i in 0..vals.len() {
+        if i == 0 || vals[i] != vals[i - 1] { out.push(vals[i]) }
+    }
+    let n = out.len()
+    g.tensor(out, [n])?
+}

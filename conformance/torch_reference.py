@@ -746,4 +746,18 @@ for k in range(6):
     plain("clip_value", [0.7], [x], clipv)
 
 if __name__ == "__main__":
+    # --- Additional ops checked with gradients ---
+    for s in ([2, 3], [3, 4]):
+        a = x_(s, 2)
+        b = x_([s[0] + 1, s[1]], 2)
+        case("fliplr", [], [a], lambda x: torch.fliplr(x))
+        case("flipud", [], [a], lambda x: torch.flipud(x))
+        case("diagflat", [0], [a], lambda x: torch.diagflat(x, 0))
+        case("diagflat", [1], [a], lambda x: torch.diagflat(x, 1))
+        case("inner", [], [a, b], lambda x, y: torch.inner(x, y))
+        case("true_divide", [], [a, a.abs() + 0.5], lambda x, y: torch.true_divide(x, y))
+    u = x_([5], 2)
+    v = x_([5], 2)
+    case("vdot", [], [u, v], lambda x, y: torch.vdot(x, y))
+    case("inner", [], [u, v], lambda x, y: torch.inner(x, y))
     print("\n".join(OUT))
