@@ -17,9 +17,9 @@ missing. Blood itself is pre-alpha.
 ## Install
 
 ```sh
-blood pkg add github:alexvresearch/blood-data --path blood-array --name nd
-blood pkg add github:alexvresearch/blood-data --path blood-frame --name df
-blood pkg add github:alexvresearch/blood-data --path blood-learn --name learn
+blood pkg add github:alexvresearch/blood-data --branch main --path blood-array --name nd
+blood pkg add github:alexvresearch/blood-data --branch main --path blood-frame --name df
+blood pkg add github:alexvresearch/blood-data --branch main --path blood-learn --name learn
 ```
 
 `df` uses `nd`, and `learn` uses both.
