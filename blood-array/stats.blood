@@ -1,6 +1,6 @@
 /// Reductions and statistics, named as in NumPy. Whole-array forms return a number; the
 /// `_axis` forms drop one axis, which may be negative. Averages are always `f64`.
-namespace nd
+namespace arr
 
 priv fn sum_float<T: Elem + std.Copy>(xs: [T]) -> f64 {
     let a: f64 = 0.0

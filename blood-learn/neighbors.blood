@@ -13,7 +13,7 @@ priv fn distance(a: [f64], b: [f64], m: Metric) -> f64 {
     }
 }
 /// Distance from every row of `a` to every row of `b`.
-pub fn pairwise_distances(a: nd.Array<f64>, b: nd.Array<f64>, metric: Metric = .Euclidean) -> nd.Array<f64> fails { Error } {
+pub fn pairwise_distances(a: arr.Array<f64>, b: arr.Array<f64>, metric: Metric = .Euclidean) -> arr.Array<f64> fails { Error } {
     let (n, cols) = table(a)?
     let (m, _) = table_like(b, cols)?
     let out: Vec<f64> = Vec.with_capacity<f64>(n * m)
@@ -45,16 +45,16 @@ priv fn pull_of(d: f64, near: [(f64, u64)], w: Weights, metric: Metric) -> f64 {
     1.0 / (if metric == .Euclidean { d.sqrt() } else { d })
 }
 /// The training rows, for looking up neighbours.
-pub struct Neighbors { priv x: nd.Array<f64>, priv k: u64, priv metric: Metric, priv weights: Weights }
-priv fn neighbors(x: nd.Array<f64>, k: u64, metric: Metric, weights: Weights) -> Neighbors fails { Error } {
+pub struct Neighbors { priv x: arr.Array<f64>, priv k: u64, priv metric: Metric, priv weights: Weights }
+priv fn neighbors(x: arr.Array<f64>, k: u64, metric: Metric, weights: Weights) -> Neighbors fails { Error } {
     let (rows, _) = table(x)?
     need(k > 0 && k <= rows, "n_neighbors")?
     if metric is .Minkowski(p) { need(p >= 1.0, "metric")? }
     Neighbors { x: x.clone(), k, metric, weights }
 }
-pub fn nearest_neighbors(x: nd.Array<f64>, n_neighbors: u64 = 5, metric: Metric = .Euclidean) -> Neighbors fails { Error } { neighbors(x, n_neighbors, metric, .Uniform)? }
+pub fn nearest_neighbors(x: arr.Array<f64>, n_neighbors: u64 = 5, metric: Metric = .Euclidean) -> Neighbors fails { Error } { neighbors(x, n_neighbors, metric, .Uniform)? }
 /// Distances to and numbers of the closest training rows, nearest first.
-pub fn Neighbors.kneighbors(m: Neighbors, x: nd.Array<f64>) -> (nd.Array<f64>, Vec<u64>) fails { Error } {
+pub fn Neighbors.kneighbors(m: Neighbors, x: arr.Array<f64>) -> (arr.Array<f64>, Vec<u64>) fails { Error } {
     let (rows, cols) = table_like(x, m.x.shape()[1])?
     let far: Vec<f64> = []
     let which: Vec<u64> = []
@@ -67,19 +67,19 @@ pub struct KNeighborsClassifier { pub n_neighbors: u64 = 5, pub weights: Weights
 pub struct KNeighborsRegressor { pub n_neighbors: u64 = 5, pub weights: Weights = .Uniform, pub metric: Metric = .Euclidean }
 pub struct KnnClassifier { pub classes: Vec<i64>, priv near: Neighbors, priv codes: Vec<u64> }
 pub struct KnnRegressor { priv near: Neighbors, priv y: Vec<f64> }
-pub fn KNeighborsClassifier.fit(o: KNeighborsClassifier, x: nd.Array<f64>, y: [i64]) -> KnnClassifier fails { Error } {
+pub fn KNeighborsClassifier.fit(o: KNeighborsClassifier, x: arr.Array<f64>, y: [i64]) -> KnnClassifier fails { Error } {
     let near = neighbors(x, o.n_neighbors, o.metric, o.weights)?
     same_len(x.shape()[0], y.len())?
     let (classes, codes) = classes_of(y)
     KnnClassifier { classes: move classes, near: move near, codes: move codes }
 }
-pub fn KNeighborsRegressor.fit(o: KNeighborsRegressor, x: nd.Array<f64>, y: [f64]) -> KnnRegressor fails { Error } {
+pub fn KNeighborsRegressor.fit(o: KNeighborsRegressor, x: arr.Array<f64>, y: [f64]) -> KnnRegressor fails { Error } {
     let near = neighbors(x, o.n_neighbors, o.metric, o.weights)?
     same_len(x.shape()[0], y.len())?
     all_finite(y)?
     KnnRegressor { near: move near, y: y.to_vec() }
 }
-pub fn KnnClassifier.predict_proba(m: KnnClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn KnnClassifier.predict_proba(m: KnnClassifier, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.near.x.shape()[1])?
     let k = m.classes.len()
     let out: Vec<f64> = []
@@ -92,8 +92,8 @@ pub fn KnnClassifier.predict_proba(m: KnnClassifier, x: nd.Array<f64>) -> nd.Arr
     grid(move out, rows, k)?
 }
 /// The label with the most votes; the smaller label wins ties.
-pub fn KnnClassifier.predict(m: KnnClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
-pub fn KnnRegressor.predict(m: KnnRegressor, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+pub fn KnnClassifier.predict(m: KnnClassifier, x: arr.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn KnnRegressor.predict(m: KnnRegressor, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.near.x.shape()[1])?
     let out: Vec<f64> = []
     for i in 0..rows {
@@ -106,21 +106,21 @@ pub fn KnnRegressor.predict(m: KnnRegressor, x: nd.Array<f64>) -> Vec<f64> fails
     move out
 }
 /// Gives each row the label of the closest class mean.
-pub struct NearestCentroid { pub classes: Vec<i64>, pub centroids: nd.Array<f64> }
-pub fn fit_nearest_centroid(x: nd.Array<f64>, y: [i64]) -> NearestCentroid fails { Error } {
+pub struct NearestCentroid { pub classes: Vec<i64>, pub centroids: arr.Array<f64> }
+pub fn fit_nearest_centroid(x: arr.Array<f64>, y: [i64]) -> NearestCentroid fails { Error } {
     let (rows, cols) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = classes.len()
     let (c, _) = centres(x.values(), cols, codes, k)
     NearestCentroid { classes: move classes, centroids: grid(move c, k, cols)? }
 }
-pub fn NearestCentroid.predict(m: NearestCentroid, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn NearestCentroid.predict(m: NearestCentroid, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
     let (rows, cols) = table_like(x, m.centroids.shape()[1])?
     [m.classes[closest(m.centroids.values(), cols, x.values()[i * cols..i * cols + cols], 1, .Euclidean)[0].1] for i in 0..rows]
 }
 /// How much emptier the space around each row is than around its neighbours, as a negative
 /// number: near -1 is ordinary, and far below it an outlier.
-pub fn local_outlier_factor(x: nd.Array<f64>, n_neighbors: u64 = 20) -> Vec<f64> fails { Error } {
+pub fn local_outlier_factor(x: arr.Array<f64>, n_neighbors: u64 = 20) -> Vec<f64> fails { Error } {
     let (rows, cols) = table(x)?
     need(n_neighbors > 0 && n_neighbors < rows, "n_neighbors")?
     let v = x.values()
@@ -134,7 +134,7 @@ pub fn local_outlier_factor(x: nd.Array<f64>, n_neighbors: u64 = 20) -> Vec<f64>
     [-mean_of(nums([dense[p.1] / dense[i] for p in near[i]])) for i in 0..rows]
 }
 /// Logarithm of a smooth density built from a Gaussian bump on every row of `x`.
-pub fn kernel_density(x: nd.Array<f64>, points: nd.Array<f64>, bandwidth: f64 = 1.0) -> Vec<f64> fails { Error } {
+pub fn kernel_density(x: arr.Array<f64>, points: arr.Array<f64>, bandwidth: f64 = 1.0) -> Vec<f64> fails { Error } {
     need(bandwidth > 0.0, "bandwidth")?
     let (n, cols) = table(x)?
     let (rows, _) = table_like(points, cols)?
@@ -154,7 +154,7 @@ priv enum Scorer {
     /// Means, and matrices that turn a row's offset into independent parts of size 1.
     Curved { mean: Vec<f64>, turn: Vec<Vec<f64>>, start: Vec<f64> },
 }
-priv fn joint(m: ScoreClassifier, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+priv fn joint(m: ScoreClassifier, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, n) = table_like(x, m.cols)?
     let k = m.classes.len()
     let out: Vec<f64> = []
@@ -179,13 +179,13 @@ priv fn joint(m: ScoreClassifier, x: nd.Array<f64>) -> Vec<f64> fails { Error } 
     }
     move out
 }
-pub fn ScoreClassifier.predict_proba(m: ScoreClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn ScoreClassifier.predict_proba(m: ScoreClassifier, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let s = joint(m, x)?
     soften(mut s, m.classes.len())
     let rows = s.len() / m.classes.len()
     grid(move s, rows, m.classes.len())?
 }
-pub fn ScoreClassifier.predict(m: ScoreClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn ScoreClassifier.predict(m: ScoreClassifier, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
     let s = joint(m, x)?
     let rows = s.len() / m.classes.len()
     pick(m.classes, grid(move s, rows, m.classes.len())?)
@@ -195,7 +195,7 @@ priv fn shares(codes: [u64], k: u64) -> Vec<f64> { let s: Vec<f64> = [0.0 for _ 
 /// Treats each column as an independent bell curve per class.
 @derive(Copy)
 pub struct GaussianNB { pub var_smoothing: f64 = 1e-9 }
-pub fn GaussianNB.fit(o: GaussianNB, x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
+pub fn GaussianNB.fit(o: GaussianNB, x: arr.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
     let (rows, n) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = classes.len()
@@ -211,7 +211,7 @@ pub fn GaussianNB.fit(o: GaussianNB, x: nd.Array<f64>, y: [i64]) -> ScoreClassif
     for i in 0..var.len() { start[i / n] -= 0.5 * (2.0 * std.f64.PI * var[i]).ln(); var[i] = 0.5 / var[i] }
     ScoreClassifier { classes: move classes, kind: .Gauss { mean: move mean, var: move var, start: move start }, cols: n }
 }
-priv fn class_sums(x: nd.Array<f64>, codes: [u64], k: u64) -> Vec<f64> fails { Error } {
+priv fn class_sums(x: arr.Array<f64>, codes: [u64], k: u64) -> Vec<f64> fails { Error } {
     let n = x.shape()[1]
     let s: Vec<f64> = [0.0 for _ in 0..k * n]
     let v = x.values()
@@ -221,7 +221,7 @@ priv fn class_sums(x: nd.Array<f64>, codes: [u64], k: u64) -> Vec<f64> fails { E
 /// For counts, such as words in a text.
 @derive(Copy)
 pub struct MultinomialNB { pub alpha: f64 = 1.0 }
-pub fn MultinomialNB.fit(o: MultinomialNB, x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
+pub fn MultinomialNB.fit(o: MultinomialNB, x: arr.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
     let (rows, n) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = classes.len()
@@ -233,7 +233,7 @@ pub fn MultinomialNB.fit(o: MultinomialNB, x: nd.Array<f64>, y: [i64]) -> ScoreC
 /// `MultinomialNB` that learns each class from the rows outside it, which suits uneven classes.
 @derive(Copy)
 pub struct ComplementNB { pub alpha: f64 = 1.0 }
-pub fn ComplementNB.fit(o: ComplementNB, x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
+pub fn ComplementNB.fit(o: ComplementNB, x: arr.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
     let (rows, n) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = classes.len()
@@ -252,7 +252,7 @@ pub fn ComplementNB.fit(o: ComplementNB, x: nd.Array<f64>, y: [i64]) -> ScoreCla
 @derive(Copy)
 pub struct BernoulliNB { pub alpha: f64 = 1.0 }
 pub struct BernoulliModel { priv model: ScoreClassifier }
-pub fn BernoulliNB.fit(o: BernoulliNB, x: nd.Array<f64>, y: [i64]) -> BernoulliModel fails { Error } {
+pub fn BernoulliNB.fit(o: BernoulliNB, x: arr.Array<f64>, y: [i64]) -> BernoulliModel fails { Error } {
     let (rows, n) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = classes.len()
@@ -267,12 +267,12 @@ pub fn BernoulliNB.fit(o: BernoulliNB, x: nd.Array<f64>, y: [i64]) -> BernoulliM
     } }
     BernoulliModel { model: ScoreClassifier { classes: move classes, kind: .Linear { weight: move w, start: move start }, cols: n } }
 }
-pub fn BernoulliModel.predict_proba(m: BernoulliModel, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } { m.model.predict_proba(binarize(x)?)? }
-pub fn BernoulliModel.predict(m: BernoulliModel, x: nd.Array<f64>) -> Vec<i64> fails { Error } { m.model.predict(binarize(x)?)? }
+pub fn BernoulliModel.predict_proba(m: BernoulliModel, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } { m.model.predict_proba(binarize(x)?)? }
+pub fn BernoulliModel.predict(m: BernoulliModel, x: arr.Array<f64>) -> Vec<i64> fails { Error } { m.model.predict(binarize(x)?)? }
 
 /// Bell curves with one shared shape, which gives straight borders. Spreads are divided by the
 /// number of rows, as in scikit-learn 1.10; earlier versions took the classes off first.
-pub fn fit_lda(x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
+pub fn fit_lda(x: arr.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
     let (rows, n) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = classes.len()
@@ -297,7 +297,7 @@ pub fn fit_lda(x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
     ScoreClassifier { classes: move classes, kind: .Linear { weight: move w, start: move start }, cols: n }
 }
 /// Bell curves with their own shape per class. `reg_param` pulls the shapes towards round.
-pub fn fit_qda(x: nd.Array<f64>, y: [i64], reg_param: f64 = 0.0) -> ScoreClassifier fails { Error } {
+pub fn fit_qda(x: arr.Array<f64>, y: [i64], reg_param: f64 = 0.0) -> ScoreClassifier fails { Error } {
     let (rows, n) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = classes.len()

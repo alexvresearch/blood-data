@@ -1,5 +1,5 @@
 /// Products and `numpy.linalg`. Decompositions work on `f64` matrices.
-namespace nd
+namespace arr
 
 /// Matrix product of two 2-D views through whichever `blas.Blas` is provided. Plain and
 /// transposed matrices are passed to BLAS in place; other layouts are copied first.

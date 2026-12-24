@@ -1,7 +1,7 @@
 namespace conform
 
 /// Replays the case file named on the command line and prints every line that differs.
-pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, df.Error, nd.Error } {
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, df.Error, arr.Error } {
     provide { std.sys.Host } {
     let args = std.os.args()
     let same: u64 = 0

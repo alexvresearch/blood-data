@@ -3,11 +3,11 @@ namespace learn
 
 /// `covariance` divides by the number of rows; `shrinkage` is how far it was pulled towards a
 /// round shape.
-pub struct ShapeModel { pub location: Vec<f64>, pub covariance: nd.Array<f64>, pub shrinkage: f64 }
+pub struct ShapeModel { pub location: Vec<f64>, pub covariance: arr.Array<f64>, pub shrinkage: f64 }
 @derive(Copy, std.Eq)
 pub enum Shrink { Empirical, Fixed(f64), LedoitWolf, Oas }
 /// `EmpiricalCovariance`, `ShrunkCovariance`, `LedoitWolf` and `OAS`.
-pub fn fit_covariance(x: nd.Array<f64>, shrink: Shrink = .Empirical) -> ShapeModel fails { Error } {
+pub fn fit_covariance(x: arr.Array<f64>, shrink: Shrink = .Empirical) -> ShapeModel fails { Error } {
     let (rows, p) = table(x)?
     let v = x.values()
     let mean = column_means(v, rows, p)
@@ -40,7 +40,7 @@ pub fn fit_covariance(x: nd.Array<f64>, shrink: Shrink = .Empirical) -> ShapeMod
     ShapeModel { location: move mean, covariance: grid(move s, p, p)?, shrinkage: k }
 }
 /// Squared distance of each row from the middle, in units of the spread.
-pub fn ShapeModel.mahalanobis(c: ShapeModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+pub fn ShapeModel.mahalanobis(c: ShapeModel, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, p) = table_like(x, c.location.len())?
     let l = cholesky(c.covariance.values().to_vec(), p)?
     let out: Vec<f64> = []
@@ -49,13 +49,13 @@ pub fn ShapeModel.mahalanobis(c: ShapeModel, x: nd.Array<f64>) -> Vec<f64> fails
 }
 
 /// Classical scaling of a table of distances.
-pub fn classical_mds(distances: nd.Array<f64>, n_components: u64 = 2) -> nd.Array<f64> fails { Error } {
+pub fn classical_mds(distances: arr.Array<f64>, n_components: u64 = 2) -> arr.Array<f64> fails { Error } {
     let (n, _) = table_like(distances, distances.shape()[0])?
     embed([-0.5 * d * d for d in distances.values()], n, n_components)?
 }
 /// Lays rows out by their distance along the paths between near neighbours. Refuses rows that
 /// fall into separate groups; more neighbours join them.
-pub fn isomap(x: nd.Array<f64>, n_neighbors: u64 = 5, n_components: u64 = 2) -> nd.Array<f64> fails { Error } {
+pub fn isomap(x: arr.Array<f64>, n_neighbors: u64 = 5, n_components: u64 = 2) -> arr.Array<f64> fails { Error } {
     let (n, cols) = table(x)?
     need(n_neighbors > 0 && n_neighbors < n, "n_neighbors")?
     let v = x.values()
@@ -69,7 +69,7 @@ pub fn isomap(x: nd.Array<f64>, n_neighbors: u64 = 5, n_components: u64 = 2) -> 
     embed([-0.5 * t * t for t in d], n, n_components)?
 }
 /// Lays rows out by the slowest ways that heat spreads over their `Rbf` similarities.
-pub fn spectral_embedding(x: nd.Array<f64>, n_components: u64 = 2, gamma: f64 = 1.0) -> nd.Array<f64> fails { Error } {
+pub fn spectral_embedding(x: arr.Array<f64>, n_components: u64 = 2, gamma: f64 = 1.0) -> arr.Array<f64> fails { Error } {
     let (n, _) = table(x)?
     need(n_components > 0 && n_components < n, "n_components")?
     let (s, root) = spread_matrix(x, gamma)?
@@ -83,7 +83,7 @@ pub fn spectral_embedding(x: nd.Array<f64>, n_components: u64 = 2, gamma: f64 = 
     grid(move out, n, n_components)?
 }
 /// `D^-1/2 K D^-1/2` for the similarities between different rows, and the diagonal of `D^1/2`.
-priv fn spread_matrix(x: nd.Array<f64>, gamma: f64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+priv fn spread_matrix(x: arr.Array<f64>, gamma: f64) -> (Vec<f64>, Vec<f64>) fails { Error } {
     let n = x.shape()[0]
     let k = kernel_matrix(x, x, .Rbf { gamma })?.values().to_vec()
     for i in 0..n { k[i * n + i] = 0.0 }
@@ -93,7 +93,7 @@ priv fn spread_matrix(x: nd.Array<f64>, gamma: f64) -> (Vec<f64>, Vec<f64>) fail
     (move k, move root)
 }
 /// How well a layout keeps each row's neighbours: 1 if no stranger moved in.
-pub fn trustworthiness(x: nd.Array<f64>, layout: nd.Array<f64>, n_neighbors: u64 = 5) -> f64 fails { Error } {
+pub fn trustworthiness(x: arr.Array<f64>, layout: arr.Array<f64>, n_neighbors: u64 = 5) -> f64 fails { Error } {
     let (n, cols) = table(x)?
     let (m, wide) = table(layout)?
     same_len(n, m)?
@@ -115,7 +115,7 @@ pub fn trustworthiness(x: nd.Array<f64>, layout: nd.Array<f64>, n_neighbors: u64
 @derive(Copy)
 pub struct LabelPropagation { pub gamma: f64 = 20.0, pub spread: bool = false, pub alpha: f64 = 0.2, pub max_iter: u64 = 1000, pub tol: f64 = 0.001 }
 /// The label of every row, and the share of each known class.
-pub fn LabelPropagation.fit(o: LabelPropagation, x: nd.Array<f64>, y: [i64]) -> (Vec<i64>, nd.Array<f64>) fails { Error } {
+pub fn LabelPropagation.fit(o: LabelPropagation, x: arr.Array<f64>, y: [i64]) -> (Vec<i64>, arr.Array<f64>) fails { Error } {
     let (n, _) = table(x)?
     same_len(n, y.len())?
     need(o.alpha > 0.0 && o.alpha < 1.0, "alpha")?
@@ -149,7 +149,7 @@ pub fn LabelPropagation.fit(o: LabelPropagation, x: nd.Array<f64>, y: [i64]) -> 
 }
 
 /// Regression on a few directions chosen to follow `y` (`PLSRegression` with one answer).
-pub fn fit_pls(x: nd.Array<f64>, y: [f64], n_components: u64 = 2) -> LinearModel fails { Error } {
+pub fn fit_pls(x: arr.Array<f64>, y: [f64], n_components: u64 = 2) -> LinearModel fails { Error } {
     let c = centre(x, y, true)?
     need(n_components > 0 && n_components <= std.num.min(c.rows, c.cols), "n_components")?
     let n = c.cols
@@ -186,7 +186,7 @@ pub fn fit_pls(x: nd.Array<f64>, y: [f64], n_components: u64 = 2) -> LinearModel
 
 /// Splits mixed signals into independent ones, each of variance 1, starting from the square
 /// table `start`.
-pub fn fast_ica(x: nd.Array<f64>, start: nd.Array<f64>, max_iter: u64 = 200, tol: f64 = 0.0001) -> nd.Array<f64> fails { Error } {
+pub fn fast_ica(x: arr.Array<f64>, start: arr.Array<f64>, max_iter: u64 = 200, tol: f64 = 0.0001) -> arr.Array<f64> fails { Error } {
     let (rows, n) = table(x)?
     let (k, _) = table_like(start, start.shape()[0])?
     need(k <= n && rows > 1, "start")?
@@ -237,7 +237,7 @@ priv fn untangle(move w: Vec<f64>, k: u64) -> Vec<f64> fails { Error } {
 /// Neighbours within a distance instead of a fixed number of them. A row with none is an error.
 @derive(Copy)
 pub struct RadiusNeighbors { pub radius: f64 = 1.0, pub weights: Weights = .Uniform, pub metric: Metric = .Euclidean }
-priv fn within(o: RadiusNeighbors, known: nd.Array<f64>, q: [f64]) -> Vec<(f64, f64, u64)> fails { Error } {
+priv fn within(o: RadiusNeighbors, known: arr.Array<f64>, q: [f64]) -> Vec<(f64, f64, u64)> fails { Error } {
     let n = q.len()
     let near: Vec<(f64, f64, u64)> = []
     let spot = false
@@ -247,7 +247,7 @@ priv fn within(o: RadiusNeighbors, known: nd.Array<f64>, q: [f64]) -> Vec<(f64, 
     move near
 }
 /// Predictions of `RadiusNeighborsClassifier` for the rows of `q`.
-pub fn RadiusNeighbors.classify(o: RadiusNeighbors, x: nd.Array<f64>, y: [i64], q: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn RadiusNeighbors.classify(o: RadiusNeighbors, x: arr.Array<f64>, y: [i64], q: arr.Array<f64>) -> Vec<i64> fails { Error } {
     let (n, cols) = table(x)?
     same_len(n, y.len())?
     let (rows, _) = table_like(q, cols)?
@@ -257,7 +257,7 @@ pub fn RadiusNeighbors.classify(o: RadiusNeighbors, x: nd.Array<f64>, y: [i64], 
     move out
 }
 /// Predictions of `RadiusNeighborsRegressor` for the rows of `q`.
-pub fn RadiusNeighbors.regress(o: RadiusNeighbors, x: nd.Array<f64>, y: [f64], q: nd.Array<f64>) -> Vec<f64> fails { Error } {
+pub fn RadiusNeighbors.regress(o: RadiusNeighbors, x: arr.Array<f64>, y: [f64], q: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (n, cols) = table(x)?
     same_len(n, y.len())?
     let (rows, _) = table_like(q, cols)?
@@ -267,7 +267,7 @@ pub fn RadiusNeighbors.regress(o: RadiusNeighbors, x: nd.Array<f64>, y: [f64], q
 }
 /// Naive Bayes for columns of category numbers 0, 1, 2 and up.
 pub struct CategoricalNB { pub classes: Vec<i64>, priv start: Vec<f64>, priv tables: Vec<Vec<f64>> }
-pub fn fit_categorical_nb(x: nd.Array<f64>, y: [i64], alpha: f64 = 1.0) -> CategoricalNB fails { Error } {
+pub fn fit_categorical_nb(x: arr.Array<f64>, y: [i64], alpha: f64 = 1.0) -> CategoricalNB fails { Error } {
     let (rows, cols) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = classes.len()
@@ -284,7 +284,7 @@ pub fn fit_categorical_nb(x: nd.Array<f64>, y: [i64], alpha: f64 = 1.0) -> Categ
     }
     CategoricalNB { classes: move classes, start: [p.ln() for p in share], tables: move tables }
 }
-pub fn CategoricalNB.predict_proba(m: CategoricalNB, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn CategoricalNB.predict_proba(m: CategoricalNB, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.tables.len())?
     let k = m.classes.len()
     let out: Vec<f64> = []
@@ -296,4 +296,4 @@ pub fn CategoricalNB.predict_proba(m: CategoricalNB, x: nd.Array<f64>) -> nd.Arr
     soften(mut out, k)
     grid(move out, rows, k)?
 }
-pub fn CategoricalNB.predict(m: CategoricalNB, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn CategoricalNB.predict(m: CategoricalNB, x: arr.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }

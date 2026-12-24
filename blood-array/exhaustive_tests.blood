@@ -1,6 +1,6 @@
 /// Checks every small case, valid or not, against a naive model that has no strides or offsets:
 /// a shape plus its elements in row-major order.
-namespace nd
+namespace arr
 
 struct Model { dims: Vec<u64>, items: Vec<f64> }
 

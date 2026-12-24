@@ -1,6 +1,6 @@
-/// `nd`: n-dimensional arrays that follow NumPy: views, broadcasting, statistics and linear algebra.
+/// `arr`: n-dimensional arrays that follow NumPy: views, broadcasting, statistics and linear algebra.
 Package {
-    name: "nd"
+    name: "arr"
     version: "0.2.0"
     deps: [Dep { name: "blas", source: .Blood }]
 }

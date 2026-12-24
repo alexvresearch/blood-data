@@ -32,7 +32,7 @@ blood build bench.main --release -o /tmp/bench && /tmp/bench       # everything
 
 Notes:
 
-- `sum` beats the C loop because C must add in strict order, while `nd` keeps four running
+- `sum` beats the C loop because C must add in strict order, while `arr` keeps four running
   totals. Results can differ from a strict left-to-right sum in the last digits.
 - `blas.Ref` is Blood's reference matmul. On macOS, provide `blas.cblas.Sys` and
   `blas.cblas.Live` to use Accelerate, which may use more than one thread.
@@ -42,7 +42,7 @@ Notes:
 NumPy 2.5.5 on one thread, same machine and sizes, median of 31 runs in milliseconds. The data
 is random in both but not the same.
 
-| Case | `nd` | NumPy |
+| Case | `arr` | NumPy |
 |---|---:|---:|
 | array add 1000x1000 | 0.28 | 0.20 |
 | array add row broadcast | 0.21 | 0.31 |

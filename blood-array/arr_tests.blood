@@ -1,4 +1,4 @@
-namespace nd
+namespace arr
 
 // Expected values in the tables below were computed with plain Python loops.
 

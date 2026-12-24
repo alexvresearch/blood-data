@@ -3,7 +3,7 @@
 namespace bench
 
 /// A `rows x cols` array of small whole numbers laid out in one of five ways, as `(array, view)`.
-fn backing(rows: u64, cols: u64, layout: u64) -> nd.Array<f64> fails { nd.Error } {
+fn backing(rows: u64, cols: u64, layout: u64) -> arr.Array<f64> fails { arr.Error } {
     let shape: Vec<u64> = match layout {
         0 => [rows, cols],
         1 => [cols, rows],
@@ -11,11 +11,11 @@ fn backing(rows: u64, cols: u64, layout: u64) -> nd.Array<f64> fails { nd.Error 
         3 => [rows * 2 + 1, cols + 1],
         _ => [1, cols],
     }
-    let n = nd.count(shape)?
-    nd.from_vec<f64>([(i * 7 % 11).to_f64() - 5.0 for i in 0..n], shape)?
+    let n = arr.count(shape)?
+    arr.from_vec<f64>([(i * 7 % 11).to_f64() - 5.0 for i in 0..n], shape)?
 }
 
-fn shaped(a: nd.Array<f64>, rows: u64, cols: u64, layout: u64) -> nd.View<f64> from { a } fails { nd.Error } {
+fn shaped(a: arr.Array<f64>, rows: u64, cols: u64, layout: u64) -> arr.View<f64> from { a } fails { arr.Error } {
     match layout {
         0 => a.view(),
         1 => a.view().transpose(),
@@ -25,7 +25,7 @@ fn shaped(a: nd.Array<f64>, rows: u64, cols: u64, layout: u64) -> nd.View<f64> f
     }
 }
 
-fn check_all() -> u64 needs { blas.Blas } fails { nd.Error, blas.Error } {
+fn check_all() -> u64 needs { blas.Blas } fails { arr.Error, blas.Error } {
     let tried: u64 = 0
     for m in 0u64..5 { for k in 0u64..5 { for n in 0u64..5 {
         for p in 0u64..5 { for q in 0u64..5 {

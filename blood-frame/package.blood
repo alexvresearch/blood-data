@@ -2,5 +2,5 @@
 Package {
     name: "df"
     version: "0.2.0"
-    deps: [Dep { name: "nd" }, Dep { name: "csv", source: .Blood }]
+    deps: [Dep { name: "arr" }, Dep { name: "csv", source: .Blood }]
 }

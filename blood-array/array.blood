@@ -1,6 +1,6 @@
 /// N-dimensional arrays. `Array` owns row-major data; `View` borrows it with its own shape and
 /// strides, so transposing, slicing, reversing and broadcasting never copy elements.
-namespace nd
+namespace arr
 
 @derive(std.Eq, std.Show)
 pub enum Error {
@@ -94,7 +94,7 @@ pub fn full<T: Elem + std.Copy>(shape: [u64], value: T) -> Array<T> from {} fail
 
 pub fn zeros(shape: [u64]) -> Array<f64> from {} fails { Error } { zeros_of<f64>(shape)? }
 pub fn ones(shape: [u64]) -> Array<f64> from {} fails { Error } { full(shape, 1.0)? }
-/// Zeros of any element type: `nd.zeros_of<f32>(shape)`.
+/// Zeros of any element type: `arr.zeros_of<f32>(shape)`.
 pub fn zeros_of<T: Elem + std.Copy>(shape: [u64]) -> Array<T> from {} fails { Error } {
     let n = count(shape)?
     Array { data: Vec.filled(n, Elem.zero<T>()), dims: shape.to_vec() }
@@ -181,7 +181,7 @@ pub fn Array.reshape<T: Elem + std.Copy>(move a: Array<T>, shape: [u64]) -> Arra
     move a
 }
 
-/// Converts every element to another type: `let b: nd.Array<f32> = a.astype()`.
+/// Converts every element to another type: `let b: arr.Array<f32> = a.astype()`.
 pub fn Array.astype<U: Elem + std.Copy, T: Elem + std.Copy>(a: Array<T>) -> Array<U> from {} {
     let out: Vec<U> = Vec.filled(a.data.len(), Elem.zero<U>())
     let src = a.data[0..out.len()]
@@ -265,7 +265,7 @@ pub fn View.slice<T: Elem + std.Copy>(v: View<T>, axis: i64, start: i64, stop: i
     v.slice_with(axis, Slice { start: .Some(start), stop: .Some(stop), step })?
 }
 
-/// `slice` with either end left out, as in `v[::-1]`: `v.slice_with(0, nd.Slice { step: -1 })`.
+/// `slice` with either end left out, as in `v[::-1]`: `v.slice_with(0, arr.Slice { step: -1 })`.
 pub fn View.slice_with<T: Elem + std.Copy>(v: View<T>, axis: i64, s: Slice) -> View<T> fails { Error } {
     let k = axis_of(axis, v.dims.len())?
     if s.step == 0 { fail Error.ZeroStep }

@@ -2,30 +2,30 @@
 namespace bench
 
 struct Data {
-    square: nd.Array<f64>,
-    other: nd.Array<f64>,
-    row: nd.Array<f64>,
-    small: nd.Array<f64>,
-    wide: nd.Array<f64>,
+    square: arr.Array<f64>,
+    other: arr.Array<f64>,
+    row: arr.Array<f64>,
+    small: arr.Array<f64>,
+    wide: arr.Array<f64>,
     target: Vec<f64>,
     labels: Vec<bool>,
-    queries: nd.Array<f64>,
-    known: nd.Array<f64>,
+    queries: arr.Array<f64>,
+    known: arr.Array<f64>,
     classes: Vec<i64>,
     table: df.Frame,
     lookup: df.Frame,
     csv_text: std.bytes.Bytes,
-    weights: nd.Array<f64>,
-    batch: nd.Array<f64>,
+    weights: arr.Array<f64>,
+    batch: arr.Array<f64>,
 }
 
 fn classes(labels: [bool]) -> Vec<i64> { [if l { 1 } else { 0 } for l in labels] }
-fn noise(mut rng: std.rand.Rng, shape: [u64]) -> nd.Array<f64> fails { nd.Error } {
-    let n = nd.count(shape)?
-    nd.from_vec<f64>([rng.range_f64(-1.0, 1.0) for _ in 0..n], shape)?
+fn noise(mut rng: std.rand.Rng, shape: [u64]) -> arr.Array<f64> fails { arr.Error } {
+    let n = arr.count(shape)?
+    arr.from_vec<f64>([rng.range_f64(-1.0, 1.0) for _ in 0..n], shape)?
 }
 
-fn setup() -> Data fails { nd.Error, df.Error } {
+fn setup() -> Data fails { arr.Error, df.Error } {
     let rng = std.rand.seeded(7)
     let wide = noise(mut rng, [100_000, 10])?
     let target: Vec<f64> = []
@@ -89,7 +89,7 @@ fn label(which: u64) -> str {
 
 /// Runs one case and returns a number that depends on its result.
 fn run(which: u64, d: Data) -> f64
-    needs { blas.Blas } fails { nd.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error }
+    needs { blas.Blas } fails { arr.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error }
 {
     match which {
         0 => d.square.add(d.other)?.values()[12345],
@@ -129,7 +129,7 @@ fn run(which: u64, d: Data) -> f64
 
 fn report(which: u64, d: Data, tag: str)
     needs { blas.Blas, std.sys.Stdio }
-    fails { nd.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError }
+    fails { arr.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError }
 {
     let times: Vec<u64> = []
     let check: f64 = 0.0
@@ -146,7 +146,7 @@ fn report(which: u64, d: Data, tag: str)
 
 /// With case numbers as arguments, runs only those.
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs }
-    fails { nd.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError, std.Malformed, std.NotFound, std.Overflow }
+    fails { arr.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError, std.Malformed, std.NotFound, std.Overflow }
 {
     let args = std.os.args()
     if !args.is_empty() && args[0] == "frames" { return time_frames(args[1..args.len()])? }

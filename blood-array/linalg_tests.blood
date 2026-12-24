@@ -1,6 +1,6 @@
 /// Decompositions are checked by putting them back together, since signs and the order within
 /// repeated values are free. Their unique parts are compared with NumPy in `conform`.
-namespace nd
+namespace arr
 
 fn random(rows: u64, cols: u64, seed: u64) -> Array<f64> fails { Error } {
     let r = std.rand.seeded(seed)

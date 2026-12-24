@@ -3,9 +3,9 @@ namespace learn
 
 /// Splits rows into `n_clusters` around their means. Starts from `init` if it is given, else
 /// from the best of `n_init` random starts by k-means++, which differ from scikit-learn's.
-pub struct KMeans { pub n_clusters: u64 = 8, pub init: Option<nd.Array<f64>> = .None, pub n_init: u64 = 1, pub max_iter: u64 = 300, pub tol: f64 = 0.0001, pub seed: u64 = 0 }
-pub struct KMeansModel { pub centers: nd.Array<f64>, pub labels: Vec<i64>, pub inertia: f64, pub n_iter: u64 }
-pub fn KMeans.fit(o: KMeans, x: nd.Array<f64>) -> KMeansModel fails { Error } {
+pub struct KMeans { pub n_clusters: u64 = 8, pub init: Option<arr.Array<f64>> = .None, pub n_init: u64 = 1, pub max_iter: u64 = 300, pub tol: f64 = 0.0001, pub seed: u64 = 0 }
+pub struct KMeansModel { pub centers: arr.Array<f64>, pub labels: Vec<i64>, pub inertia: f64, pub n_iter: u64 }
+pub fn KMeans.fit(o: KMeans, x: arr.Array<f64>) -> KMeansModel fails { Error } {
     let (rows, cols) = table(x)?
     let v = x.values()
     if o.init is .Some(c) { let (k, _) = table_like(c, cols)?; need(k == o.n_clusters, "init")? }
@@ -81,20 +81,20 @@ priv fn lloyd(v: [f64], rows: u64, cols: u64, k: u64, move c: Vec<f64>, turns: u
     let (_, inertia) = assign(v, cols, c, k, mut labels)
     KMeansModel { centers: grid(move c, k, cols)?, labels: [l.to_i64() for l in labels], inertia, n_iter }
 }
-pub fn KMeansModel.predict(m: KMeansModel, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn KMeansModel.predict(m: KMeansModel, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
     let (rows, cols) = table_like(x, m.centers.shape()[1])?
     let labels: Vec<u64> = [0u64 for _ in 0..rows]
     let _ = assign(x.values(), cols, m.centers.values(), m.centers.shape()[0], mut labels)
     [l.to_i64() for l in labels]
 }
 /// Distance of each row to each centre.
-pub fn KMeansModel.transform(m: KMeansModel, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } { pairwise_distances(x, m.centers)? }
+pub fn KMeansModel.transform(m: KMeansModel, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } { pairwise_distances(x, m.centers)? }
 
 /// Clusters of any shape: rows with at least `min_samples` rows within `eps`, joined to their
 /// neighbours. Label -1 is noise.
 @derive(Copy)
 pub struct DBSCAN { pub eps: f64 = 0.5, pub min_samples: u64 = 5, pub metric: Metric = .Euclidean }
-pub fn DBSCAN.fit_predict(o: DBSCAN, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn DBSCAN.fit_predict(o: DBSCAN, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
     need(o.eps > 0.0, "eps")?
     need(o.min_samples > 0, "min_samples")?
     let (rows, _) = table(x)?
@@ -129,7 +129,7 @@ pub enum Linkage { Ward, Complete, Average, Single }
 /// first row, which can differ from scikit-learn's numbers.
 @derive(Copy)
 pub struct AgglomerativeClustering { pub n_clusters: u64 = 2, pub linkage: Linkage = .Ward }
-pub fn AgglomerativeClustering.fit_predict(o: AgglomerativeClustering, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn AgglomerativeClustering.fit_predict(o: AgglomerativeClustering, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
     let (n, cols) = table(x)?
     need(o.n_clusters > 0 && o.n_clusters <= n, "n_clusters")?
     let v = x.values()
@@ -184,7 +184,7 @@ priv fn first_of(v: [u64], x: u64) -> u64 { for i in 0..v.len() { if v[i] == x {
 @derive(Copy)
 pub struct MeanShift { pub bandwidth: f64, pub max_iter: u64 = 300 }
 /// The cluster centres, busiest first, and each row's cluster.
-pub fn MeanShift.fit(o: MeanShift, x: nd.Array<f64>) -> (nd.Array<f64>, Vec<i64>) fails { Error } {
+pub fn MeanShift.fit(o: MeanShift, x: arr.Array<f64>) -> (arr.Array<f64>, Vec<i64>) fails { Error } {
     need(o.bandwidth > 0.0, "bandwidth")?
     let (rows, cols) = table(x)?
     let v = x.values()
@@ -219,10 +219,10 @@ priv fn lexical(a: [f64], b: [f64]) -> Ordering { for i in 0..a.len() { let o = 
 pub enum Covariance { Full, Diag, Spherical }
 /// A sum of `n_components` bell curves, fitted by expectation maximisation from the given
 /// centres, or from k-means.
-pub struct GaussianMixture { pub n_components: u64 = 1, pub covariance_type: Covariance = .Full, pub means_init: Option<nd.Array<f64>> = .None, pub max_iter: u64 = 100, pub tol: f64 = 0.001, pub reg_covar: f64 = 0.000001, pub seed: u64 = 0 }
+pub struct GaussianMixture { pub n_components: u64 = 1, pub covariance_type: Covariance = .Full, pub means_init: Option<arr.Array<f64>> = .None, pub max_iter: u64 = 100, pub tol: f64 = 0.001, pub reg_covar: f64 = 0.000001, pub seed: u64 = 0 }
 /// `covariances` holds a full matrix per component.
-pub struct Mixture { pub weights: Vec<f64>, pub means: nd.Array<f64>, pub covariances: Vec<Vec<f64>>, pub lower_bound: f64, priv roots: Vec<Vec<f64>> }
-pub fn GaussianMixture.fit(o: GaussianMixture, x: nd.Array<f64>) -> Mixture fails { Error } {
+pub struct Mixture { pub weights: Vec<f64>, pub means: arr.Array<f64>, pub covariances: Vec<Vec<f64>>, pub lower_bound: f64, priv roots: Vec<Vec<f64>> }
+pub fn GaussianMixture.fit(o: GaussianMixture, x: arr.Array<f64>) -> Mixture fails { Error } {
     let (rows, n) = table(x)?
     let k = o.n_components
     need(k > 0 && k <= rows, "n_components")?
@@ -245,7 +245,7 @@ pub fn GaussianMixture.fit(o: GaussianMixture, x: nd.Array<f64>) -> Mixture fail
     }
     move m
 }
-priv fn maximise(o: GaussianMixture, x: nd.Array<f64>, r: [f64]) -> Mixture fails { Error } {
+priv fn maximise(o: GaussianMixture, x: arr.Array<f64>, r: [f64]) -> Mixture fails { Error } {
     let (rows, n) = table(x)?
     let k = o.n_components
     let v = x.values()
@@ -270,7 +270,7 @@ priv fn maximise(o: GaussianMixture, x: nd.Array<f64>, r: [f64]) -> Mixture fail
     }
     Mixture { weights: even(move weights), means: grid(move means, k, n)?, covariances: move covs, lower_bound: 0.0, roots: move roots }
 }
-priv fn mixture_scores(m: Mixture, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+priv fn mixture_scores(m: Mixture, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let k = m.weights.len()
     let (rows, n) = table_like(x, m.means.shape()[1])?
     let fixed: Vec<f64> = []
@@ -289,13 +289,13 @@ priv fn mixture_scores(m: Mixture, x: nd.Array<f64>) -> Vec<f64> fails { Error }
     }
     move out
 }
-pub fn Mixture.predict_proba(m: Mixture, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } { let k = m.weights.len(); let s = mixture_scores(m, x)?; soften(mut s, k); let rows = s.len() / k; grid(move s, rows, k)? }
-pub fn Mixture.predict(m: Mixture, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn Mixture.predict_proba(m: Mixture, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } { let k = m.weights.len(); let s = mixture_scores(m, x)?; soften(mut s, k); let rows = s.len() / k; grid(move s, rows, k)? }
+pub fn Mixture.predict(m: Mixture, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
     let names: Vec<i64> = [i.to_i64() for i in 0..m.weights.len()]
     pick(names, m.predict_proba(x)?)
 }
 /// Logarithm of the density at each row.
-pub fn Mixture.score_samples(m: Mixture, x: nd.Array<f64>) -> Vec<f64> fails { Error } { let k = m.weights.len(); let s = mixture_scores(m, x)?; [log_sum(s[i * k..i * k + k]) for i in 0..s.len() / k] }
+pub fn Mixture.score_samples(m: Mixture, x: arr.Array<f64>) -> Vec<f64> fails { Error } { let k = m.weights.len(); let s = mixture_scores(m, x)?; [log_sum(s[i * k..i * k + k]) for i in 0..s.len() / k] }
 
 // --- Fewer columns ---
 
@@ -305,17 +305,17 @@ pub struct PCA { pub n_components: u64, pub whiten: bool = false }
 /// Rows of `components` are unit directions, strongest first, signed so that the largest entry
 /// is positive.
 pub struct Projection {
-    pub mean: Vec<f64>, pub components: nd.Array<f64>, pub explained_variance: Vec<f64>, pub explained_variance_ratio: Vec<f64>,
+    pub mean: Vec<f64>, pub components: arr.Array<f64>, pub explained_variance: Vec<f64>, pub explained_variance_ratio: Vec<f64>,
     pub singular_values: Vec<f64>, priv stretch: Vec<f64>,
 }
-pub fn PCA.fit(o: PCA, x: nd.Array<f64>) -> Projection fails { Error } {
+pub fn PCA.fit(o: PCA, x: arr.Array<f64>) -> Projection fails { Error } {
     let (rows, n) = table(x)?
     if rows < 2 { fail Error.BadShape }
     project(x, o.n_components, true, o.whiten)?
 }
 /// PCA without taking off the mean, which suits counts.
-pub fn truncated_svd(x: nd.Array<f64>, n_components: u64 = 2) -> Projection fails { Error } { project(x, n_components, false, false)? }
-priv fn project(x: nd.Array<f64>, k: u64, centred: bool, whiten: bool) -> Projection fails { Error } {
+pub fn truncated_svd(x: arr.Array<f64>, n_components: u64 = 2) -> Projection fails { Error } { project(x, n_components, false, false)? }
+priv fn project(x: arr.Array<f64>, k: u64, centred: bool, whiten: bool) -> Projection fails { Error } {
     let (rows, n) = table(x)?
     need(k > 0 && k <= std.num.min(rows, n), "n_components")?
     let v = x.values()
@@ -341,7 +341,7 @@ priv fn project(x: nd.Array<f64>, k: u64, centred: bool, whiten: bool) -> Projec
         explained_variance: move var,
     }
 }
-pub fn Projection.transform(p: Projection, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn Projection.transform(p: Projection, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, n) = table_like(x, p.mean.len())?
     let k = p.stretch.len()
     let out: Vec<f64> = []
@@ -351,7 +351,7 @@ pub fn Projection.transform(p: Projection, x: nd.Array<f64>) -> nd.Array<f64> fa
     }
     grid(move out, rows, k)?
 }
-pub fn Projection.inverse_transform(p: Projection, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn Projection.inverse_transform(p: Projection, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let k = p.stretch.len()
     let (rows, _) = table_like(x, k)?
     let n = p.mean.len()
@@ -360,12 +360,12 @@ pub fn Projection.inverse_transform(p: Projection, x: nd.Array<f64>) -> nd.Array
     grid(move out, rows, n)?
 }
 /// PCA in the space of a kernel: the training rows in the new columns.
-pub fn kernel_pca(x: nd.Array<f64>, n_components: u64, kernel: Kernel) -> nd.Array<f64> fails { Error } {
+pub fn kernel_pca(x: arr.Array<f64>, n_components: u64, kernel: Kernel) -> arr.Array<f64> fails { Error } {
     let (n, _) = table(x)?
     embed(kernel_matrix(x, x, kernel)?.values().to_vec(), n, n_components)?
 }
 /// The strongest directions of a table of similarities, after centring it.
-priv fn embed(move k: Vec<f64>, n: u64, n_components: u64) -> nd.Array<f64> fails { Error } {
+priv fn embed(move k: Vec<f64>, n: u64, n_components: u64) -> arr.Array<f64> fails { Error } {
     need(n_components > 0 && n_components <= n, "n_components")?
     let side = column_means(k, n, n)
     let all = mean_of(side)
@@ -382,7 +382,7 @@ priv fn embed(move k: Vec<f64>, n: u64, n_components: u64) -> nd.Array<f64> fail
 priv fn turn_of(v: [f64]) -> f64 { let top: f64 = 0.0; for x in v { if x.abs() > top.abs() { top = x } }; if top < 0.0 { -1.0 } else { 1.0 } }
 /// Factors a table without negative numbers into `w * h`, also without, by improving one entry
 /// at a time from the given start.
-pub fn nmf(x: nd.Array<f64>, w: nd.Array<f64>, h: nd.Array<f64>, max_iter: u64 = 200, tol: f64 = 0.0001) -> (nd.Array<f64>, nd.Array<f64>) fails { Error } {
+pub fn nmf(x: arr.Array<f64>, w: arr.Array<f64>, h: arr.Array<f64>, max_iter: u64 = 200, tol: f64 = 0.0001) -> (arr.Array<f64>, arr.Array<f64>) fails { Error } {
     let (rows, cols) = table(x)?
     let (_, k) = table(w)?
     let _ = table_like(h, cols)?

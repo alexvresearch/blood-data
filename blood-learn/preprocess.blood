@@ -4,23 +4,23 @@ namespace learn
 /// A fitted scaler: each column becomes `(x - shift) / scale`.
 @derive(std.Eq, std.Show)
 pub struct Scaler { pub shift: Vec<f64>, pub scale: Vec<f64> }
-pub fn Scaler.transform(s: Scaler, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn Scaler.transform(s: Scaler, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, s.shift.len())?
     let v = x.values()
     grid([(v[i] - s.shift[i % cols]) / s.scale[i % cols] for i in 0..v.len()], rows, cols)?
 }
-pub fn Scaler.inverse_transform(s: Scaler, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn Scaler.inverse_transform(s: Scaler, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, s.shift.len())?
     let v = x.values()
     grid([v[i] * s.scale[i % cols] + s.shift[i % cols] for i in 0..v.len()], rows, cols)?
 }
-priv fn column(x: nd.Array<f64>, j: u64) -> Vec<f64> { let cols = x.shape()[1]; let v = x.values(); [v[i * cols + j] for i in 0..x.shape()[0]] }
+priv fn column(x: arr.Array<f64>, j: u64) -> Vec<f64> { let cols = x.shape()[1]; let v = x.values(); [v[i * cols + j] for i in 0..x.shape()[0]] }
 priv fn or_one(x: f64) -> f64 { if x == 0.0 { 1.0 } else { x } }
 
 /// Mean 0 and standard deviation 1. Constant columns are only shifted.
 @derive(Copy)
 pub struct StandardScaler { pub with_mean: bool = true, pub with_std: bool = true }
-pub fn StandardScaler.fit(o: StandardScaler, x: nd.Array<f64>) -> Scaler fails { Error } {
+pub fn StandardScaler.fit(o: StandardScaler, x: arr.Array<f64>) -> Scaler fails { Error } {
     let (rows, cols) = table(x)?
     let v = x.values()
     let means = column_means(v, rows, cols)
@@ -35,7 +35,7 @@ pub fn StandardScaler.fit(o: StandardScaler, x: nd.Array<f64>) -> Scaler fails {
 /// The smallest value becomes `low` and the largest `high`.
 @derive(Copy)
 pub struct MinMaxScaler { pub low: f64 = 0.0, pub high: f64 = 1.0 }
-pub fn MinMaxScaler.fit(o: MinMaxScaler, x: nd.Array<f64>) -> Scaler fails { Error } {
+pub fn MinMaxScaler.fit(o: MinMaxScaler, x: arr.Array<f64>) -> Scaler fails { Error } {
     need(o.low < o.high, "low")?
     let (_, cols) = table(x)?
     let out = Scaler { shift: [], scale: [] }
@@ -48,7 +48,7 @@ pub fn MinMaxScaler.fit(o: MinMaxScaler, x: nd.Array<f64>) -> Scaler fails { Err
     move out
 }
 /// Divides by the largest size, which keeps zeros where they are.
-pub fn max_abs_scaler(x: nd.Array<f64>) -> Scaler fails { Error } {
+pub fn max_abs_scaler(x: arr.Array<f64>) -> Scaler fails { Error } {
     let (_, cols) = table(x)?
     let out = Scaler { shift: [], scale: [] }
     for j in 0..cols { let m: f64 = 0.0; for t in column(x, j) { m = std.f64.max(m, t.abs()) }; out.shift.push(0.0); out.scale.push(or_one(m)) }
@@ -57,7 +57,7 @@ pub fn max_abs_scaler(x: nd.Array<f64>) -> Scaler fails { Error } {
 /// Median 0 and the middle part of the values, from quantile `low` to `high`, 1 wide.
 @derive(Copy)
 pub struct RobustScaler { pub low: f64 = 0.25, pub high: f64 = 0.75, pub with_centering: bool = true, pub with_scaling: bool = true }
-pub fn RobustScaler.fit(o: RobustScaler, x: nd.Array<f64>) -> Scaler fails { Error } {
+pub fn RobustScaler.fit(o: RobustScaler, x: arr.Array<f64>) -> Scaler fails { Error } {
     need(o.low >= 0.0 && o.low < o.high && o.high <= 1.0, "low")?
     let (_, cols) = table(x)?
     let out = Scaler { shift: [], scale: [] }
@@ -72,7 +72,7 @@ pub fn RobustScaler.fit(o: RobustScaler, x: nd.Array<f64>) -> Scaler fails { Err
 @derive(Copy, std.Eq)
 pub enum Norm { L1, L2, Max }
 /// Scales each row to size 1. Rows of zeros stay.
-pub fn normalize(x: nd.Array<f64>, norm: Norm = .L2) -> nd.Array<f64> fails { Error } {
+pub fn normalize(x: arr.Array<f64>, norm: Norm = .L2) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table(x)?
     let out: Vec<f64> = []
     for i in 0..rows {
@@ -85,12 +85,12 @@ pub fn normalize(x: nd.Array<f64>, norm: Norm = .L2) -> nd.Array<f64> fails { Er
     grid(move out, rows, cols)?
 }
 /// 1 where a value is above `threshold`, 0 elsewhere.
-pub fn binarize(x: nd.Array<f64>, threshold: f64 = 0.0) -> nd.Array<f64> fails { Error } { let (rows, cols) = table(x)?; grid([if t > threshold { 1.0 } else { 0.0 } for t in x.values()], rows, cols)? }
+pub fn binarize(x: arr.Array<f64>, threshold: f64 = 0.0) -> arr.Array<f64> fails { Error } { let (rows, cols) = table(x)?; grid([if t > threshold { 1.0 } else { 0.0 } for t in x.values()], rows, cols)? }
 
 /// Every product of up to `degree` columns.
 @derive(Copy)
 pub struct PolynomialFeatures { pub degree: u64 = 2, pub interaction_only: bool = false, pub include_bias: bool = true }
-pub fn PolynomialFeatures.transform(o: PolynomialFeatures, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn PolynomialFeatures.transform(o: PolynomialFeatures, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table(x)?
     let terms: Vec<Vec<u64>> = [[]]
     let from: u64 = 0
@@ -113,7 +113,7 @@ pub fn PolynomialFeatures.transform(o: PolynomialFeatures, x: nd.Array<f64>) -> 
 
 /// The distinct values of each column, in order.
 pub struct Categories { pub values: Vec<Vec<f64>> }
-pub fn fit_categories(x: nd.Array<f64>) -> Categories fails { Error } {
+pub fn fit_categories(x: arr.Array<f64>) -> Categories fails { Error } {
     let (_, cols) = table(x)?
     let out: Vec<Vec<f64>> = []
     for j in 0..cols {
@@ -125,7 +125,7 @@ pub fn fit_categories(x: nd.Array<f64>) -> Categories fails { Error } {
 }
 priv fn category(u: [f64], t: f64) -> Option<u64> { for i in 0..u.len() { if u[i] == t { return .Some(i) } }; .None }
 /// `OrdinalEncoder`: the number of each value's category. Unknown values are an error.
-pub fn Categories.ordinal(c: Categories, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn Categories.ordinal(c: Categories, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, c.values.len())?
     let out: Vec<f64> = []
     let v = x.values()
@@ -134,7 +134,7 @@ pub fn Categories.ordinal(c: Categories, x: nd.Array<f64>) -> nd.Array<f64> fail
 }
 /// `OneHotEncoder`: a column of 0 and 1 per category. Unknown values are an error, or all
 /// zeros with `ignore_unknown`; `drop_first` leaves out each column's first category.
-pub fn Categories.one_hot(c: Categories, x: nd.Array<f64>, drop_first: bool = false, ignore_unknown: bool = false) -> nd.Array<f64> fails { Error } {
+pub fn Categories.one_hot(c: Categories, x: arr.Array<f64>, drop_first: bool = false, ignore_unknown: bool = false) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, c.values.len())?
     let skip: u64 = if drop_first { 1 } else { 0 }
     let wide: u64 = 0
@@ -168,7 +168,7 @@ pub enum Bins { Uniform, Quantile }
 @derive(Copy)
 pub struct KBinsDiscretizer { pub n_bins: u64 = 5, pub strategy: Bins = .Quantile }
 pub struct Binned { pub edges: Vec<Vec<f64>> }
-pub fn KBinsDiscretizer.fit(o: KBinsDiscretizer, x: nd.Array<f64>) -> Binned fails { Error } {
+pub fn KBinsDiscretizer.fit(o: KBinsDiscretizer, x: arr.Array<f64>) -> Binned fails { Error } {
     need(o.n_bins >= 2, "n_bins")?
     let (_, cols) = table(x)?
     let edges: Vec<Vec<f64>> = []
@@ -196,7 +196,7 @@ priv fn averaged(s: [f64], q: f64) -> f64 {
     let a = s[if i == 0 { 0 } else { i - 1 }]
     (a + s[std.num.min(i, s.len() - 1)]) / 2.0
 }
-pub fn Binned.transform(b: Binned, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn Binned.transform(b: Binned, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, b.edges.len())?
     let v = x.values()
     let out: Vec<f64> = []
@@ -213,7 +213,7 @@ pub fn Binned.transform(b: Binned, x: nd.Array<f64>) -> nd.Array<f64> fails { Er
 @derive(Copy)
 pub struct QuantileTransformer { pub n_quantiles: u64 = 1000 }
 pub struct Quantiles { priv marks: Vec<f64>, priv columns: Vec<Vec<f64>> }
-pub fn QuantileTransformer.fit(o: QuantileTransformer, x: nd.Array<f64>) -> Quantiles fails { Error } {
+pub fn QuantileTransformer.fit(o: QuantileTransformer, x: arr.Array<f64>) -> Quantiles fails { Error } {
     let (rows, cols) = table(x)?
     let n = std.num.min(o.n_quantiles, rows)
     need(n >= 2, "n_quantiles")?
@@ -222,7 +222,7 @@ pub fn QuantileTransformer.fit(o: QuantileTransformer, x: nd.Array<f64>) -> Quan
     for j in 0..cols { let c = sorted(column(x, j)); columns.push([averaged(c, q * 100.0) for q in marks]) }
     Quantiles { marks: move marks, columns: move columns }
 }
-pub fn Quantiles.transform(m: Quantiles, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn Quantiles.transform(m: Quantiles, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.columns.len())?
     let v = x.values()
     let n = m.marks.len()
@@ -241,7 +241,7 @@ pub fn Quantiles.transform(m: Quantiles, x: nd.Array<f64>) -> nd.Array<f64> fail
 
 /// Bends each column towards a normal distribution (Yeo-Johnson), then standardises it.
 pub struct PowerTransformer { pub lambdas: Vec<f64>, priv scaler: Scaler }
-pub fn fit_power(x: nd.Array<f64>) -> PowerTransformer fails { Error } {
+pub fn fit_power(x: arr.Array<f64>) -> PowerTransformer fails { Error } {
     let (rows, cols) = table(x)?
     let lambdas: Vec<f64> = []
     let bent: Vec<f64> = [0.0 for _ in 0..rows * cols]
@@ -273,7 +273,7 @@ priv fn yeo_johnson(x: f64, l: f64) -> f64 {
     if x >= 0.0 { return if l.abs() < 2.2e-16 { (1.0 + x).ln() } else { ((1.0 + x).pow(l) - 1.0) / l } }
     if (l - 2.0).abs() < 2.2e-16 { -(1.0 - x).ln() } else { -((1.0 - x).pow(2.0 - l) - 1.0) / (2.0 - l) }
 }
-pub fn PowerTransformer.transform(p: PowerTransformer, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn PowerTransformer.transform(p: PowerTransformer, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, p.lambdas.len())?
     let v = x.values()
     p.scaler.transform(grid([yeo_johnson(v[i], p.lambdas[i % cols]) for i in 0..v.len()], rows, cols)?)?
@@ -283,7 +283,7 @@ pub fn PowerTransformer.transform(p: PowerTransformer, x: nd.Array<f64>) -> nd.A
 pub enum Fill { Mean, Median, MostFrequent, Constant(f64) }
 /// What to put in place of NaN in each column. A column with nothing but NaN is an error.
 pub struct Imputer { pub values: Vec<f64> }
-pub fn fit_imputer(x: nd.Array<f64>, strategy: Fill = .Mean) -> Imputer fails { Error } {
+pub fn fit_imputer(x: arr.Array<f64>, strategy: Fill = .Mean) -> Imputer fails { Error } {
     let (_, cols) = shape_of(x)?
     let out: Vec<f64> = []
     for j in 0..cols {
@@ -305,8 +305,8 @@ pub fn fit_imputer(x: nd.Array<f64>, strategy: Fill = .Mean) -> Imputer fails { 
     }
     Imputer { values: move out }
 }
-priv fn shape_of(x: nd.Array<f64>) -> (u64, u64) fails { Error } { let s = x.shape(); if s.len() != 2 || s[0] == 0 || s[1] == 0 { fail Error.BadShape }; (s[0], s[1]) }
-pub fn Imputer.transform(m: Imputer, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+priv fn shape_of(x: arr.Array<f64>) -> (u64, u64) fails { Error } { let s = x.shape(); if s.len() != 2 || s[0] == 0 || s[1] == 0 { fail Error.BadShape }; (s[0], s[1]) }
+pub fn Imputer.transform(m: Imputer, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = shape_of(x)?
     same_len(m.values.len(), cols)?
     let v = x.values()
@@ -314,7 +314,7 @@ pub fn Imputer.transform(m: Imputer, x: nd.Array<f64>) -> nd.Array<f64> fails { 
 }
 /// Fills each gap with the mean of that column in the `n_neighbors` rows of `known` closest in
 /// the columns both rows have.
-pub fn knn_impute(known: nd.Array<f64>, x: nd.Array<f64>, n_neighbors: u64 = 5) -> nd.Array<f64> fails { Error } {
+pub fn knn_impute(known: arr.Array<f64>, x: arr.Array<f64>, n_neighbors: u64 = 5) -> arr.Array<f64> fails { Error } {
     let (n, cols) = shape_of(known)?
     let (rows, wide) = shape_of(x)?
     same_len(cols, wide)?

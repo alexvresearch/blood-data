@@ -158,7 +158,7 @@ pub struct TreeClassifier { pub classes: Vec<i64>, priv trees: Vec<Tree> }
 /// One or more trees that average their answers.
 pub struct TreeRegressor { priv trees: Vec<Tree>, priv shift: f64 }
 
-pub fn DecisionTreeClassifier.fit(o: DecisionTreeClassifier, x: nd.Array<f64>, y: [i64], sample_weight: Option<Vec<f64>> = .None) -> TreeClassifier fails { Error } {
+pub fn DecisionTreeClassifier.fit(o: DecisionTreeClassifier, x: arr.Array<f64>, y: [i64], sample_weight: Option<Vec<f64>> = .None) -> TreeClassifier fails { Error } {
     let (rows, cols) = table(x)?
     same_len(rows, y.len())?
     let (classes, codes) = classes_of(y)
@@ -168,7 +168,7 @@ pub fn DecisionTreeClassifier.fit(o: DecisionTreeClassifier, x: nd.Array<f64>, y
     let t = grow(x.values(), cols, nums([c.to_f64() for c in codes]), w, [i for i in 0..rows if w[i] != 0.0], classes.len(), .Some(o.criterion), limits(o.max_depth, o.min_samples_split, o.min_samples_leaf, o.min_impurity_decrease, cols)?, mut r)
     TreeClassifier { classes: move classes, trees: [move t] }
 }
-pub fn DecisionTreeRegressor.fit(o: DecisionTreeRegressor, x: nd.Array<f64>, y: [f64], sample_weight: Option<Vec<f64>> = .None) -> TreeRegressor fails { Error } {
+pub fn DecisionTreeRegressor.fit(o: DecisionTreeRegressor, x: arr.Array<f64>, y: [f64], sample_weight: Option<Vec<f64>> = .None) -> TreeRegressor fails { Error } {
     let (rows, cols) = table(x)?
     same_len(rows, y.len())?
     all_finite(y)?
@@ -179,7 +179,7 @@ pub fn DecisionTreeRegressor.fit(o: DecisionTreeRegressor, x: nd.Array<f64>, y: 
     let t = grow(x.values(), cols, nums([t - shift for t in y]), w, [i for i in 0..rows if w[i] != 0.0], 3, .None, limits(o.max_depth, o.min_samples_split, o.min_samples_leaf, o.min_impurity_decrease, cols)?, mut r)
     TreeRegressor { trees: [move t], shift }
 }
-pub fn TreeClassifier.predict_proba(m: TreeClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn TreeClassifier.predict_proba(m: TreeClassifier, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.trees[0].cols)?
     let k = m.classes.len()
     let out: Vec<f64> = [0.0 for _ in 0..rows * k]
@@ -187,8 +187,8 @@ pub fn TreeClassifier.predict_proba(m: TreeClassifier, x: nd.Array<f64>) -> nd.A
     for t in m.trees { for i in 0..rows { let l = leaf_of(t, x.values()[i * cols..i * cols + cols]); for c in 0..k { out[i * k + c] += share * t.values[l * k + c] } } }
     grid(move out, rows, k)?
 }
-pub fn TreeClassifier.predict(m: TreeClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
-pub fn TreeRegressor.predict(m: TreeRegressor, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+pub fn TreeClassifier.predict(m: TreeClassifier, x: arr.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn TreeRegressor.predict(m: TreeRegressor, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.trees[0].cols)?
     let out: Vec<f64> = [0.0 for _ in 0..rows]
     for t in m.trees { for i in 0..rows { out[i] += t.values[leaf_of(t, x.values()[i * cols..i * cols + cols])] } }
@@ -232,7 +232,7 @@ pub struct RandomForestRegressor {
     pub n_estimators: u64 = 100, pub max_depth: u64 = 1000000, pub min_samples_split: u64 = 2, pub min_samples_leaf: u64 = 1,
     pub max_features: MaxFeatures = .All, pub bootstrap: bool = true, pub extra: bool = false, pub seed: u64 = 0,
 }
-priv fn plant(x: nd.Array<f64>, y: [f64], k: u64, how: Option<Criterion>, lim: Limits, n: u64, bootstrap: bool, seed: u64) -> Vec<Tree> fails { Error } {
+priv fn plant(x: arr.Array<f64>, y: [f64], k: u64, how: Option<Criterion>, lim: Limits, n: u64, bootstrap: bool, seed: u64) -> Vec<Tree> fails { Error } {
     need(n > 0, "n_estimators")?
     let (rows, cols) = table(x)?
     let ones: Vec<f64> = [1.0 for _ in 0..rows]
@@ -245,7 +245,7 @@ priv fn plant(x: nd.Array<f64>, y: [f64], k: u64, how: Option<Criterion>, lim: L
     }
     move out
 }
-pub fn RandomForestClassifier.fit(o: RandomForestClassifier, x: nd.Array<f64>, y: [i64]) -> TreeClassifier fails { Error } {
+pub fn RandomForestClassifier.fit(o: RandomForestClassifier, x: arr.Array<f64>, y: [i64]) -> TreeClassifier fails { Error } {
     let (rows, cols) = table(x)?
     same_len(rows, y.len())?
     let (classes, codes) = classes_of(y)
@@ -254,7 +254,7 @@ pub fn RandomForestClassifier.fit(o: RandomForestClassifier, x: nd.Array<f64>, y
     let trees = plant(x, nums([c.to_f64() for c in codes]), classes.len(), .Some(o.criterion), lim, o.n_estimators, o.bootstrap && !o.extra, o.seed)?
     TreeClassifier { classes: move classes, trees: move trees }
 }
-pub fn RandomForestRegressor.fit(o: RandomForestRegressor, x: nd.Array<f64>, y: [f64]) -> TreeRegressor fails { Error } {
+pub fn RandomForestRegressor.fit(o: RandomForestRegressor, x: arr.Array<f64>, y: [f64]) -> TreeRegressor fails { Error } {
     let (rows, cols) = table(x)?
     same_len(rows, y.len())?
     all_finite(y)?
@@ -271,7 +271,7 @@ pub struct GradientBoostingRegressor { pub learning_rate: f64 = 0.1, pub n_estim
 pub struct GradientBoostingClassifier { pub learning_rate: f64 = 0.1, pub n_estimators: u64 = 100, pub max_depth: u64 = 3, pub min_samples_split: u64 = 2, pub min_samples_leaf: u64 = 1 }
 /// `k` running scores per row; tree `i` adds to score `i % k`.
 priv struct Boosted { start: Vec<f64>, trees: Vec<Tree>, rate: f64 }
-priv fn boosted_scores(m: Boosted, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+priv fn boosted_scores(m: Boosted, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.trees[0].cols)?
     let k = m.start.len()
     let out: Vec<f64> = [m.start[i % k] for i in 0..rows * k]
@@ -280,7 +280,7 @@ priv fn boosted_scores(m: Boosted, x: nd.Array<f64>) -> Vec<f64> fails { Error }
 }
 pub struct BoostedRegressor { priv model: Boosted }
 pub struct BoostedClassifier { pub classes: Vec<i64>, priv model: Boosted }
-pub fn GradientBoostingRegressor.fit(o: GradientBoostingRegressor, x: nd.Array<f64>, y: [f64]) -> BoostedRegressor fails { Error } {
+pub fn GradientBoostingRegressor.fit(o: GradientBoostingRegressor, x: arr.Array<f64>, y: [f64]) -> BoostedRegressor fails { Error } {
     let (rows, cols) = table(x)?
     same_len(rows, y.len())?
     all_finite(y)?
@@ -297,9 +297,9 @@ pub fn GradientBoostingRegressor.fit(o: GradientBoostingRegressor, x: nd.Array<f
     }
     BoostedRegressor { model: move m }
 }
-pub fn BoostedRegressor.predict(m: BoostedRegressor, x: nd.Array<f64>) -> Vec<f64> fails { Error } { boosted_scores(m.model, x)? }
+pub fn BoostedRegressor.predict(m: BoostedRegressor, x: arr.Array<f64>) -> Vec<f64> fails { Error } { boosted_scores(m.model, x)? }
 pub fn BoostedRegressor.feature_importances(m: BoostedRegressor) -> Vec<f64> { mean_importance(m.model.trees) }
-pub fn GradientBoostingClassifier.fit(o: GradientBoostingClassifier, x: nd.Array<f64>, y: [i64]) -> BoostedClassifier fails { Error } {
+pub fn GradientBoostingClassifier.fit(o: GradientBoostingClassifier, x: arr.Array<f64>, y: [i64]) -> BoostedClassifier fails { Error } {
     let (rows, cols) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     need(o.n_estimators > 0, "n_estimators")?
@@ -332,7 +332,7 @@ pub fn GradientBoostingClassifier.fit(o: GradientBoostingClassifier, x: nd.Array
     }
     BoostedClassifier { classes: move classes, model: move m }
 }
-pub fn BoostedClassifier.predict_proba(m: BoostedClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn BoostedClassifier.predict_proba(m: BoostedClassifier, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let z = boosted_scores(m.model, x)?
     let n = m.classes.len()
     if n == 2 { let p: Vec<f64> = []; for t in z { p.push(sigmoid(-t)); p.push(sigmoid(t)) }; return grid(move p, z.len(), 2)? }
@@ -340,14 +340,14 @@ pub fn BoostedClassifier.predict_proba(m: BoostedClassifier, x: nd.Array<f64>) -
     soften(mut z, n)
     grid(move z, rows, n)?
 }
-pub fn BoostedClassifier.predict(m: BoostedClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn BoostedClassifier.predict(m: BoostedClassifier, x: arr.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
 pub fn BoostedClassifier.feature_importances(m: BoostedClassifier) -> Vec<f64> { mean_importance(m.model.trees) }
 
 /// Small trees that each pay more attention to the rows the ones before got wrong (SAMME).
 @derive(Copy)
 pub struct AdaBoostClassifier { pub n_estimators: u64 = 50, pub learning_rate: f64 = 1.0, pub max_depth: u64 = 1 }
 pub struct AdaBoosted { pub classes: Vec<i64>, priv trees: Vec<TreeClassifier>, pub weights: Vec<f64> }
-pub fn AdaBoostClassifier.fit(o: AdaBoostClassifier, x: nd.Array<f64>, y: [i64]) -> AdaBoosted fails { Error } {
+pub fn AdaBoostClassifier.fit(o: AdaBoostClassifier, x: arr.Array<f64>, y: [i64]) -> AdaBoosted fails { Error } {
     let (rows, _) = table(x)?
     let (classes, _) = two_or_more(y, rows)?
     let k = classes.len().to_f64()
@@ -370,7 +370,7 @@ pub fn AdaBoostClassifier.fit(o: AdaBoostClassifier, x: nd.Array<f64>, y: [i64])
     }
     move out
 }
-pub fn AdaBoosted.predict(m: AdaBoosted, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn AdaBoosted.predict(m: AdaBoosted, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
     let (rows, _) = table(x)?
     let k = m.classes.len()
     let votes: Vec<f64> = [0.0 for _ in 0..rows * k]

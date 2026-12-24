@@ -1,7 +1,7 @@
 /// Times `learn` on the data written by `sklearn_bench.py`, case for case.
 namespace bench
 
-struct Table { x: nd.Array<f64>, y: Vec<i64>, b: Vec<i64>, t: Vec<f64>, sx: nd.Array<f64>, sy: Vec<i64>, sb: Vec<i64>, st: Vec<f64>, q: nd.Array<f64>, qy: Vec<i64>, start: nd.Array<f64> }
+struct Table { x: arr.Array<f64>, y: Vec<i64>, b: Vec<i64>, t: Vec<f64>, sx: arr.Array<f64>, sy: Vec<i64>, sb: Vec<i64>, st: Vec<f64>, q: arr.Array<f64>, qy: Vec<i64>, start: arr.Array<f64> }
 
 const MODEL_CASES: [str; 22] = [
     "StandardScaler", "LinearRegression", "Ridge", "Lasso", "LogisticRegression, 2 classes", "LogisticRegression, 4 classes", "GaussianNB",
@@ -41,7 +41,7 @@ fn run_model(which: u64, d: Table) -> f64 fails { learn.Error } {
 }
 
 /// `bench models DIR [CASE..]`
-fn time_models(args: [str]) needs { std.sys.Stdio, std.sys.Fs } fails { learn.Error, df.Error, csv.Error, nd.Error, std.sys.IoError, std.Malformed } {
+fn time_models(args: [str]) needs { std.sys.Stdio, std.sys.Fs } fails { learn.Error, df.Error, csv.Error, arr.Error, std.sys.IoError, std.Malformed } {
     let f = df.read_csv(std.sys.Fs.read_text("${args[0]}/x.csv")?)?
     let names = ["c$i" for i in 0u64..20]
     let x = f.to_array(names)?

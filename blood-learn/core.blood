@@ -16,7 +16,7 @@ pub enum Error {
 }
 
 /// The `(rows, columns)` of a non-empty, finite 2-D array.
-priv fn table(x: nd.Array<f64>) -> (u64, u64) fails { Error } {
+priv fn table(x: arr.Array<f64>) -> (u64, u64) fails { Error } {
     let s = x.shape()
     if s.len() != 2 || s[0] == 0 || s[1] == 0 { fail Error.BadShape }
     all_finite(x.values())?
@@ -140,7 +140,7 @@ priv fn symmetric_eigen(move a: Vec<f64>, n: u64) -> (Vec<f64>, Vec<f64>) fails 
 }
 
 /// Rows and columns, after checking the table has the `want` columns a model was fitted with.
-priv fn table_like(x: nd.Array<f64>, want: u64) -> (u64, u64) fails { Error } {
+priv fn table_like(x: arr.Array<f64>, want: u64) -> (u64, u64) fails { Error } {
     let (rows, cols) = table(x)?
     if cols != want { fail Error.BadLength { expected: want, actual: cols } }
     (rows, cols)
@@ -148,11 +148,11 @@ priv fn table_like(x: nd.Array<f64>, want: u64) -> (u64, u64) fails { Error } {
 priv fn same_len(want: u64, got: u64) fails { Error } { if want != got { fail Error.BadLength { expected: want, actual: got } } }
 priv fn need(ok: bool, name: str) fails { Error } { if !ok { fail Error.BadOption { name: name.clone() } } }
 
-priv fn grid(move v: Vec<f64>, rows: u64, cols: u64) -> nd.Array<f64> fails { Error } {
-    try { nd.from_vec<f64>(move v, [rows, cols])? } catch { _ => fail Error.BadShape }
+priv fn grid(move v: Vec<f64>, rows: u64, cols: u64) -> arr.Array<f64> fails { Error } {
+    try { arr.from_vec<f64>(move v, [rows, cols])? } catch { _ => fail Error.BadShape }
 }
 /// The chosen rows of a table.
-pub fn take_rows(x: nd.Array<f64>, rows: [u64]) -> nd.Array<f64> fails { Error } {
+pub fn take_rows(x: arr.Array<f64>, rows: [u64]) -> arr.Array<f64> fails { Error } {
     let (n, cols) = table(x)?
     let v = x.values()
     let out: Vec<f64> = Vec.with_capacity<f64>(rows.len() * cols)
@@ -163,7 +163,7 @@ pub fn take_rows(x: nd.Array<f64>, rows: [u64]) -> nd.Array<f64> fails { Error }
     grid(move out, rows.len(), cols)?
 }
 /// The chosen entries of a list, such as the labels of the rows in a fold.
-pub fn take<T: nd.Elem + std.Copy>(v: [T], rows: [u64]) -> Vec<T> from {} {
+pub fn take<T: arr.Elem + std.Copy>(v: [T], rows: [u64]) -> Vec<T> from {} {
     let out: Vec<T> = Vec.with_capacity<T>(rows.len())
     for r in rows { out.push(v[r].own()) }
     move out
@@ -190,7 +190,7 @@ priv fn find(v: [i64], x: i64) -> u64 {
 /// Index of the largest number; the first wins ties.
 priv fn argmax(v: [f64]) -> u64 { let b: u64 = 0; for i in 1..v.len() { if v[i] > v[b] { b = i } }; b }
 /// The class with the highest score in each row.
-priv fn pick(classes: [i64], scores: nd.Array<f64>) -> Vec<i64> {
+priv fn pick(classes: [i64], scores: arr.Array<f64>) -> Vec<i64> {
     let k = classes.len()
     let v = scores.values()
     [classes[argmax(v[i * k..i * k + k])] for i in 0..v.len() / std.num.max(k, 1)]

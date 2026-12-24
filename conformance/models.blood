@@ -1,12 +1,12 @@
 namespace conform
 
 /// Reads `ROWSxCOLS:v v v`.
-fn read_grid(s: str) -> nd.Array<f64> fails { std.Malformed, nd.Error } {
+fn read_grid(s: str) -> arr.Array<f64> fails { std.Malformed, arr.Error } {
     let parts = std.text.split(s, ":")
     let dims = std.text.split(parts[0], "x")
     let size = [whole_number(d)?.to_u64() for d in dims]
     let v: Vec<f64> = if parts[1].is_empty() { [] } else { [real(x)? for x in std.text.split(parts[1], " ")] }
-    nd.from_vec<f64>(move v, size)?
+    arr.from_vec<f64>(move v, size)?
 }
 fn real(s: str) -> f64 fails { std.Malformed } {
     match s { "nan" => std.f64.NAN, "inf" => std.f64.INFINITY, "-inf" => -std.f64.INFINITY, _ => std.num.parse_f64(s)? }
@@ -28,13 +28,13 @@ fn same_numbers(want: [f64], got: [f64], tol: f64) -> bool {
 
 fn ints(v: [i64]) -> Vec<f64> { [x.to_f64() for x in v] }
 fn places(v: [u64]) -> Vec<f64> { [x.to_f64() for x in v] }
-fn labels(a: nd.Array<f64>) -> Vec<i64> { [x.to_i64() for x in a.values()] }
+fn labels(a: arr.Array<f64>) -> Vec<i64> { [x.to_i64() for x in a.values()] }
 fn all_of(parts: [Vec<f64>]) -> Vec<f64> { let out: Vec<f64> = []; for p in parts { for x in p { out.push(x) } }; move out }
-fn both(a: nd.Array<f64>, b: nd.Array<f64>) -> Vec<f64> { all_of([a.values().to_vec(), b.values().to_vec()]) }
-fn scaled(s: learn.Scaler, q: nd.Array<f64>) -> Vec<f64> fails { learn.Error } { both(s.transform(q)?, s.inverse_transform(q)?) }
-fn line(m: learn.LinearModel, q: nd.Array<f64>) -> Vec<f64> fails { learn.Error } { all_of([m.coef.clone(), [m.intercept], m.predict(q)?]) }
+fn both(a: arr.Array<f64>, b: arr.Array<f64>) -> Vec<f64> { all_of([a.values().to_vec(), b.values().to_vec()]) }
+fn scaled(s: learn.Scaler, q: arr.Array<f64>) -> Vec<f64> fails { learn.Error } { both(s.transform(q)?, s.inverse_transform(q)?) }
+fn line(m: learn.LinearModel, q: arr.Array<f64>) -> Vec<f64> fails { learn.Error } { all_of([m.coef.clone(), [m.intercept], m.predict(q)?]) }
 fn lines(m: learn.LinearClassifier) -> Vec<f64> { let out: Vec<f64> = []; for c in m.coef { for x in c { out.push(x) } }; for b in m.intercept { out.push(b) }; move out }
-fn guess(p: nd.Array<f64>, move l: Vec<i64>) -> Vec<f64> { all_of([p.values().to_vec(), ints(l)]) }
+fn guess(p: arr.Array<f64>, move l: Vec<i64>) -> Vec<f64> { all_of([p.values().to_vec(), ints(l)]) }
 /// 2 for every held-back row, 1 for every training row, fold by fold.
 fn marks(folds: [learn.Fold], n: u64) -> Vec<f64> {
     let out: Vec<f64> = []
@@ -52,7 +52,7 @@ fn kernel_of(p: [str], n: [f64], at: u64) -> Option<learn.Kernel> {
     .Some(match p[at] { "linear" => .Linear, "rbf" => .Rbf { gamma }, "poly" => .Poly { gamma, degree: n[at + 2], coef0: n[at + 3] }, _ => .Sigmoid { gamma, coef0: n[at + 3] } })
 }
 
-fn prepare(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
+fn prepare(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
     .Some(match op {
         "standard" => scaled(learn.StandardScaler { with_mean: n[0] == 1.0, with_std: n[1] == 1.0 }.fit(a[0])?, a[1])?,
         "robust" => scaled(learn.RobustScaler { with_centering: n[0] == 1.0, with_scaling: n[1] == 1.0, low: n[2], high: n[3] }.fit(a[0])?, a[1])?,
@@ -74,7 +74,7 @@ fn prepare(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> 
     })
 }
 
-fn regress(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
+fn regress(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
     if a.len() < 3 { return .None }
     let x = a[0]
     let y = a[1].values()
@@ -107,7 +107,7 @@ fn regress(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> 
     })
 }
 
-fn classify(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
+fn classify(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
     if a.len() < 3 { return .None }
     let x = a[0]
     let y = labels(a[1])
@@ -141,9 +141,9 @@ fn classify(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>>
         _ => return .None,
     })
 }
-fn scored(m: learn.ScoreClassifier, q: nd.Array<f64>) -> Vec<f64> fails { learn.Error } { guess(m.predict_proba(q)?, m.predict(q)?) }
+fn scored(m: learn.ScoreClassifier, q: arr.Array<f64>) -> Vec<f64> fails { learn.Error } { guess(m.predict_proba(q)?, m.predict(q)?) }
 
-fn measure(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
+fn measure(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
     if a.len() < 2 { return .None }
     let u = a[0].values()
     let v = a[1].values()
@@ -227,10 +227,10 @@ fn measure(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> 
     })
 }
 
-fn guess_first(l: [i64], p: nd.Array<f64>) -> Vec<f64> { all_of([ints(l), p.values().to_vec()]) }
+fn guess_first(l: [i64], p: arr.Array<f64>) -> Vec<f64> { all_of([ints(l), p.values().to_vec()]) }
 
 /// Clusterings, splits and other operations with inputs of their own.
-fn group(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
+fn group(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
     if a.is_empty() { return .None }
     let x = a[0]
     let rows = x.shape()[0]
@@ -267,11 +267,11 @@ fn group(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> fa
 
 /// What `learn` answers to a recorded case: nothing where it refuses, and `Unknown` for an
 /// operation that has no replay.
-fn answer(line: str) -> (Verdict, Vec<f64>) fails { std.Malformed, nd.Error } {
+fn answer(line: str) -> (Verdict, Vec<f64>) fails { std.Malformed, arr.Error } {
     let f = std.text.split(line, "\t")
     let p = std.text.split(f[1], "|")
     let n: Vec<f64> = [try { real(x)? } catch { _ => -1.0 } for x in p]
-    let a: Vec<nd.Array<f64>> = if f[2].is_empty() { [] } else { [read_grid(t)? for t in std.text.split(f[2], ";")] }
+    let a: Vec<arr.Array<f64>> = if f[2].is_empty() { [] } else { [read_grid(t)? for t in std.text.split(f[2], ";")] }
     try {
         if prepare(f[0], p, n, a)? is .Some(r) { return (.Same, r.clone()) }
         if regress(f[0], p, n, a)? is .Some(r) { return (.Same, r.clone()) }
@@ -282,7 +282,7 @@ fn answer(line: str) -> (Verdict, Vec<f64>) fails { std.Malformed, nd.Error } {
     } catch { _ => (.Different, []) }
 }
 /// Replays one recorded scikit-learn case.
-pub fn check_model(line: str) -> Verdict fails { std.Malformed, nd.Error } {
+pub fn check_model(line: str) -> Verdict fails { std.Malformed, arr.Error } {
     let (state, got) = answer(line)?
     if state == .Unknown { return .Unknown }
     let f = std.text.split(line, "\t")
@@ -291,7 +291,7 @@ pub fn check_model(line: str) -> Verdict fails { std.Malformed, nd.Error } {
     if same_numbers(want, got, real(f[4])?) { .Same } else { .Different }
 }
 /// The answer to a case as text, to compare by eye.
-pub fn show_model(line: str) -> str fails { std.Malformed, nd.Error } {
+pub fn show_model(line: str) -> str fails { std.Malformed, arr.Error } {
     let (state, got) = answer(line)?
     if state != .Same { return "!" }
     std.text.join(["$x" for x in got], " ")

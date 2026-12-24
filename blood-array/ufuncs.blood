@@ -1,5 +1,5 @@
 /// Elementwise functions, named as in NumPy.
-namespace nd
+namespace arr
 
 pub fn View.sqrt<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.sqrt()) }? }
 pub fn Array.sqrt<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().sqrt()? }

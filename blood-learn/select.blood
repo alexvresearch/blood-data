@@ -119,7 +119,7 @@ pub fn train_test_split_stratified(y: [i64], test_size: f64 = 0.25, seed: u64 = 
 /// Runs `score` on every fold, given the training rows, their answers, the test rows and
 /// theirs:
 /// `cross_val_score(x, y, folds) { a, b, c, d => learn.r2_score(d, learn.Ridge {}.fit(a, b)?.predict(c)?)? }?`
-pub fn cross_val_score<T: nd.Elem + std.Copy>(x: nd.Array<f64>, y: [T], folds: [Fold], score: (nd.Array<f64>, [T], nd.Array<f64>, [T]) -> f64 fails E) -> Vec<f64> fails { Error, E } {
+pub fn cross_val_score<T: arr.Elem + std.Copy>(x: arr.Array<f64>, y: [T], folds: [Fold], score: (arr.Array<f64>, [T], arr.Array<f64>, [T]) -> f64 fails E) -> Vec<f64> fails { Error, E } {
     let (rows, _) = table(x)?
     same_len(rows, y.len())?
     let out: Vec<f64> = []
@@ -128,7 +128,7 @@ pub fn cross_val_score<T: nd.Elem + std.Copy>(x: nd.Array<f64>, y: [T], folds: [
 }
 
 /// Columns whose variance is above `threshold`.
-pub fn variance_threshold(x: nd.Array<f64>, threshold: f64 = 0.0) -> Vec<u64> fails { Error } {
+pub fn variance_threshold(x: arr.Array<f64>, threshold: f64 = 0.0) -> Vec<u64> fails { Error } {
     let (rows, cols) = table(x)?
     let v = x.values()
     let means = column_means(v, rows, cols)
@@ -142,7 +142,7 @@ pub fn variance_threshold(x: nd.Array<f64>, threshold: f64 = 0.0) -> Vec<u64> fa
     move out
 }
 /// How well each column alone tells the classes apart: the F statistic and its p-value.
-pub fn f_classif(x: nd.Array<f64>, y: [i64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
+pub fn f_classif(x: arr.Array<f64>, y: [i64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
     let (rows, cols) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let v = x.values()
@@ -169,7 +169,7 @@ pub fn f_classif(x: nd.Array<f64>, y: [i64]) -> (Vec<f64>, Vec<f64>) fails { Err
     (move f, move p)
 }
 /// How well each column alone predicts `y` along a line: the F statistic and its p-value.
-pub fn f_regression(x: nd.Array<f64>, y: [f64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
+pub fn f_regression(x: arr.Array<f64>, y: [f64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
     let c = centre(x, y, true)?
     let f: Vec<f64> = []
     let p: Vec<f64> = []
@@ -186,7 +186,7 @@ pub fn f_regression(x: nd.Array<f64>, y: [f64]) -> (Vec<f64>, Vec<f64>) fails { 
     (move f, move p)
 }
 /// Chi-squared statistic between each column of counts and the classes, and its p-value.
-pub fn chi2(x: nd.Array<f64>, y: [i64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
+pub fn chi2(x: arr.Array<f64>, y: [i64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
     let (rows, cols) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let v = x.values()
@@ -216,7 +216,7 @@ pub fn select_k_best(scores: [f64], k: u64) -> Vec<u64> {
     move line
 }
 /// The chosen columns of a table.
-pub fn take_columns(x: nd.Array<f64>, columns: [u64]) -> nd.Array<f64> fails { Error } {
+pub fn take_columns(x: arr.Array<f64>, columns: [u64]) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table(x)?
     for c in columns { if c >= cols { fail Error.BadLength { expected: cols, actual: c } } }
     let v = x.values()
@@ -299,14 +299,14 @@ pub fn select_fdr(p: [f64], alpha: f64 = 0.05) -> Vec<u64> {
 }
 /// The place of the best setting, and the mean score of each over the folds. `score` gets a
 /// setting and what `cross_val_score` gives.
-pub fn grid_search<P, T: nd.Elem + std.Copy>(grid: [P], x: nd.Array<f64>, y: [T], folds: [Fold], score: (P, nd.Array<f64>, [T], nd.Array<f64>, [T]) -> f64 fails E) -> (u64, Vec<f64>) fails { Error, E } {
+pub fn grid_search<P, T: arr.Elem + std.Copy>(grid: [P], x: arr.Array<f64>, y: [T], folds: [Fold], score: (P, arr.Array<f64>, [T], arr.Array<f64>, [T]) -> f64 fails E) -> (u64, Vec<f64>) fails { Error, E } {
     need(grid.len() > 0, "grid")?
     let out: Vec<f64> = []
     for p in grid { out.push(mean_of(cross_val_score(x, y, folds) { a, b, c, d => score(p, a, b, c, d)? }?)) }
     (argmax(out), move out)
 }
 /// How much `score` drops when each column is shuffled, on average over `repeats`.
-pub fn permutation_importance(x: nd.Array<f64>, score: nd.Array<f64> -> f64 fails E, repeats: u64 = 5, seed: u64 = 0) -> Vec<f64> fails { Error, E } {
+pub fn permutation_importance(x: arr.Array<f64>, score: arr.Array<f64> -> f64 fails E, repeats: u64 = 5, seed: u64 = 0) -> Vec<f64> fails { Error, E } {
     let (rows, cols) = table(x)?
     let base = score(x)?
     let r = std.rand.seeded(seed)
@@ -324,4 +324,4 @@ pub fn permutation_importance(x: nd.Array<f64>, score: nd.Array<f64> -> f64 fail
     }
     move out
 }
-priv fn grid_of(move v: Vec<f64>, rows: u64, cols: u64) -> nd.Array<f64> fails { Error } { grid(move v, rows, cols)? }
+priv fn grid_of(move v: Vec<f64>, rows: u64, cols: u64) -> arr.Array<f64> fails { Error } { grid(move v, rows, cols)? }

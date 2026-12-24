@@ -17,7 +17,7 @@ priv fn affinity(a: [f64], b: [f64], k: Kernel) -> f64 {
     }
 }
 /// `gamma="scale"`: one over the number of columns times the variance of all values.
-pub fn gamma_scale(x: nd.Array<f64>) -> f64 fails { Error } {
+pub fn gamma_scale(x: arr.Array<f64>) -> f64 fails { Error } {
     let (_, cols) = table(x)?
     let m = mean_of(x.values())
     let s: f64 = 0.0
@@ -26,7 +26,7 @@ pub fn gamma_scale(x: nd.Array<f64>) -> f64 fails { Error } {
     if var == 0.0 { 1.0 } else { 1.0 / (cols.to_f64() * var) }
 }
 /// Kernel values between the rows of `a` and of `b`.
-pub fn kernel_matrix(a: nd.Array<f64>, b: nd.Array<f64>, kernel: Kernel) -> nd.Array<f64> fails { Error } {
+pub fn kernel_matrix(a: arr.Array<f64>, b: arr.Array<f64>, kernel: Kernel) -> arr.Array<f64> fails { Error } {
     let (n, cols) = table(a)?
     let (m, _) = table_like(b, cols)?
     let out: Vec<f64> = Vec.with_capacity<f64>(n * m)
@@ -98,8 +98,8 @@ priv fn smo(q: (u64, u64) -> f64 from {}, s: [f64], p: [f64], c: f64, tol: f64, 
 @derive(Copy)
 pub struct SVC { pub c: f64 = 1.0, pub kernel: Option<Kernel> = .None, pub tol: f64 = 0.001 }
 priv struct Duel { rows: Vec<u64>, pull: Vec<f64>, offset: f64 }
-pub struct SvcModel { pub classes: Vec<i64>, priv x: nd.Array<f64>, priv kernel: Kernel, priv duels: Vec<Duel> }
-pub fn SVC.fit(o: SVC, x: nd.Array<f64>, y: [i64]) -> SvcModel fails { Error } {
+pub struct SvcModel { pub classes: Vec<i64>, priv x: arr.Array<f64>, priv kernel: Kernel, priv duels: Vec<Duel> }
+pub fn SVC.fit(o: SVC, x: arr.Array<f64>, y: [i64]) -> SvcModel fails { Error } {
     need(o.c > 0.0, "c")?
     need(o.tol > 0.0, "tol")?
     let (rows, _) = table(x)?
@@ -127,12 +127,12 @@ priv fn duel_score(m: SvcModel, d: Duel, row: [f64]) -> f64 {
     s
 }
 /// For two classes: positive means the second one.
-pub fn SvcModel.decision_function(m: SvcModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+pub fn SvcModel.decision_function(m: SvcModel, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, n) = table_like(x, m.x.shape()[1])?
     need(m.classes.len() == 2, "classes")?
     [-duel_score(m, m.duels[0], x.values()[i * n..i * n + n]) for i in 0..rows]
 }
-pub fn SvcModel.predict(m: SvcModel, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+pub fn SvcModel.predict(m: SvcModel, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
     let (rows, n) = table_like(x, m.x.shape()[1])?
     let k = m.classes.len()
     let out: Vec<i64> = []
@@ -148,8 +148,8 @@ pub fn SvcModel.predict(m: SvcModel, x: nd.Array<f64>) -> Vec<i64> fails { Error
 pub fn SvcModel.support(m: SvcModel) -> Vec<u64> { let all: Vec<u64> = []; for d in m.duels { for r in d.rows { all.push(r) } }; all.sort(); all.dedup(); move all }
 
 /// A model that weighs its kernel with each kept row.
-pub struct KernelModel { priv x: nd.Array<f64>, priv kernel: Kernel, pub dual: Vec<f64>, pub intercept: f64 }
-pub fn KernelModel.predict(m: KernelModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+pub struct KernelModel { priv x: arr.Array<f64>, priv kernel: Kernel, pub dual: Vec<f64>, pub intercept: f64 }
+pub fn KernelModel.predict(m: KernelModel, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, n) = table_like(x, m.x.shape()[1])?
     let out: Vec<f64> = []
     for i in 0..rows {
@@ -162,7 +162,7 @@ pub fn KernelModel.predict(m: KernelModel, x: nd.Array<f64>) -> Vec<f64> fails {
 /// Support vector regression: misses below `epsilon` cost nothing.
 @derive(Copy)
 pub struct SVR { pub c: f64 = 1.0, pub epsilon: f64 = 0.1, pub kernel: Option<Kernel> = .None, pub tol: f64 = 0.001 }
-pub fn SVR.fit(o: SVR, x: nd.Array<f64>, y: [f64]) -> KernelModel fails { Error } {
+pub fn SVR.fit(o: SVR, x: arr.Array<f64>, y: [f64]) -> KernelModel fails { Error } {
     need(o.c > 0.0, "c")?
     need(o.epsilon >= 0.0, "epsilon")?
     let (n, _) = table(x)?
@@ -181,7 +181,7 @@ pub fn SVR.fit(o: SVR, x: nd.Array<f64>, y: [f64]) -> KernelModel fails { Error 
 /// positive inside.
 @derive(Copy)
 pub struct OneClassSVM { pub nu: f64 = 0.5, pub kernel: Option<Kernel> = .None, pub tol: f64 = 0.001 }
-pub fn OneClassSVM.fit(o: OneClassSVM, x: nd.Array<f64>) -> KernelModel fails { Error } {
+pub fn OneClassSVM.fit(o: OneClassSVM, x: arr.Array<f64>) -> KernelModel fails { Error } {
     need(o.nu > 0.0 && o.nu <= 1.0, "nu")?
     let (n, _) = table(x)?
     let kernel = if o.kernel is .Some(k) { k } else { Kernel.Rbf { gamma: gamma_scale(x)? } }
@@ -193,7 +193,7 @@ pub fn OneClassSVM.fit(o: OneClassSVM, x: nd.Array<f64>) -> KernelModel fails { 
 /// Ridge regression in the space of a kernel.
 @derive(Copy)
 pub struct KernelRidge { pub alpha: f64 = 1.0, pub kernel: Kernel = .Linear }
-pub fn KernelRidge.fit(o: KernelRidge, x: nd.Array<f64>, y: [f64]) -> KernelModel fails { Error } {
+pub fn KernelRidge.fit(o: KernelRidge, x: arr.Array<f64>, y: [f64]) -> KernelModel fails { Error } {
     need(o.alpha > 0.0, "alpha")?
     let (n, _) = table(x)?
     same_len(n, y.len())?
@@ -205,8 +205,8 @@ pub fn KernelRidge.fit(o: KernelRidge, x: nd.Array<f64>, y: [f64]) -> KernelMode
 /// Regression by a Gaussian process with a fixed `RBF(length_scale)` kernel and noise `alpha`.
 @derive(Copy)
 pub struct GaussianProcessRegressor { pub length_scale: f64 = 1.0, pub alpha: f64 = 1e-10 }
-pub struct GaussianProcess { priv x: nd.Array<f64>, priv kernel: Kernel, priv l: Vec<f64>, priv dual: Vec<f64>, pub log_marginal_likelihood: f64 }
-pub fn GaussianProcessRegressor.fit(o: GaussianProcessRegressor, x: nd.Array<f64>, y: [f64]) -> GaussianProcess fails { Error } {
+pub struct GaussianProcess { priv x: arr.Array<f64>, priv kernel: Kernel, priv l: Vec<f64>, priv dual: Vec<f64>, pub log_marginal_likelihood: f64 }
+pub fn GaussianProcessRegressor.fit(o: GaussianProcessRegressor, x: arr.Array<f64>, y: [f64]) -> GaussianProcess fails { Error } {
     need(o.length_scale > 0.0, "length_scale")?
     need(o.alpha >= 0.0, "alpha")?
     let (n, _) = table(x)?
@@ -222,7 +222,7 @@ pub fn GaussianProcessRegressor.fit(o: GaussianProcessRegressor, x: nd.Array<f64
     GaussianProcess { x: x.clone(), kernel, l: move l, dual: move dual, log_marginal_likelihood: s }
 }
 /// The expected values and their standard deviations.
-pub fn GaussianProcess.predict(m: GaussianProcess, x: nd.Array<f64>) -> (Vec<f64>, Vec<f64>) fails { Error } {
+pub fn GaussianProcess.predict(m: GaussianProcess, x: arr.Array<f64>) -> (Vec<f64>, Vec<f64>) fails { Error } {
     let k = kernel_matrix(x, m.x, m.kernel)?
     let n = m.dual.len()
     let mean: Vec<f64> = []

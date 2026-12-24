@@ -2,7 +2,7 @@
 namespace tensor
 
 /// Plain gradient descent: `p -= rate * grad`. Parameters the loss ignores stay put.
-pub fn sgd_step(mut params: [nd.Array<f64>], vars: [Var], grads: Grads, rate: f64) fails { Error, nd.Error } {
+pub fn sgd_step(mut params: [arr.Array<f64>], vars: [Var], grads: Grads, rate: f64) fails { Error, arr.Error } {
     if params.len() != vars.len() { fail Error.BadParameters }
     for i in 0..vars.len() {
         if grads.get(vars[i]) is .Some(g) { params[i] = params[i].sub(g.scale(rate)?)? }
@@ -16,21 +16,21 @@ pub struct Adam {
     pub beta2: f64,
     pub epsilon: f64,
     priv steps: u64,
-    priv first: Vec<nd.Array<f64>>,
-    priv second: Vec<nd.Array<f64>>,
+    priv first: Vec<arr.Array<f64>>,
+    priv second: Vec<arr.Array<f64>>,
 }
 
-pub fn Adam.new(params: [nd.Array<f64>], rate: f64 = 0.001) -> Adam fails { nd.Error } {
-    let first: Vec<nd.Array<f64>> = []
-    let second: Vec<nd.Array<f64>> = []
+pub fn Adam.new(params: [arr.Array<f64>], rate: f64 = 0.001) -> Adam fails { arr.Error } {
+    let first: Vec<arr.Array<f64>> = []
+    let second: Vec<arr.Array<f64>> = []
     for p in params {
-        first.push(nd.zeros(p.shape())?)
-        second.push(nd.zeros(p.shape())?)
+        first.push(arr.zeros(p.shape())?)
+        second.push(arr.zeros(p.shape())?)
     }
     Adam { rate, beta1: 0.9, beta2: 0.999, epsilon: 1e-8, steps: 0, first: move first, second: move second }
 }
 
-pub fn Adam.step(mut o: Adam, mut params: [nd.Array<f64>], vars: [Var], grads: Grads) fails { Error, nd.Error } {
+pub fn Adam.step(mut o: Adam, mut params: [arr.Array<f64>], vars: [Var], grads: Grads) fails { Error, arr.Error } {
     if params.len() != vars.len() || params.len() != o.first.len() { fail Error.BadParameters }
     for i in 0..params.len() {
         if params[i].shape() != o.first[i].shape() { fail Error.BadParameters }
@@ -55,9 +55,9 @@ pub fn Adam.step(mut o: Adam, mut params: [nd.Array<f64>], vars: [Var], grads: G
         for j in 0..n { first[j] = b1 * first[j] + (1.0 - b1) * x[j] }
         for j in 0..n { second[j] = b2 * second[j] + (1.0 - b2) * x[j] * x[j] }
         for j in 0..n { x[j] = rate * (first[j] / fix1) / ((second[j] / fix2).sqrt() + eps) }
-        o.first[i] = nd.from_vec(move first, params[i].shape())?
-        o.second[i] = nd.from_vec(move second, params[i].shape())?
-        let move_by = nd.from_vec(move x, params[i].shape())?
+        o.first[i] = arr.from_vec(move first, params[i].shape())?
+        o.second[i] = arr.from_vec(move second, params[i].shape())?
+        let move_by = arr.from_vec(move x, params[i].shape())?
         params[i] = params[i].sub(move_by)?
     }
 }

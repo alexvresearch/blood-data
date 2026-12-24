@@ -1,5 +1,5 @@
 /// Joining, rearranging, sorting and searching, named as in NumPy.
-namespace nd
+namespace arr
 
 /// Joins views along an existing axis.
 pub fn concatenate<T: Elem + std.Copy>(parts: [View<T>], axis: i64 = 0) -> Array<T> from {} fails { Error } {

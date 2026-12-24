@@ -14,21 +14,21 @@ impl Cell for bool { fn read(s: str) -> bool fails { std.Malformed } { s == "1" 
 /// One result, kept both as `f64` and as `i64` so that large integers compare exactly.
 struct Out { dims: Vec<u64>, reals: Vec<f64>, ints: Vec<i64>, exact: bool }
 
-fn out<T: nd.Elem + std.Copy>(a: nd.Array<T>) -> Out {
+fn out<T: arr.Elem + std.Copy>(a: arr.Array<T>) -> Out {
     Out { dims: a.shape().to_vec(), reals: [x.to_float() for x in a.values()], ints: [], exact: false }
 }
-fn outi(a: nd.Array<i64>) -> Out {
+fn outi(a: arr.Array<i64>) -> Out {
     Out { dims: a.shape().to_vec(), reals: [], ints: a.values().to_vec(), exact: true }
 }
 fn one(x: f64) -> Vec<Out> { [Out { dims: [], reals: [x], ints: [], exact: false }] }
 fn onei(x: i64) -> Vec<Out> { [Out { dims: [], reals: [], ints: [x], exact: true }] }
 /// Keeps `i64` results exact and turns everything else into `f64`.
-fn same<T: nd.Elem + Cell + std.Copy>(a: nd.Array<T>, kind: str) -> Vec<Out> {
+fn same<T: arr.Elem + Cell + std.Copy>(a: arr.Array<T>, kind: str) -> Vec<Out> {
     let r = out(a)
     if kind == "i64" { r.ints = [x.whole() for x in a.values()]; r.exact = true }
     [move r]
 }
-fn scalar<T: nd.Elem + Cell + std.Copy>(x: T, kind: str) -> Vec<Out> {
+fn scalar<T: arr.Elem + Cell + std.Copy>(x: T, kind: str) -> Vec<Out> {
     if kind == "i64" { onei(x.whole()) } else { one(x.to_float()) }
 }
 
@@ -38,15 +38,15 @@ fn shape_of(s: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
     for d in std.text.split(s, "x") { dims.push(std.num.parse_u64(d)?) }
     move dims
 }
-fn read<T: nd.Elem + Cell + std.Copy>(s: str) -> nd.Array<T> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound } {
+fn read<T: arr.Elem + Cell + std.Copy>(s: str) -> arr.Array<T> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound } {
     let p = std.text.split_once(s, ":")?
     let data: Vec<T> = []
     if !p.after.is_empty() { for w in std.text.split(p.after, " ") { data.push(Cell.read<T>(w)?) } }
-    nd.from_vec(move data, shape_of(p.before)?)?
+    arr.from_vec(move data, shape_of(p.before)?)?
 }
 
-fn on_any<T: nd.Elem + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
-    let a: nd.Array<T> = read(src[0])?
+fn on_any<T: arr.Elem + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound, UnknownOp } {
+    let a: arr.Array<T> = read(src[0])?
     let v = a.view()
     let k = if p.is_empty() { 0 } else { p[0].to_i64() }
     let k2 = if p.len() < 2 { 0 } else { p[1].to_i64() }
@@ -106,7 +106,7 @@ fn on_any<T: nd.Elem + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]
         "compress" => same(a.compress(read<bool>(src[1])?)?, kind),
         "pad" => {
             let w = [(p[2 * i].to_u64(), p[2 * i + 1].to_u64()) for i in 0..p.len() / 2]
-            same(v.pad(w, nd.Elem.of_float<T>(7.0))?, kind)
+            same(v.pad(w, arr.Elem.of_float<T>(7.0))?, kind)
         },
         "astype_f64" => [out(a.astype<f64, T>())],
         "astype_f32" => [out(a.astype<f32, T>())],
@@ -120,16 +120,16 @@ fn on_any<T: nd.Elem + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]
         "searchsorted" => [outi(a.searchsorted(read<T>(src[1])?, k == 1)?)],
         "array_equal" => one(if a.array_equal(read<T>(src[1])?) { 1.0 } else { 0.0 }),
         "meshgrid" => {
-            let (g, h) = nd.meshgrid(a, read<T>(src[1])?)?
+            let (g, h) = arr.meshgrid(a, read<T>(src[1])?)?
             [same(g, kind)[0].clone(), same(h, kind)[0].clone()]
         },
         "concatenate" => {
             let b = read<T>(src[1])?
-            same(nd.concatenate([a.view(), b.view(), a.view()], k)?, kind)
+            same(arr.concatenate([a.view(), b.view(), a.view()], k)?, kind)
         },
         "stack" => {
             let b = read<T>(src[1])?
-            same(nd.stack([a.view(), b.view()], k)?, kind)
+            same(arr.stack([a.view(), b.view()], k)?, kind)
         },
         "unique" => {
             let u = a.unique_all()?
@@ -139,8 +139,8 @@ fn on_any<T: nd.Elem + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]
     }
 }
 
-fn on_number<T: nd.Elem + nd.Num + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
-    let a: nd.Array<T> = read(src[0])?
+fn on_number<T: arr.Elem + arr.Num + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound, UnknownOp } {
+    let a: arr.Array<T> = read(src[0])?
     let v = a.view()
     let k = if p.is_empty() { 0 } else { p[0].to_i64() }
     let k2 = if p.len() < 2 { 0 } else { p[1].to_i64() }
@@ -157,7 +157,7 @@ fn on_number<T: nd.Elem + nd.Num + Cell + std.Copy>(op: str, kind: str, p: [f64]
         "dot" => same(a.dot(read<T>(src[1])?)?, kind),
         "kron" => same(a.kron(read<T>(src[1])?)?, kind),
         "outer" => same(a.outer(read<T>(src[1])?)?, kind),
-        "clip" => same(a.clip(nd.Elem.of_float<T>(p[0]), nd.Elem.of_float<T>(p[1]))?, kind),
+        "clip" => same(a.clip(arr.Elem.of_float<T>(p[0]), arr.Elem.of_float<T>(p[1]))?, kind),
         "sum" => scalar(a.sum(), kind),
         "prod" => scalar(a.prod(), kind),
         "min" => scalar(a.min()?, kind),
@@ -175,8 +175,8 @@ fn on_number<T: nd.Elem + nd.Num + Cell + std.Copy>(op: str, kind: str, p: [f64]
     }
 }
 
-fn on_real<T: nd.Elem + nd.Num + nd.Real + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
-    let a: nd.Array<T> = read(src[0])?
+fn on_real<T: arr.Elem + arr.Num + arr.Real + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound, UnknownOp } {
+    let a: arr.Array<T> = read(src[0])?
     let v = a.view()
     let k = if p.is_empty() { 0 } else { p[0].to_i64() }
     let k2 = if p.len() < 2 { 0 } else { p[1].to_i64() }
@@ -220,8 +220,8 @@ fn on_real<T: nd.Elem + nd.Num + nd.Real + Cell + std.Copy>(op: str, kind: str, 
     }
 }
 
-fn on_bool(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
-    let a: nd.Array<bool> = read(src[0])?
+fn on_bool(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound, UnknownOp } {
+    let a: arr.Array<bool> = read(src[0])?
     let k = if p.is_empty() { 0 } else { p[0].to_i64() }
     match op {
         "logical_and" => [out(a.logical_and(read<bool>(src[1])?)?)],
@@ -235,7 +235,7 @@ fn on_bool(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std
     }
 }
 
-fn on_int(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+fn on_int(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound, UnknownOp } {
     match op {
         "int_power" => [outi(read<i64>(src[0])?.int_power(p[0].to_u64())?)],
         "bincount" => [outi(read<i64>(src[0])?.bincount(p[0].to_u64())?)],
@@ -244,16 +244,16 @@ fn on_int(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.
 }
 
 /// Functions that take or return `f64` only.
-fn on_f64(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+fn on_f64(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound, UnknownOp } {
     match op {
-        "linspace" => return [out(nd.linspace(p[0], p[1], p[2].to_u64(), p[3] == 1.0))],
-        "arange_step" => return [out(nd.arange_step(p[0], p[1], p[2])?)],
-        "logspace" => return [out(nd.logspace(p[0], p[1], p[2].to_u64()))],
-        "geomspace" => return [out(nd.geomspace(p[0], p[1], p[2].to_u64())?)],
-        "eye_at" => return [out(nd.eye_at(p[0].to_u64(), p[1].to_u64(), p[2].to_i64())?)],
+        "linspace" => return [out(arr.linspace(p[0], p[1], p[2].to_u64(), p[3] == 1.0))],
+        "arange_step" => return [out(arr.arange_step(p[0], p[1], p[2])?)],
+        "logspace" => return [out(arr.logspace(p[0], p[1], p[2].to_u64()))],
+        "geomspace" => return [out(arr.geomspace(p[0], p[1], p[2].to_u64())?)],
+        "eye_at" => return [out(arr.eye_at(p[0].to_u64(), p[1].to_u64(), p[2].to_i64())?)],
         _ => {},
     }
-    let a: nd.Array<f64> = read(src[0])?
+    let a: arr.Array<f64> = read(src[0])?
     match op {
         "interp" => [out(a.interp(read<f64>(src[1])?, read<f64>(src[2])?)?)],
         "gradient" => [out(a.gradient(p[0])?)],
@@ -262,35 +262,35 @@ fn on_f64(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.
         "histogram" => { let (n, e) = a.histogram(p[0].to_u64())?; [outi(n), out(e)] },
         "cov" => [out(a.cov()?)],
         "corrcoef" => [out(a.corrcoef()?)],
-        "det" => one(nd.det(a)?),
-        "solve" => [out(nd.solve(a, read<f64>(src[1])?)?)],
-        "inv" => [out(nd.inv(a)?)],
-        "slogdet" => { let (s, l) = nd.slogdet(a)?; [one(s)[0].clone(), one(l)[0].clone()] },
-        "cond" => one(nd.cond(a)?),
-        "matrix_power" => [out(nd.matrix_power(a, p[0].to_i64())?)],
-        "matrix_rank" => onei(nd.matrix_rank(a)?.to_i64()),
-        "eigvalsh" => { let (w, _) = nd.eigh(a)?; [out(w)] },
-        "cholesky" => [out(nd.cholesky(a)?)],
+        "det" => one(arr.det(a)?),
+        "solve" => [out(arr.solve(a, read<f64>(src[1])?)?)],
+        "inv" => [out(arr.inv(a)?)],
+        "slogdet" => { let (s, l) = arr.slogdet(a)?; [one(s)[0].clone(), one(l)[0].clone()] },
+        "cond" => one(arr.cond(a)?),
+        "matrix_power" => [out(arr.matrix_power(a, p[0].to_i64())?)],
+        "matrix_rank" => onei(arr.matrix_rank(a)?.to_i64()),
+        "eigvalsh" => { let (w, _) = arr.eigh(a)?; [out(w)] },
+        "cholesky" => [out(arr.cholesky(a)?)],
         "matrix_norm" => {
-            let ord = match p[0].to_i64() { 0 => nd.Norm.Fro, 1 => nd.Norm.Nuc, 2 => nd.Norm.One, 3 => nd.Norm.Two, _ => nd.Norm.Inf }
-            one(nd.matrix_norm(a, ord)?)
+            let ord = match p[0].to_i64() { 0 => arr.Norm.Fro, 1 => arr.Norm.Nuc, 2 => arr.Norm.One, 3 => arr.Norm.Two, _ => arr.Norm.Inf }
+            one(arr.matrix_norm(a, ord)?)
         },
-        "svdvals" => [out(nd.svd(a)?.s)],
-        "pinv" => [out(nd.pinv(a, 1e-10)?)],
-        "qr" => { let (q, r) = nd.qr(a)?; [out(q), out(r)] },
-        "lstsq" => { let l = nd.lstsq(a, read<f64>(src[1])?)?; [out(l.x), out(l.residuals), onei(l.rank.to_i64())[0].clone(), out(l.s)] },
+        "svdvals" => [out(arr.svd(a)?.s)],
+        "pinv" => [out(arr.pinv(a, 1e-10)?)],
+        "qr" => { let (q, r) = arr.qr(a)?; [out(q), out(r)] },
+        "lstsq" => { let l = arr.lstsq(a, read<f64>(src[1])?)?; [out(l.x), out(l.residuals), onei(l.rank.to_i64())[0].clone(), out(l.s)] },
         _ => on_real<f64>(op, "f64", p, src)?,
     }
 }
 
-fn where_case<T: nd.Elem + Cell + std.Copy>(kind: str, src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+fn where_case<T: arr.Elem + Cell + std.Copy>(kind: str, src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound, UnknownOp } {
     let c = read<bool>(src[0])?
     let a = read<T>(src[1])?
     let b = read<T>(src[2])?
-    same(nd.where_(c.view(), a.view(), b.view())?, kind)
+    same(arr.where_(c.view(), a.view(), b.view())?, kind)
 }
 
-fn run(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+fn run(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, arr.Error, std.NotFound, UnknownOp } {
     match kind {
         "f64" => if op == "where" { where_case<f64>(kind, src)? } else { on_f64(op, p, src)? },
         "f32" => if op == "where" { where_case<f32>(kind, src)? } else { on_real<f32>(op, kind, p, src)? },

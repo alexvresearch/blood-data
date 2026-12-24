@@ -31,7 +31,7 @@ priv fn through(net: Net, row: [f64]) -> Vec<Vec<f64>> {
     move out
 }
 /// Trains towards `goal`: `k` numbers per row. With `classes` the outputs are class scores.
-priv fn train(o: MLP, x: nd.Array<f64>, goal: [f64], k: u64, classes: bool) -> (Net, Vec<f64>) fails { Error } {
+priv fn train(o: MLP, x: arr.Array<f64>, goal: [f64], k: u64, classes: bool) -> (Net, Vec<f64>) fails { Error } {
     let (rows, cols) = table(x)?
     need(o.batch_size > 0, "batch_size")?
     need(o.learning_rate_init > 0.0, "learning_rate_init")?
@@ -116,7 +116,7 @@ priv fn loss_of(z: [f64], goal: [f64], classes: bool) -> (f64, Vec<f64>) {
     for c in 0..k { s -= goal[c] * (z[c] - all) }
     (s, [(z[c] - all).exp() - goal[c] for c in 0..k])
 }
-pub fn MLP.fit_classifier(o: MLP, x: nd.Array<f64>, y: [i64]) -> MlpClassifier fails { Error } {
+pub fn MLP.fit_classifier(o: MLP, x: arr.Array<f64>, y: [i64]) -> MlpClassifier fails { Error } {
     let (rows, _) = table(x)?
     let (classes, codes) = two_or_more(y, rows)?
     let k = if classes.len() == 2 { 1 } else { classes.len() }
@@ -124,14 +124,14 @@ pub fn MLP.fit_classifier(o: MLP, x: nd.Array<f64>, y: [i64]) -> MlpClassifier f
     let (net, loss_curve) = train(o, x, goal, k, true)?
     MlpClassifier { classes: move classes, net: move net, loss_curve: move loss_curve }
 }
-pub fn MLP.fit_regressor(o: MLP, x: nd.Array<f64>, y: [f64]) -> MlpRegressor fails { Error } {
+pub fn MLP.fit_regressor(o: MLP, x: arr.Array<f64>, y: [f64]) -> MlpRegressor fails { Error } {
     let (rows, _) = table(x)?
     same_len(rows, y.len())?
     all_finite(y)?
     let (net, loss_curve) = train(o, x, y, 1, false)?
     MlpRegressor { net: move net, loss_curve: move loss_curve }
 }
-pub fn MlpClassifier.predict_proba(m: MlpClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn MlpClassifier.predict_proba(m: MlpClassifier, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.net.sizes[0])?
     let k = m.classes.len()
     let out: Vec<f64> = []
@@ -143,8 +143,8 @@ pub fn MlpClassifier.predict_proba(m: MlpClassifier, x: nd.Array<f64>) -> nd.Arr
     if k > 2 { soften(mut out, k) }
     grid(move out, rows, k)?
 }
-pub fn MlpClassifier.predict(m: MlpClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
-pub fn MlpRegressor.predict(m: MlpRegressor, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+pub fn MlpClassifier.predict(m: MlpClassifier, x: arr.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn MlpRegressor.predict(m: MlpRegressor, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.net.sizes[0])?
     let out: Vec<f64> = []
     for i in 0..rows { let layers = through(m.net, x.values()[i * cols..i * cols + cols]); out.push(layers[layers.len() - 1][0]) }
@@ -155,7 +155,7 @@ pub fn MlpRegressor.predict(m: MlpRegressor, x: nd.Array<f64>) -> Vec<f64> fails
 @derive(Copy)
 pub struct IsolationForest { pub n_estimators: u64 = 100, pub max_samples: u64 = 256, pub seed: u64 = 0 }
 pub struct IsolationModel { priv trees: Vec<Tree>, priv size: f64 }
-pub fn IsolationForest.fit(o: IsolationForest, x: nd.Array<f64>) -> IsolationModel fails { Error } {
+pub fn IsolationForest.fit(o: IsolationForest, x: arr.Array<f64>) -> IsolationModel fails { Error } {
     let (rows, cols) = table(x)?
     need(o.n_estimators > 0, "n_estimators")?
     let m = std.num.min(o.max_samples, rows)
@@ -177,7 +177,7 @@ pub fn IsolationForest.fit(o: IsolationForest, x: nd.Array<f64>) -> IsolationMod
 /// Mean depth at which a row is alone in a random tree over `n` rows.
 priv fn usual_depth(n: f64) -> f64 { if n <= 1.0 { 0.0 } else if n <= 2.0 { 1.0 } else { 2.0 * ((n - 1.0).ln() + 0.5772156649015329) - 2.0 * (n - 1.0) / n } }
 /// From 0 to -1, lowest for outliers. Below -0.5 counts as one.
-pub fn IsolationModel.score_samples(m: IsolationModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+pub fn IsolationModel.score_samples(m: IsolationModel, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
     let (rows, cols) = table_like(x, m.trees[0].cols)?
     let out: Vec<f64> = []
     for i in 0..rows {
@@ -193,13 +193,13 @@ pub fn IsolationModel.score_samples(m: IsolationModel, x: nd.Array<f64>) -> Vec<
     move out
 }
 /// 1 for ordinary rows and -1 for outliers.
-pub fn IsolationModel.predict(m: IsolationModel, x: nd.Array<f64>) -> Vec<i64> fails { Error } { [if s < -0.5 { -1 } else { 1 } for s in m.score_samples(x)?] }
+pub fn IsolationModel.predict(m: IsolationModel, x: arr.Array<f64>) -> Vec<i64> fails { Error } { [if s < -0.5 { -1 } else { 1 } for s in m.score_samples(x)?] }
 
 // --- Made-up data ---
 
 priv fn normal(mut r: std.rand.Rng) -> f64 { (-2.0 * (1.0 - r.range_f64(0.0, 1.0)).ln()).sqrt() * (2.0 * std.f64.PI * r.range_f64(0.0, 1.0)).cos() }
 /// Round clouds of rows around `centers` random points, and the cloud of each row.
-pub fn make_blobs(n_samples: u64 = 100, n_features: u64 = 2, centers: u64 = 3, cluster_std: f64 = 1.0, seed: u64 = 0) -> (nd.Array<f64>, Vec<i64>) fails { Error } {
+pub fn make_blobs(n_samples: u64 = 100, n_features: u64 = 2, centers: u64 = 3, cluster_std: f64 = 1.0, seed: u64 = 0) -> (arr.Array<f64>, Vec<i64>) fails { Error } {
     need(centers > 0, "centers")?
     let r = std.rand.seeded(seed)
     let c: Vec<f64> = [r.range_f64(-10.0, 10.0) for _ in 0..centers * n_features]
@@ -210,10 +210,10 @@ pub fn make_blobs(n_samples: u64 = 100, n_features: u64 = 2, centers: u64 = 3, c
     (grid(move v, n_samples, n_features)?, [(i % centers).to_i64() for i in line])
 }
 /// Two half circles that hook into each other.
-pub fn make_moons(n_samples: u64 = 100, noise: f64 = 0.0, seed: u64 = 0) -> (nd.Array<f64>, Vec<i64>) fails { Error } { curves(n_samples, noise, seed, true, 0.0)? }
+pub fn make_moons(n_samples: u64 = 100, noise: f64 = 0.0, seed: u64 = 0) -> (arr.Array<f64>, Vec<i64>) fails { Error } { curves(n_samples, noise, seed, true, 0.0)? }
 /// A circle inside another, `factor` times its size.
-pub fn make_circles(n_samples: u64 = 100, noise: f64 = 0.0, factor: f64 = 0.8, seed: u64 = 0) -> (nd.Array<f64>, Vec<i64>) fails { Error } { curves(n_samples, noise, seed, false, factor)? }
-priv fn curves(n: u64, noise: f64, seed: u64, moons: bool, factor: f64) -> (nd.Array<f64>, Vec<i64>) fails { Error } {
+pub fn make_circles(n_samples: u64 = 100, noise: f64 = 0.0, factor: f64 = 0.8, seed: u64 = 0) -> (arr.Array<f64>, Vec<i64>) fails { Error } { curves(n_samples, noise, seed, false, factor)? }
+priv fn curves(n: u64, noise: f64, seed: u64, moons: bool, factor: f64) -> (arr.Array<f64>, Vec<i64>) fails { Error } {
     need(n >= 4, "n_samples")?
     let r = std.rand.seeded(seed)
     let half = n / 2
@@ -233,7 +233,7 @@ priv fn curves(n: u64, noise: f64, seed: u64, moons: bool, factor: f64) -> (nd.A
     (grid(move v, n, 2)?, [if i >= half { 1 } else { 0 } for i in line])
 }
 /// Bell-shaped columns, answers on a plane through them plus noise, and the plane.
-pub fn make_regression(n_samples: u64 = 100, n_features: u64 = 100, noise: f64 = 0.0, seed: u64 = 0) -> (nd.Array<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+pub fn make_regression(n_samples: u64 = 100, n_features: u64 = 100, noise: f64 = 0.0, seed: u64 = 0) -> (arr.Array<f64>, Vec<f64>, Vec<f64>) fails { Error } {
     let r = std.rand.seeded(seed)
     let v: Vec<f64> = [normal(mut r) for _ in 0..n_samples * n_features]
     let coef: Vec<f64> = [r.range_f64(0.0, 100.0) for _ in 0..n_features]

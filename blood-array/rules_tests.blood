@@ -1,5 +1,5 @@
 /// Rules that NumPy only warns about, or where this package differs on purpose.
-namespace nd
+namespace arr
 
 test "averages of nothing" {
     let none = zeros([0])?

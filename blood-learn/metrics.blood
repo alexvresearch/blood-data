@@ -59,9 +59,9 @@ pub fn accuracy_score(want: [i64], got: [i64]) -> f64 fails { Error } {
 }
 pub fn zero_one_loss(want: [i64], got: [i64]) -> f64 fails { Error } { 1.0 - accuracy_score(want, got)? }
 /// Counts by true class (rows) and predicted class (columns), over the sorted labels of both.
-pub fn confusion_matrix(want: [i64], got: [i64]) -> nd.Array<i64> fails { Error } {
+pub fn confusion_matrix(want: [i64], got: [i64]) -> arr.Array<i64> fails { Error } {
     let (labels, t) = tally(want, got)?
-    try { nd.from_vec<i64>([x.to_i64() for x in t], [labels.len(), labels.len()])? } catch { _ => fail Error.BadShape }
+    try { arr.from_vec<i64>([x.to_i64() for x in t], [labels.len(), labels.len()])? } catch { _ => fail Error.BadShape }
 }
 priv fn tally(want: [i64], got: [i64]) -> (Vec<i64>, Vec<f64>) fails { Error } {
     paired(want.len(), got.len())?
@@ -168,7 +168,7 @@ pub fn cohen_kappa_score(want: [i64], got: [i64]) -> f64 fails { Error } {
     (same - luck) / (n - luck)
 }
 /// Mean of `-log(p)` of the right class. `p` has a column per sorted class of `want`.
-pub fn log_loss(want: [i64], p: nd.Array<f64>) -> f64 fails { Error } {
+pub fn log_loss(want: [i64], p: arr.Array<f64>) -> f64 fails { Error } {
     let (rows, cols) = table(p)?
     same_len(rows, want.len())?
     let (classes, codes) = classes_of(want)
@@ -238,7 +238,7 @@ pub fn roc_auc_score(want: [i64], score: [f64], pos: i64 = 1) -> f64 fails { Err
     s / yes[n] / no[n]
 }
 /// Mean area over the classes, each against the rest (`multi_class="ovr"`).
-pub fn roc_auc_ovr(want: [i64], p: nd.Array<f64>) -> f64 fails { Error } {
+pub fn roc_auc_ovr(want: [i64], p: arr.Array<f64>) -> f64 fails { Error } {
     let (rows, cols) = table(p)?
     let (classes, _) = classes_of(want)
     same_len(classes.len(), cols)?
@@ -348,7 +348,7 @@ pub fn adjusted_mutual_info_score(want: [i64], got: [i64]) -> f64 fails { Error 
     (mutual_info_score(want, got)? - luck) / (if below < 0.0 { std.f64.min(below, -eps) } else { std.f64.max(below, eps) })
 }
 /// For each row, how much closer it is to its own cluster than to the next, from -1 to 1.
-pub fn silhouette_samples(x: nd.Array<f64>, labels: [i64]) -> Vec<f64> fails { Error } {
+pub fn silhouette_samples(x: arr.Array<f64>, labels: [i64]) -> Vec<f64> fails { Error } {
     let (rows, cols) = table(x)?
     let (classes, codes) = two_or_more(labels, rows)?
     need(classes.len() < rows, "labels")?
@@ -369,7 +369,7 @@ pub fn silhouette_samples(x: nd.Array<f64>, labels: [i64]) -> Vec<f64> fails { E
     }
     move out
 }
-pub fn silhouette_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { Error } { mean_of(silhouette_samples(x, labels)?) }
+pub fn silhouette_score(x: arr.Array<f64>, labels: [i64]) -> f64 fails { Error } { mean_of(silhouette_samples(x, labels)?) }
 priv fn squared(a: [f64], b: [f64]) -> f64 {
     let n = a.len()
     let b = b[0..n]
@@ -402,7 +402,7 @@ priv fn centres(v: [f64], cols: u64, codes: [u64], k: u64) -> (Vec<f64>, Vec<f64
     (move c, move n)
 }
 /// Spread between the clusters over the spread within them.
-pub fn calinski_harabasz_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { Error } {
+pub fn calinski_harabasz_score(x: arr.Array<f64>, labels: [i64]) -> f64 fails { Error } {
     let (rows, cols) = table(x)?
     let (classes, codes) = two_or_more(labels, rows)?
     let k = classes.len()
@@ -417,7 +417,7 @@ pub fn calinski_harabasz_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { E
     if within == 0.0 { 1.0 } else { between * (rows - k).to_f64() / (within * (k - 1).to_f64()) }
 }
 /// Mean over the clusters of how much each overlaps its worst neighbour; lower is better.
-pub fn davies_bouldin_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { Error } {
+pub fn davies_bouldin_score(x: arr.Array<f64>, labels: [i64]) -> f64 fails { Error } {
     let (rows, cols) = table(x)?
     let (classes, codes) = two_or_more(labels, rows)?
     let k = classes.len()
@@ -459,7 +459,7 @@ pub fn d2_pinball_score(want: [f64], got: [f64], alpha: f64 = 0.5) -> f64 fails 
 }
 pub fn d2_absolute_error_score(want: [f64], got: [f64]) -> f64 fails { Error } { d2_pinball_score(want, got, 0.5)? }
 /// How often the right class is among the `k` highest scores of its row.
-pub fn top_k_accuracy_score(want: [i64], score: nd.Array<f64>, k: u64 = 2) -> f64 fails { Error } {
+pub fn top_k_accuracy_score(want: [i64], score: arr.Array<f64>, k: u64 = 2) -> f64 fails { Error } {
     let (rows, cols) = table(score)?
     same_len(rows, want.len())?
     let (classes, codes) = classes_of(want)
@@ -490,14 +490,14 @@ priv fn ranked_gain(gain: [f64], score: [f64], k: u64) -> f64 {
     s
 }
 /// Mean discounted gain of the rankings that `score` gives each row of `gain`.
-pub fn dcg_score(gain: nd.Array<f64>, score: nd.Array<f64>, k: u64 = u64.MAX) -> f64 fails { Error } {
+pub fn dcg_score(gain: arr.Array<f64>, score: arr.Array<f64>, k: u64 = u64.MAX) -> f64 fails { Error } {
     let (rows, n) = table(gain)?
     let _ = table_like(score, n)?
     same_len(rows, score.shape()[0])?
     mean_of(nums([ranked_gain(gain.values()[i * n..i * n + n], score.values()[i * n..i * n + n], k) for i in 0..rows]))
 }
 /// `dcg_score` where 1 is the best possible ranking.
-pub fn ndcg_score(gain: nd.Array<f64>, score: nd.Array<f64>, k: u64 = u64.MAX) -> f64 fails { Error } {
+pub fn ndcg_score(gain: arr.Array<f64>, score: arr.Array<f64>, k: u64 = u64.MAX) -> f64 fails { Error } {
     let (rows, n) = table(gain)?
     let _ = table_like(score, n)?
     same_len(rows, score.shape()[0])?
@@ -512,7 +512,7 @@ pub fn ndcg_score(gain: nd.Array<f64>, score: nd.Array<f64>, k: u64 = u64.MAX) -
 }
 /// For rows with several right labels (1 in `want`): how far down the ranking one must go to
 /// find them all, the precision at each of them, and the share of wrongly ordered pairs.
-pub fn label_ranking(want: nd.Array<f64>, score: nd.Array<f64>) -> (f64, f64, f64) fails { Error } {
+pub fn label_ranking(want: arr.Array<f64>, score: arr.Array<f64>) -> (f64, f64, f64) fails { Error } {
     let (rows, n) = table(want)?
     let _ = table_like(score, n)?
     same_len(rows, score.shape()[0])?

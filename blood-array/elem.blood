@@ -1,5 +1,5 @@
 /// What an array can hold: `f64`, `f32`, `i64` and `bool`.
-namespace nd
+namespace arr
 
 pub trait Elem {
     fn zero() -> Self

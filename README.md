@@ -6,7 +6,7 @@ recorded from the original.
 
 | Package | Port of | Recorded answers matched |
 |---|---|---:|
-| [`nd`](blood-array) | NumPy 2.5.5 | 15,810 of 15,810 |
+| [`arr`](blood-array) | NumPy 2.5.5, core only | 15,810 of 15,810 |
 | [`df`](blood-frame) | pandas 3.1.2 | 33,812 of 33,812 |
 | [`learn`](blood-learn) | scikit-learn 1.10.0 | 7,565 of 7,565 |
 | [`tensor`](blood-tensor) | none yet: automatic gradients, SGD and Adam | |
@@ -17,12 +17,13 @@ missing. Blood itself is pre-alpha.
 ## Install
 
 ```sh
-blood pkg add github:alexvresearch/blood-data --branch main --path blood-array --name nd
+blood pkg add github:alexvresearch/blood-data --branch main --path blood-array --name arr
 blood pkg add github:alexvresearch/blood-data --branch main --path blood-frame --name df
 blood pkg add github:alexvresearch/blood-data --branch main --path blood-learn --name learn
 ```
 
-`df` uses `nd`, and `learn` uses both.
+`df` uses `arr`, and `learn` uses both. `arr` is the small array base for the other packages and is not
+growing further; for a wider NumPy, see [blood-numerics](https://github.com/gamenerds/blood-numerics).
 
 ## A quick look
 
@@ -49,7 +50,7 @@ impossible options are errors you can catch.
 |---|---|
 | `a + b`, `a[::-1]`, `a[:, 1]` | `a.add(b)`, `a.view().flip(0)`, `a.view().select(1, 1)` |
 | `a.sum(axis=-1)`, `a.std(ddof=1)` | `a.sum_axis(-1)`, `a.std(1)` |
-| `np.linalg.solve(a, b)` | `nd.solve(a, b)` |
+| `np.linalg.solve(a, b)` | `arr.solve(a, b)` |
 | `f.sort_values(["k", "w"])` | `f.sort_values(["k", "w"])` |
 | `f.groupby("k").v.mean()` | `f.agg(["k"], [("v", .Mean)])` |
 | `f.v.rolling(100).mean()` | `f.column("v")?.rolling(100, .Mean)?` |
@@ -111,7 +112,7 @@ that is not there yet. A name that counts can still lack some of its options.
 Some of what is missing makes no sense in Blood, such as plotting, pickling, printing options and
 aliases. The larger gaps:
 
-- `nd`: complex numbers, other integer sizes, `einsum`, `fft`, general eigenvalues, most of `numpy.random`
+- `arr`: complex numbers, other integer sizes, `einsum`, `fft`, general eigenvalues, most of `numpy.random`
 - `df`: a row index, time zones, categories, regular expressions, Parquet, Excel and JSON
 - `learn`: pipelines, sparse tables, SGD, histogram boosting, t-SNE, HDBSCAN, and sample weights
   everywhere but single trees

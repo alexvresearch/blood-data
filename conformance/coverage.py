@@ -54,9 +54,9 @@ def methods(c):
     return sorted(n for n in dir(c) if not n.startswith("_"))
 
 
-nd, df, learn = ours("blood-array"), ours("blood-frame"), ours("blood-learn")
-report("numpy functions", functions(np), nd)
-report("numpy.linalg", functions(np.linalg), nd)
+arr, df, learn = ours("blood-array"), ours("blood-frame"), ours("blood-learn")
+report("numpy functions", functions(np), arr)
+report("numpy.linalg", functions(np.linalg), arr)
 report("pandas.DataFrame", methods(pd.DataFrame), df)
 report("pandas.Series", methods(pd.Series), df)
 report("pandas.Series.str", methods(pd.Series.str), df)

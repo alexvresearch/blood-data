@@ -42,7 +42,7 @@ pub fn CountVectorizer.fit(o: CountVectorizer, texts: [str]) -> Vocabulary fails
     Vocabulary { vocabulary: move kept, o }
 }
 /// A row per text and a column per word.
-pub fn Vocabulary.transform(m: Vocabulary, texts: [str]) -> nd.Array<f64> fails { Error } {
+pub fn Vocabulary.transform(m: Vocabulary, texts: [str]) -> arr.Array<f64> fails { Error } {
     let at: Map<str, u64> = Map.new<str, u64>()
     for i in 0..m.vocabulary.len() { at.insert(m.vocabulary[i].clone(), i) }
     let k = m.vocabulary.len()
@@ -54,7 +54,7 @@ pub fn Vocabulary.transform(m: Vocabulary, texts: [str]) -> nd.Array<f64> fails 
 @derive(Copy)
 pub struct TfidfTransformer { pub norm: Option<Norm> = .Some(.L2), pub use_idf: bool = true, pub smooth_idf: bool = true, pub sublinear_tf: bool = false }
 pub struct Tfidf { pub idf: Vec<f64>, priv o: TfidfTransformer }
-pub fn TfidfTransformer.fit(o: TfidfTransformer, counts: nd.Array<f64>) -> Tfidf fails { Error } {
+pub fn TfidfTransformer.fit(o: TfidfTransformer, counts: arr.Array<f64>) -> Tfidf fails { Error } {
     let (rows, cols) = table(counts)?
     let df: Vec<f64> = [0.0 for _ in 0..cols]
     let v = counts.values()
@@ -62,7 +62,7 @@ pub fn TfidfTransformer.fit(o: TfidfTransformer, counts: nd.Array<f64>) -> Tfidf
     let more = if o.smooth_idf { 1.0 } else { 0.0 }
     Tfidf { idf: [if o.use_idf { ((rows.to_f64() + more) / (d + more)).ln() + 1.0 } else { 1.0 } for d in df], o }
 }
-pub fn Tfidf.transform(m: Tfidf, counts: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+pub fn Tfidf.transform(m: Tfidf, counts: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
     let (rows, cols) = table_like(counts, m.idf.len())?
     let v = counts.values()
     let x = grid([if v[i] == 0.0 { 0.0 } else { (if m.o.sublinear_tf { v[i].ln() + 1.0 } else { v[i] }) * m.idf[i % cols] } for i in 0..v.len()], rows, cols)?

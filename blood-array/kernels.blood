@@ -1,5 +1,5 @@
 /// The loops everything else is built from.
-namespace nd
+namespace arr
 
 /// The shape two operands broadcast to.
 pub fn broadcast_shape(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
