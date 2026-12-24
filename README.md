@@ -52,3 +52,7 @@ What has and has not been checked is in [CORRECTNESS.md](CORRECTNESS.md).
 - Missing numbers are NaN, so an integer column with gaps becomes `f64`.
 - Joins match on one column. There are no random forests.
 - Everything except an external BLAS runs on one thread. Timings are in [BENCHMARKS.md](BENCHMARKS.md).
+
+## License
+
+[MIT](LICENSE)
