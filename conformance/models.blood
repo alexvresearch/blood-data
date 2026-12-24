@@ -278,6 +278,7 @@ fn answer(line: str) -> (Verdict, Vec<f64>) fails { std.Malformed, arr.Error } {
         if classify(f[0], p, n, a)? is .Some(r) { return (.Same, r.clone()) }
         if group(f[0], p, n, a)? is .Some(r) { return (.Same, r.clone()) }
         if measure(f[0], p, n, a)? is .Some(r) { return (.Same, r.clone()) }
+        if extra(f[0], p, n, a)? is .Some(r) { return (.Same, r.clone()) }
         (.Unknown, [])
     } catch { _ => (.Different, []) }
 }

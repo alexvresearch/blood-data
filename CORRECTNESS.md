@@ -63,7 +63,7 @@ There is no row index. Time zones, categories, nested columns and multi-level co
 ## `learn` against scikit-learn
 
 `conformance/sklearn_reference.py` records answers from scikit-learn 1.10.0, and `conform` replays
-them: all 7,565 cases match, over fitted coefficients, probabilities, labels, scores and refused
+them: all 8,737 cases match, over fitted coefficients, probabilities, labels, scores and refused
 input. Each line holds its tolerance: about 1e-9 for direct formulas, 1e-5 to 1e-7 for most
 solvers, 1e-4 for `SVC`, and 1e-3 for `SVR` and Huber regression.
 
@@ -75,6 +75,24 @@ Left out of the recording, or loosened, because the original's answer is not exa
 - Trees where two splits are equally good: scikit-learn draws one at random, `learn` takes the
   first column.
 - Support vectors of straight and polynomial kernels, where several sets fit equally well.
+- `AffinityPropagation`: scikit-learn breaks ties with random noise. Only the 14 of 42 cases where 12
+  seeds agree are recorded.
+- `Lars` without a limit on its columns, in 4 cases where scikit-learn stopped short of the least
+  squares solution. The one here reached it.
+- `LocallyLinearEmbedding` when the neighbours fall into separate groups, where many layouts are
+  equally good.
+- `SplineTransformer` of degree 0, which fails in scikit-learn for values above the last knot.
+
+In two places the recorded answer is not what scikit-learn returns, but a corrected one:
+
+- `GaussianProcessClassifier`: from about 36 rows on, the triangle it keeps can hold leftovers in its
+  other half, and these end up in the variance. The recorder clears them first. Untouched,
+  scikit-learn's chances differed from ours by up to 0.0001 in our cases.
+- `graphical_lasso`: the covariance is recorded as the inverse of scikit-learn's inverse, which is
+  more exact than the covariance it returns. Cases where its solver gives up are left out.
+
+`VotingClassifier`, `VotingRegressor` and `DummyClassifier.predict` are checked by hand-made examples,
+not against scikit-learn.
 
 Random forests, extra trees, isolation forests, neural networks, k-means++ starts and shuffled splits
 draw other random numbers than Python does. They are tested by accuracy on new rows, by repeating

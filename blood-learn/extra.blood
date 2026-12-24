@@ -1,0 +1,1072 @@
+/// More models and scores: stepwise and sparse linear models, encoders, factor models, clustering by
+/// density and by messages, and ways to combine models.
+namespace learn
+
+// --- Scores ---
+
+/// Share of wrong entries in a table of zeros and ones. For plain labels use `zero_one_loss`.
+pub fn hamming_loss(want: arr.Array<f64>, got: arr.Array<f64>) -> f64 fails { Error } {
+    let (rows, cols) = table(want)?
+    let (r, c) = table_like(got, cols)?
+    same_len(rows, r)?
+    let n: f64 = 0.0
+    for i in 0..rows * c { if want.values()[i] != got.values()[i] { n += 1.0 } }
+    n / (rows * cols).to_f64()
+}
+/// For every label in order: true negatives, false positives, false negatives, true positives.
+pub fn multilabel_confusion_matrix(want: [i64], got: [i64]) -> Vec<[f64; 4]> fails { Error } {
+    let (labels, t) = tally(want, got)?
+    let k = labels.len()
+    let n = want.len().to_f64()
+    let out: Vec<[f64; 4]> = []
+    for c in 0..k {
+        let row: f64 = 0.0
+        let col: f64 = 0.0
+        for j in 0..k { row += t[c * k + j]; col += t[j * k + c] }
+        let hit = t[c * k + c]
+        out.push([n - row - col + hit, col - hit, row - hit, hit])
+    }
+    move out
+}
+/// Counts when everything scored at least a threshold is called `pos`: true negatives, false
+/// positives, false negatives, true positives and the thresholds, highest first.
+pub fn confusion_matrix_at_thresholds(want: [i64], score: [f64], pos: i64 = 1) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+    let (cuts, yes, no) = ladder(want, score, pos)?
+    let n = cuts.len()
+    ([no[n - 1] - x for x in no], no.clone(), [yes[n - 1] - x for x in yes], yes.clone(), move cuts)
+}
+/// False positive and false negative rates against each other, with their thresholds.
+pub fn det_curve(want: [i64], score: [f64], pos: i64 = 1) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+    let (names, _) = classes_of(want)
+    need(names.len() == 2, "want")?
+    let (cuts, yes, no) = ladder(want, score, pos)?
+    let all_yes = yes[yes.len() - 1]
+    let all_no = no[no.len() - 1]
+    let at: Vec<f64> = [std.f64.INFINITY]
+    let fp: Vec<f64> = [0.0]
+    let fnr: Vec<f64> = [all_yes]
+    for i in 0..cuts.len() { at.push(cuts[i]); fp.push(no[i]); fnr.push(all_yes - yes[i]) }
+    // From the last point without false positives to the first without misses.
+    let first: u64 = 0
+    while first + 1 < fp.len() && fp[first + 1] == 0.0 { first += 1 }
+    let last: u64 = 0
+    while fnr[last] > 0.0 { last += 1 }
+    let order_of = [last - i for i in 0..(if last >= first { last - first + 1 } else { 0 })]
+    ([fp[i] / all_no for i in order_of], [fnr[i] / all_yes for i in order_of], [at[i] for i in order_of])
+}
+priv fn class_shares(want: [i64], cols: u64) -> (Vec<u64>, Vec<f64>) fails { Error } {
+    let (names, codes) = classes_of(want)
+    same_len(names.len(), cols)?
+    let s: Vec<f64> = [0.0 for _ in 0..cols]
+    for c in codes { s[c] += 1.0 / want.len().to_f64() }
+    (move codes, move s)
+}
+/// How much better than always answering with the shares of the classes: 1 is perfect, 0 no better.
+pub fn d2_log_loss_score(want: [i64], p: arr.Array<f64>) -> f64 fails { Error } {
+    let miss = log_loss(want, p)?
+    if want.len() < 2 { return std.f64.NAN }
+    let (codes, s) = class_shares(want, p.shape()[1])?
+    let base: f64 = 0.0
+    for c in codes { base -= s[c].ln() / codes.len().to_f64() }
+    1.0 - miss / base
+}
+/// The same for the squared distance between chances and what happened.
+pub fn d2_brier_score(want: [i64], p: arr.Array<f64>) -> f64 fails { Error } {
+    let (rows, cols) = table(p)?
+    same_len(rows, want.len())?
+    if rows < 2 { return std.f64.NAN }
+    let (codes, s) = class_shares(want, cols)?
+    let miss: f64 = 0.0
+    let base: f64 = 0.0
+    for i in 0..rows { for j in 0..cols {
+        let t = if codes[i] == j { 1.0 } else { 0.0 }
+        let a = t - p.values()[i * cols + j]
+        miss += a * a
+        base += (t - s[j]) * (t - s[j])
+    } }
+    1.0 - miss / base
+}
+/// Euclidean distances over the columns both rows have, scaled up for the missing ones. NaN if they
+/// share none.
+pub fn nan_euclidean_distances(a: arr.Array<f64>, b: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (m, cols) = shape_of(a)?
+    let (n, other) = shape_of(b)?
+    same_len(cols, other)?
+    let out: Vec<f64> = []
+    for i in 0..m { for k in 0..n {
+        let s: f64 = 0.0
+        let seen: f64 = 0.0
+        for j in 0..cols {
+            let d = a.values()[i * cols + j] - b.values()[k * cols + j]
+            if d == d { s += d * d; seen += 1.0 }
+        }
+        out.push(if seen == 0.0 { std.f64.NAN } else { (s * cols.to_f64() / seen).sqrt() })
+    } }
+    grid(move out, m, n)?
+}
+/// The nearest row of `b` for every row of `a`, and how far it is.
+pub fn pairwise_distances_argmin_min(a: arr.Array<f64>, b: arr.Array<f64>, metric: Metric = .Euclidean) -> (Vec<u64>, Vec<f64>) fails { Error } {
+    let d = pairwise_distances(a, b, metric)?
+    let k = d.shape()[1]
+    let at: Vec<u64> = [argmax(nums([-t for t in d.values()[i * k..i * k + k]])) for i in 0..d.shape()[0]]
+    let low: Vec<f64> = [d.values()[i * k + at[i]] for i in 0..at.len()]
+    (move at, move low)
+}
+pub fn pairwise_distances_argmin(a: arr.Array<f64>, b: arr.Array<f64>, metric: Metric = .Euclidean) -> Vec<u64> fails { Error } { let (at, _) = pairwise_distances_argmin_min(a, b, metric)?; move at }
+
+// --- Linear models ---
+
+/// The corners of a path of coefficients, from the strongest penalty to the weakest.
+pub struct Path { pub alphas: Vec<f64>, pub coefs: Vec<Vec<f64>> }
+/// Least angle regression on columns with mean 0. With `lasso`, coefficients leave when they reach 0,
+/// which gives exactly the solutions of the lasso.
+priv fn walk(c: Centred, lasso: bool, stop: f64, steps: u64) -> Path fails { Error } {
+    let n = c.cols
+    let rows = c.rows.to_f64()
+    let g = cross(c.a, n, nums([0.0 for _ in 0..n]), nums([1.0 for _ in 0..c.rows]))
+    let start: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..c.rows { for j in 0..n { start[j] += c.a[i * n + j] * c.b[i] } }
+    let w: Vec<f64> = [0.0 for _ in 0..n]
+    let on: Vec<u64> = []
+    let out = Path { alphas: [], coefs: [] }
+    let dropped = false
+    let tiny = 1.1920928955078125e-7
+    let turn: u64 = 0
+    while true {
+        let left: Vec<f64> = [start[j] - dot(g[j * n..j * n + n], w) for j in 0..n]
+        let far: Vec<f64> = [t.abs() for t in left]
+        let high = far[argmax(far)]
+        let alpha = high / rows
+        if alpha <= stop + tiny {
+            let last = out.alphas.len()
+            if last > 0 && (alpha - stop).abs() > tiny {
+                let part = (out.alphas[last - 1] - stop) / (out.alphas[last - 1] - alpha)
+                for j in 0..n { let old = out.coefs[last - 1][j]; w[j] = old + part * (w[j] - old) }
+            }
+            out.alphas.push(stop)
+            out.coefs.push(w.clone())
+            break
+        }
+        out.alphas.push(alpha)
+        out.coefs.push(w.clone())
+        if turn >= steps || on.len() >= n { break }
+        if !dropped {
+            let best: Option<u64> = .None
+            for j in 0..n { if !on.contains(j) { if best is .Some(b) && far[j] <= far[b] { continue }; best = .Some(j) } }
+            let .Some(b) = best else { break }
+            on.push(b)
+        }
+        let k = on.len()
+        let part: Vec<f64> = [g[on[i / k] * n + on[i % k]] for i in 0..k * k]
+        let signs: Vec<f64> = [if left[j] < 0.0 { -1.0 } else { 1.0 } for j in on]
+        let way = solve_spd(move part, k, move signs)?
+        let step = high
+        for j in 0..n {
+            if on.contains(j) { continue }
+            let a: f64 = 0.0
+            for i in 0..k { a += g[j * n + on[i]] * way[i] }
+            let p = (high - left[j]) / (1.0 - a)
+            let q = (high + left[j]) / (1.0 + a)
+            if p > 0.0 && p < step { step = p }
+            if q > 0.0 && q < step { step = q }
+        }
+        dropped = false
+        let gone: u64 = 0
+        if lasso { for i in 0..k { let z = -w[on[i]] / way[i]; if z > 0.0 && z < step { step = z; dropped = true; gone = i } } }
+        for i in 0..k { w[on[i]] += step * way[i] }
+        if dropped { w[on[gone]] = 0.0; let _ = on.remove_copy(gone) catch { _ => 0 } }
+        turn += 1
+    }
+    move out
+}
+/// Least angle regression with at most `n_nonzero_coefs` columns.
+@derive(Copy)
+pub struct Lars { pub n_nonzero_coefs: u64 = 500, pub fit_intercept: bool = true }
+pub fn Lars.fit(o: Lars, x: arr.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    let c = centre(x, y, o.fit_intercept)?
+    let p = walk(c, false, 0.0, o.n_nonzero_coefs)?
+    let w = p.coefs[p.coefs.len() - 1].clone()
+    finish(c, move w)
+}
+/// The lasso, solved exactly by following its path.
+@derive(Copy)
+pub struct LassoLars { pub alpha: f64 = 1.0, pub fit_intercept: bool = true, pub max_iter: u64 = 500 }
+pub fn LassoLars.fit(o: LassoLars, x: arr.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    need(o.alpha >= 0.0, "alpha")?
+    let c = centre(x, y, o.fit_intercept)?
+    let p = walk(c, true, o.alpha, o.max_iter)?
+    let w = p.coefs[p.coefs.len() - 1].clone()
+    finish(c, move w)
+}
+/// Every corner of the lasso's path.
+pub fn lars_path(x: arr.Array<f64>, y: [f64]) -> Path fails { Error } { let c = centre(x, y, false)?; walk(c, true, 0.0, 500)? }
+/// The lasso with the penalty that has the best information criterion: Akaike's, or Bayes' with `bic`.
+@derive(Copy)
+pub struct LassoLarsIC { pub bic: bool = false, pub fit_intercept: bool = true }
+/// Gives the model, the chosen penalty and the criterion at every corner.
+pub fn LassoLarsIC.fit(o: LassoLarsIC, x: arr.Array<f64>, y: [f64]) -> (LinearModel, f64, Vec<f64>) fails { Error } {
+    let c = centre(x, y, o.fit_intercept)?
+    let used = c.cols + (if o.fit_intercept { 1 } else { 0 })
+    need(c.rows > used, "x")?
+    let p = walk(c, true, 0.0, 500)?
+    let full = least_squares(c.a.clone(), c.b.clone(), c.rows, c.cols, column_sizes(x.values(), c.rows, c.cols))?
+    let noise = rest_of(c, full) / (c.rows - used).to_f64()
+    let n = c.rows.to_f64()
+    let price = if o.bic { n.ln() } else { 2.0 }
+    let scores: Vec<f64> = []
+    for w in p.coefs {
+        let count: f64 = 0.0
+        for t in w { if t.abs() > 2.220446049250313e-16 { count += 1.0 } }
+        scores.push(n * (6.283185307179586 * noise).ln() + rest_of(c, w) / noise + price * count)
+    }
+    let best = argmax(nums([-s for s in scores]))
+    let w = p.coefs[best].clone()
+    (finish(c, move w), p.alphas[best], move scores)
+}
+priv fn rest_of(c: Centred, w: [f64]) -> f64 { let s: f64 = 0.0; for i in 0..c.rows { let d = c.b[i] - dot(c.a[i * c.cols..(i + 1) * c.cols], w); s += d * d }; s }
+/// Bayesian regression that finds out which columns matter, giving each its own penalty.
+@derive(Copy)
+pub struct ARDRegression {
+    pub max_iter: u64 = 300, pub tol: f64 = 0.001, pub alpha_1: f64 = 1e-6, pub alpha_2: f64 = 1e-6, pub lambda_1: f64 = 1e-6, pub lambda_2: f64 = 1e-6,
+    pub threshold_lambda: f64 = 10000.0, pub fit_intercept: bool = true,
+}
+pub fn ARDRegression.fit(o: ARDRegression, x: arr.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    let c = centre(x, y, o.fit_intercept)?
+    if c.rows < 2 { fail Error.BadShape }
+    let n = c.cols
+    let g = cross(c.a, n, nums([0.0 for _ in 0..n]), nums([1.0 for _ in 0..c.rows]))
+    let xy: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..c.rows { for j in 0..n { xy[j] += c.a[i * n + j] * c.b[i] } }
+    let middle = mean_of(c.b)
+    let spread: f64 = 0.0
+    for t in c.b { spread += (t - middle) * (t - middle) }
+    let alpha = 1.0 / (spread / c.rows.to_f64() + 2.220446049250313e-16)
+    let lambda: Vec<f64> = [1.0 for _ in 0..n]
+    let w: Vec<f64> = [0.0 for _ in 0..n]
+    let old: Vec<f64> = []
+    for turn in 0..o.max_iter {
+        let on: Vec<u64> = [j for j in 0..n if lambda[j] < o.threshold_lambda]
+        let (fresh, sure) = believed(g, xy, n, on, lambda, alpha)?
+        for i in 0..on.len() { w[on[i]] = fresh[i] }
+        let miss: f64 = 0.0
+        for i in 0..c.rows { let d = c.b[i] - dot(c.a[i * n..i * n + n], w); miss += d * d }
+        let free: f64 = 0.0
+        for i in 0..on.len() {
+            let j = on[i]
+            let t = 1.0 - lambda[j] * sure[i]
+            free += t
+            lambda[j] = (t + 2.0 * o.lambda_1) / (w[j] * w[j] + 2.0 * o.lambda_2)
+        }
+        alpha = (c.rows.to_f64() - free + 2.0 * o.alpha_1) / (miss + 2.0 * o.alpha_2)
+        let any = false
+        for j in 0..n { if lambda[j] < o.threshold_lambda { any = true } else { w[j] = 0.0 } }
+        if turn > 0 { let moved: f64 = 0.0; for j in 0..n { moved += (old[j] - w[j]).abs() }; if moved < o.tol { break } }
+        old = w.clone()
+        if !any { break }
+    }
+    let on: Vec<u64> = [j for j in 0..n if lambda[j] < o.threshold_lambda]
+    let (fresh, _) = believed(g, xy, n, on, lambda, alpha)?
+    for i in 0..on.len() { w[on[i]] = fresh[i] }
+    finish(c, move w)
+}
+/// The likeliest coefficients of the columns `on`, and their variances.
+priv fn believed(g: [f64], xy: [f64], n: u64, on: [u64], lambda: [f64], alpha: f64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let k = on.len()
+    if k == 0 { return ([], []) }
+    let l = cholesky(nums([alpha * g[on[i / k] * n + on[i % k]] + (if i / k == i % k { lambda[on[i / k]] } else { 0.0 }) for i in 0..k * k]), k)?
+    let z = forward(l, k, nums([alpha * xy[j] for j in on]))
+    let sure: Vec<f64> = []
+    for i in 0..k { let e = forward(l, k, nums([if j == i { 1.0 } else { 0.0 } for j in 0..k])); sure.push(dot(e, e)) }
+    (backward(l, k, move z), move sure)
+}
+/// Several targets that share their choice of columns. `l1_ratio` 1 is `MultiTaskLasso`.
+@derive(Copy)
+pub struct MultiTaskElasticNet { pub alpha: f64 = 1.0, pub l1_ratio: f64 = 0.5, pub fit_intercept: bool = true, pub max_iter: u64 = 1000, pub tol: f64 = 0.0001 }
+/// One model for every column of `y`.
+pub fn MultiTaskElasticNet.fit(o: MultiTaskElasticNet, x: arr.Array<f64>, y: arr.Array<f64>) -> Vec<LinearModel> fails { Error } {
+    need(o.alpha >= 0.0 && o.l1_ratio >= 0.0 && o.l1_ratio <= 1.0, "alpha")?
+    let (rows, tasks) = table(y)?
+    let parts: Vec<Centred> = []
+    for t in 0..tasks { parts.push(centre(x, column(y, t), o.fit_intercept)?) }
+    let n = parts[0].cols
+    let a = parts[0].a.clone()
+    let size: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..rows * n { size[i % n] += a[i] * a[i] }
+    let rest: Vec<Vec<f64>> = [p.b.clone() for p in parts]
+    let w: Vec<Vec<f64>> = [[0.0 for _ in 0..n] for _ in 0..tasks]
+    let l1 = o.alpha * o.l1_ratio * rows.to_f64()
+    let l2 = o.alpha * (1.0 - o.l1_ratio) * rows.to_f64()
+    for _ in 0..o.max_iter {
+        let moved: f64 = 0.0
+        let top: f64 = 0.0
+        for j in 0..n {
+            if size[j] == 0.0 { continue }
+            let push: Vec<f64> = [w[t][j] * size[j] for t in 0..tasks]
+            for t in 0..tasks { for i in 0..rows { push[t] += a[i * n + j] * rest[t][i] } }
+            let len = dot(push, push).sqrt()
+            let keep = if len > l1 { (1.0 - l1 / len) / (size[j] + l2) } else { 0.0 }
+            for t in 0..tasks {
+                let new = push[t] * keep
+                let d = new - w[t][j]
+                if d != 0.0 { for i in 0..rows { rest[t][i] -= d * a[i * n + j] } }
+                w[t][j] = new
+                moved = std.f64.max(moved, d.abs())
+                top = std.f64.max(top, new.abs())
+            }
+        }
+        if top == 0.0 || moved / top < o.tol * 0.01 { break }
+    }
+    let out: Vec<LinearModel> = []
+    for t in 0..tasks { let v = w[t].clone(); out.push(finish(parts[t], move v)) }
+    move out
+}
+
+// --- Encoders ---
+
+/// One column of zeros and ones per label, or a single column for two labels.
+pub struct LabelBinarizer { pub classes: Vec<i64> }
+pub fn fit_label_binarizer(y: [i64]) -> LabelBinarizer fails { Error } { if y.is_empty() { fail Error.BadShape }; let (names, _) = classes_of(y); LabelBinarizer { classes: move names } }
+/// Labels that were not seen before give rows of zeros.
+pub fn LabelBinarizer.transform(m: LabelBinarizer, y: [i64]) -> arr.Array<f64> fails { Error } {
+    let k = m.classes.len()
+    if k == 2 { return grid([if l == m.classes[1] { 1.0 } else { 0.0 } for l in y], y.len(), 1)? }
+    let out: Vec<f64> = []
+    for l in y { for c in m.classes { out.push(if c == l && k > 1 { 1.0 } else { 0.0 }) } }
+    grid(move out, y.len(), k)?
+}
+pub fn LabelBinarizer.inverse_transform(m: LabelBinarizer, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
+    let k = m.classes.len()
+    let (rows, _) = table_like(x, if k == 2 { 1 } else { k })?
+    if k == 2 { return [m.classes[if t > 0.5 { 1u64 } else { 0u64 }] for t in x.values()] }
+    [m.classes[argmax(x.values()[i * k..i * k + k])] for i in 0..rows]
+}
+/// Rows that each have any number of labels, as a table of zeros and ones.
+pub struct MultiLabelBinarizer { pub classes: Vec<i64> }
+pub fn fit_multi_label_binarizer(y: [Vec<i64>]) -> MultiLabelBinarizer { let all: Vec<i64> = []; for r in y { for l in r { all.push(l) } }; let (names, _) = classes_of(all); MultiLabelBinarizer { classes: move names } }
+pub fn MultiLabelBinarizer.transform(m: MultiLabelBinarizer, y: [Vec<i64>]) -> arr.Array<f64> fails { Error } {
+    let k = m.classes.len()
+    let out: Vec<f64> = [0.0 for _ in 0..k * y.len()]
+    for i in 0..y.len() { for l in y[i] { let c = find(m.classes, l); if c < k && m.classes[c] == l { out[i * k + c] = 1.0 } } }
+    grid(move out, y.len(), k)?
+}
+pub fn MultiLabelBinarizer.inverse_transform(m: MultiLabelBinarizer, x: arr.Array<f64>) -> Vec<Vec<i64>> fails { Error } {
+    let (rows, k) = table_like(x, m.classes.len())?
+    [[m.classes[c] for c in 0..k if x.values()[i * k + c] != 0.0] for i in 0..rows]
+}
+/// Which entries are missing, for the columns that had missing ones when fitted.
+pub struct MissingIndicator { pub features: Vec<u64>, cols: u64 }
+pub fn fit_missing_indicator(x: arr.Array<f64>) -> MissingIndicator fails { Error } {
+    let (rows, cols) = shape_of(x)?
+    let holes: Vec<bool> = [false for _ in 0..cols]
+    for i in 0..rows * cols { if x.values()[i] != x.values()[i] { holes[i % cols] = true } }
+    MissingIndicator { features: [j for j in 0..cols if holes[j]], cols }
+}
+pub fn MissingIndicator.transform(m: MissingIndicator, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = shape_of(x)?
+    same_len(m.cols, cols)?
+    let out: Vec<f64> = []
+    for i in 0..rows { for j in 0..cols {
+        let gone = x.values()[i * cols + j] != x.values()[i * cols + j]
+        if m.features.contains(j) { out.push(if gone { 1.0 } else { 0.0 }) } else if gone { fail Error.BadOption { name: "x" } }
+    } }
+    if m.features.is_empty() { fail Error.BadShape }
+    grid(move out, rows, m.features.len())?
+}
+/// Replaces every category by the mean target of its rows, pulled towards the overall mean. Without
+/// `smooth` the pull follows from how much the targets vary within the category.
+@derive(Copy)
+pub struct TargetEncoder { pub smooth: Option<f64> = .None }
+pub struct TargetCodes { pub target_mean: f64, pub encodings: Vec<Vec<f64>>, cats: Categories }
+/// `y` holds numbers, or 0 and 1 for two classes.
+pub fn TargetEncoder.fit(o: TargetEncoder, x: arr.Array<f64>, y: [f64]) -> TargetCodes fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let cats = fit_categories(x)?
+    let codes = cats.ordinal(x)?
+    let mean = mean_of(y)
+    let vary: f64 = 0.0
+    for t in y { vary += (t - mean) * (t - mean) / rows.to_f64() }
+    let all: Vec<Vec<f64>> = []
+    for j in 0..cols {
+        let c: Vec<u64> = [codes.values()[i * cols + j].to_u64() for i in 0..rows]
+        let k: u64 = 0
+        for t in c { k = std.num.max(k, t + 1) }
+        let n: Vec<f64> = [0.0 for _ in 0..k]
+        let sum: Vec<f64> = [0.0 for _ in 0..k]
+        let off: Vec<f64> = [0.0 for _ in 0..k]
+        for i in 0..rows { n[c[i]] += 1.0; sum[c[i]] += y[i] }
+        for i in 0..rows { let d = y[i] - sum[c[i]] / n[c[i]]; off[c[i]] += d * d }
+        all.push([if o.smooth is .Some(s) { (sum[t] + s * mean) / (n[t] + s) } else {
+            let own = vary * n[t]
+            let share_ = if own + off[t] / n[t] == 0.0 { 0.0 } else { own / (own + off[t] / n[t]) }
+            share_ * sum[t] / n[t] + (1.0 - share_) * mean
+        } for t in 0..k])
+    }
+    TargetCodes { target_mean: mean, encodings: move all, cats: move cats }
+}
+/// Categories that were not seen before give the overall mean.
+pub fn TargetCodes.transform(m: TargetCodes, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.encodings.len())?
+    let out: Vec<f64> = []
+    for i in 0..rows { for j in 0..cols { out.push(if category(m.cats.values[j], x.values()[i * cols + j]) is .Some(c) { m.encodings[j][c] } else { m.target_mean }) } }
+    grid(move out, rows, cols)?
+}
+/// Smooth bumps that add up to 1: columns with which a linear model can follow curves. Beyond the
+/// outer knots the values stay what they are there.
+@derive(Copy)
+pub struct SplineTransformer { pub n_knots: u64 = 5, pub degree: u64 = 3, pub quantile_knots: bool = false, pub include_bias: bool = true }
+pub struct Splines { pub knots: Vec<Vec<f64>>, degree: u64, bias: bool }
+pub fn SplineTransformer.fit(o: SplineTransformer, x: arr.Array<f64>) -> Splines fails { Error } {
+    let (_, cols) = table(x)?
+    need(o.n_knots >= 2, "n_knots")?
+    let all: Vec<Vec<f64>> = []
+    for j in 0..cols {
+        let s = sorted(column(x, j))
+        let n = o.n_knots
+        let base: Vec<f64> = [if o.quantile_knots { quantile(s, i.to_f64() / (n - 1).to_f64()) } else { s[0] + (s[s.len() - 1] - s[0]) * i.to_f64() / (n - 1).to_f64() } for i in 0..n]
+        let low = base[1] - base[0]
+        let high = base[n - 1] - base[n - 2]
+        let k: Vec<f64> = [base[0] - low * (o.degree - i).to_f64() for i in 0..o.degree]
+        for t in base { k.push(t) }
+        for i in 0..o.degree { k.push(base[n - 1] + high * (i + 1).to_f64()) }
+        all.push(move k)
+    }
+    Splines { knots: move all, degree: o.degree, bias: o.include_bias }
+}
+pub fn Splines.transform(m: Splines, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.knots.len())?
+    let d = m.degree
+    let each = m.knots[0].len() - d - 1
+    let kept = if m.bias { each } else { each - 1 }
+    let out: Vec<f64> = []
+    for i in 0..rows { for j in 0..cols {
+        let k = m.knots[j]
+        let last = k.len() - d - 1
+        let t = std.f64.min(std.f64.max(x.values()[i * cols + j], k[d]), k[last])
+        let at = d
+        while at + 1 < last && t >= k[at + 1] { at += 1 }
+        // The bumps of degree 0, 1, .. that are not zero between knots `at` and `at + 1`.
+        let b: Vec<f64> = [0.0 for _ in 0..d + 1]
+        b[0] = 1.0
+        for p in 1..d + 1 {
+            let carry: f64 = 0.0
+            for r in 0..p {
+                let hi = k[at + r + 1]
+                let lo = k[at + r + 1 - p]
+                let part = if hi == lo { 0.0 } else { b[r] / (hi - lo) }
+                b[r] = carry + (hi - t) * part
+                carry = (t - lo) * part
+            }
+            b[p] = carry
+        }
+        for s in 0..kept { out.push(if s + d >= at && s <= at { b[s + d - at] } else { 0.0 }) }
+    } }
+    grid(move out, rows, cols * kept)?
+}
+/// Columns whose dot products come close to the additive chi-squared kernel.
+pub fn additive_chi2_sampler(x: arr.Array<f64>, sample_steps: u64 = 2) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    for v in x.values() { need(v >= 0.0, "x")? }
+    let gap = match sample_steps { 1 => 0.8, 2 => 0.5, 3 => 0.4, _ => fail Error.BadOption { name: "sample_steps" } }
+    let out: Vec<f64> = []
+    for i in 0..rows { for part in 0..2 * sample_steps - 1 { for j in 0..cols {
+        let v = x.values()[i * cols + j]
+        if v == 0.0 { out.push(0.0); continue }
+        if part == 0 { out.push((v * gap).sqrt()); continue }
+        let s = ((part + 1) / 2).to_f64()
+        let size = (2.0 * v * gap / (3.141592653589793 * s * gap).cosh()).sqrt()
+        let turn = s * gap * v.ln()
+        out.push(size * (if part % 2 == 1 { turn.cos() } else { turn.sin() }))
+    } } }
+    grid(move out, rows, cols * (2 * sample_steps - 1))?
+}
+/// Moves a square kernel matrix as if its rows had mean 0 before the products were taken.
+pub fn kernel_centerer(k: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (n, m) = table(k)?
+    same_len(n, m)?
+    let v = k.values()
+    let col = column_means(v, n, n)
+    let all = mean_of(col)
+    let row: Vec<f64> = [mean_of(v[i * n..i * n + n]) for i in 0..n]
+    grid([v[i] - col[i % n] - row[i / n] + all for i in 0..n * n], n, n)?
+}
+
+// --- Factor models ---
+
+/// Columns explained by a few hidden factors, plus noise of its own size in each column.
+@derive(Copy)
+pub struct FactorAnalysis { pub n_components: u64, pub tol: f64 = 0.01, pub max_iter: u64 = 1000 }
+/// Rows of `components` are signed so that their largest entry is positive.
+pub struct Factors { pub mean: Vec<f64>, pub components: arr.Array<f64>, pub noise_variance: Vec<f64>, pub loglike: f64 }
+pub fn FactorAnalysis.fit(o: FactorAnalysis, x: arr.Array<f64>) -> Factors fails { Error } {
+    let (rows, n) = table(x)?
+    let k = o.n_components
+    need(k > 0 && k <= n, "n_components")?
+    let mean = column_means(x.values(), rows, n)
+    let cov: Vec<f64> = [t / rows.to_f64() for t in cross(x.values(), n, mean, nums([1.0 for _ in 0..rows]))]
+    let noise: Vec<f64> = [1.0 for _ in 0..n]
+    let w: Vec<f64> = []
+    let old = -std.f64.INFINITY
+    let like = old
+    for _ in 0..o.max_iter {
+        let root: Vec<f64> = [t.sqrt() + 1e-12 for t in noise]
+        let (s, v) = symmetric_eigen(nums([cov[i] / (root[i / n] * root[i % n]) for i in 0..n * n]), n)?
+        w = [(std.f64.max(s[i / n] - 1.0, 0.0)).sqrt() * v[i] * root[i % n] for i in 0..k * n]
+        like = n.to_f64() * 1.8378770664093453 + k.to_f64()
+        for i in 0..n { like += (if i < k { s[i].ln() } else { s[i] }) + noise[i].ln() }
+        like *= -(rows.to_f64()) / 2.0
+        if like - old < o.tol { break }
+        old = like
+        for j in 0..n { let used: f64 = 0.0; for i in 0..k { used += w[i * n + j] * w[i * n + j] }; noise[j] = std.f64.max(cov[j * n + j] - used, 1e-12) }
+    }
+    face_up(mut w, k, n)
+    Factors { mean: move mean, components: grid(move w, k, n)?, noise_variance: move noise, loglike: like }
+}
+/// Turns each row so that its largest entry is positive.
+priv fn face_up(mut w: Vec<f64>, k: u64, n: u64) {
+    for i in 0..k { let far: Vec<f64> = [t.abs() for t in w[i * n..i * n + n]]; if w[i * n + argmax(far)] < 0.0 { for j in 0..n { w[i * n + j] = -w[i * n + j] } } }
+}
+/// The likeliest factors of every row.
+pub fn Factors.transform(m: Factors, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let n = m.mean.len()
+    let (rows, _) = table_like(x, n)?
+    let k = m.components.shape()[0]
+    let w = m.components.values()
+    let part: Vec<f64> = [w[i] / m.noise_variance[i % n] for i in 0..k * n]
+    let inner = cholesky(nums([dot(part[(i / k) * n..(i / k + 1) * n], w[(i % k) * n..(i % k + 1) * n]) + (if i / k == i % k { 1.0 } else { 0.0 }) for i in 0..k * k]), k)?
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let d: Vec<f64> = [x.values()[i * n + j] - m.mean[j] for j in 0..n]
+        let z = backward(inner, k, forward(inner, k, nums([dot(part[c * n..c * n + n], d) for c in 0..k])))
+        for t in z { out.push(t) }
+    }
+    grid(move out, rows, k)?
+}
+/// The covariance the factors stand for.
+pub fn Factors.covariance(m: Factors) -> arr.Array<f64> fails { Error } {
+    let n = m.mean.len()
+    let k = m.components.shape()[0]
+    let w = m.components.values()
+    let out: Vec<f64> = [if i / n == i % n { m.noise_variance[i / n] } else { 0.0 } for i in 0..n * n]
+    for c in 0..k { for i in 0..n * n { out[i] += w[c * n + i / n] * w[c * n + i % n] } }
+    grid(move out, n, n)?
+}
+/// PCA that sees `batch_size` rows at a time and keeps only a summary of the earlier ones.
+@derive(Copy)
+pub struct IncrementalPCA { pub n_components: u64, pub batch_size: Option<u64> = .None }
+pub fn IncrementalPCA.fit(o: IncrementalPCA, x: arr.Array<f64>) -> Projection fails { Error } {
+    let (rows, n) = table(x)?
+    let k = o.n_components
+    let batch = o.batch_size ?? 5 * n
+    need(k > 0 && k <= n && k <= std.num.min(batch, rows), "n_components")?
+    let v = x.values()
+    let mean: Vec<f64> = [0.0 for _ in 0..n]
+    let spread: Vec<f64> = [0.0 for _ in 0..n]
+    let parts: Vec<f64> = []
+    let sizes: Vec<f64> = []
+    let strength: Vec<f64> = []
+    let seen: u64 = 0
+    while seen < rows {
+        // The last batch takes in what would be too short on its own.
+        let to = if seen + batch + k > rows { rows } else { seen + batch }
+        let here = to - seen
+        let own = column_means(v[seen * n..to * n], here, n)
+        let g = cross(v[seen * n..to * n], n, own, nums([1.0 for _ in 0..here]))
+        let total = (seen + here).to_f64()
+        let pull = seen.to_f64() * here.to_f64() / total
+        for i in 0..n * n { g[i] += pull * (mean[i / n] - own[i / n]) * (mean[i % n] - own[i % n]); if seen > 0 { for c in 0..k { g[i] += sizes[c] * sizes[c] * parts[c * n + i / n] * parts[c * n + i % n] } } }
+        for j in 0..n {
+            for i in seen..to { let d = v[i * n + j] - own[j]; spread[j] += d * d }
+            spread[j] += pull * (mean[j] - own[j]) * (mean[j] - own[j])
+            mean[j] = (mean[j] * seen.to_f64() + own[j] * here.to_f64()) / total
+        }
+        let (s, u) = symmetric_eigen(move g, n)?
+        parts = u[0..k * n].to_vec()
+        face_up(mut parts, k, n)
+        sizes = [std.f64.max(t, 0.0).sqrt() for t in s[0..k]]
+        strength = s[0..k].to_vec()
+        seen = to
+    }
+    let all: f64 = 0.0
+    for t in spread { all += t }
+    Projection {
+        mean: move mean, components: grid(move parts, k, n)?, explained_variance: [t / (rows - 1).to_f64() for t in strength], explained_variance_ratio: [t / all for t in strength],
+        singular_values: move sizes, stretch: [1.0 for _ in 0..k],
+    }
+}
+/// The directions of `x` and of `y` that vary together the most: `PLSSVD`. Gives both sets of scores.
+pub fn pls_svd(x: arr.Array<f64>, y: arr.Array<f64>, n_components: u64 = 2) -> (arr.Array<f64>, arr.Array<f64>) fails { Error } {
+    let (rows, n) = table(x)?
+    let (other, m) = table(y)?
+    same_len(rows, other)?
+    need(n_components > 0 && n_components <= std.num.min(rows, std.num.min(n, m)), "n_components")?
+    let a = unit_spread(x)?
+    let b = unit_spread(y)?
+    let c: Vec<f64> = [0.0 for _ in 0..n * m]
+    for i in 0..rows { for j in 0..n { for k in 0..m { c[j * m + k] += a[i * n + j] * b[i * m + k] } } }
+    let (_, v) = symmetric_eigen(cross(c, m, nums([0.0 for _ in 0..m]), nums([1.0 for _ in 0..n])), m)?
+    let one: Vec<f64> = [0.0 for _ in 0..rows * n_components]
+    let two = one.clone()
+    for k in 0..n_components {
+        let q = v[k * m..k * m + m]
+        let u: Vec<f64> = [dot(c[j * m..j * m + m], q) for j in 0..n]
+        let len = dot(u, u).sqrt()
+        let far: Vec<f64> = [t.abs() for t in u]
+        let sign = if u[argmax(far)] < 0.0 { -1.0 } else { 1.0 }
+        for i in 0..rows { one[i * n_components + k] = sign * dot(a[i * n..i * n + n], u) / len; two[i * n_components + k] = sign * dot(b[i * m..i * m + m], q) }
+    }
+    (grid(move one, rows, n_components)?, grid(move two, rows, n_components)?)
+}
+priv fn unit_spread(x: arr.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, n) = table(x)?
+    if rows < 2 { fail Error.BadShape }
+    let mean = column_means(x.values(), rows, n)
+    let out: Vec<f64> = [x.values()[i] - mean[i % n] for i in 0..rows * n]
+    let size: Vec<f64> = [or_one(s / (rows - 1).to_f64().sqrt()) for s in column_sizes(out, rows, n)]
+    for i in 0..rows * n { out[i] /= size[i % n] }
+    move out
+}
+/// A covariance whose inverse is mostly zeros: which columns are tied directly. Gives the covariance
+/// and its inverse.
+pub fn graphical_lasso(emp_cov: arr.Array<f64>, alpha: f64, max_iter: u64 = 100, tol: f64 = 0.0001) -> (arr.Array<f64>, arr.Array<f64>) fails { Error } {
+    let (n, m) = table(emp_cov)?
+    same_len(n, m)?
+    need(alpha >= 0.0, "alpha")?
+    let s = emp_cov.values()
+    let w: Vec<f64> = [if i / n == i % n { s[i] } else { 0.95 * s[i] } for i in 0..n * n]
+    let links: Vec<f64> = [0.0 for _ in 0..n * n]
+    let done = false
+    for _ in 0..max_iter {
+        let moved: f64 = 0.0
+        for c in 0..n {
+            // The lasso of column `c` on the others, one coefficient at a time.
+            for _ in 0u64..10000 {
+                let step: f64 = 0.0
+                for j in 0..n {
+                    if j == c { continue }
+                    let push = s[j * n + c]
+                    for k in 0..n { if k != c && k != j { push -= w[j * n + k] * links[c * n + k] } }
+                    let new = (if push > alpha { push - alpha } else if push < -alpha { push + alpha } else { 0.0 }) / w[j * n + j]
+                    step = std.f64.max(step, (new - links[c * n + j]).abs())
+                    links[c * n + j] = new
+                }
+                if step < 1e-14 { break }
+            }
+            for j in 0..n {
+                if j == c { continue }
+                let t: f64 = 0.0
+                for k in 0..n { if k != c { t += w[j * n + k] * links[c * n + k] } }
+                moved = std.f64.max(moved, (t - w[j * n + c]).abs())
+                w[j * n + c] = t
+                w[c * n + j] = t
+            }
+        }
+        if !(moved < std.f64.INFINITY) { fail Error.Singular }
+        if moved < tol * 1e-4 { done = true; break }
+    }
+    if !done { fail Error.NotConverged }
+    let p: Vec<f64> = [0.0 for _ in 0..n * n]
+    for c in 0..n {
+        let left = w[c * n + c]
+        for j in 0..n { if j != c { left -= w[c * n + j] * links[c * n + j] } }
+        for j in 0..n { p[c * n + j] = if j == c { 1.0 / left } else { -links[c * n + j] / left } }
+    }
+    let even_: Vec<f64> = [(p[i] + p[(i % n) * n + i / n]) / 2.0 for i in 0..n * n]
+    (grid(move w, n, n)?, grid(move even_, n, n)?)
+}
+/// A flat layout in which every row is still the same mix of its neighbours. Columns are signed so
+/// that their largest entry is positive.
+pub fn locally_linear_embedding(x: arr.Array<f64>, n_neighbors: u64 = 5, n_components: u64 = 2, reg: f64 = 0.001) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    need(n_neighbors > 0 && n_neighbors < rows, "n_neighbors")?
+    need(n_components > 0 && n_components <= cols && n_components < rows, "n_components")?
+    let v = x.values()
+    let d = pairwise_distances(x, x)?
+    let off: Vec<f64> = [if i / rows == i % rows { 1.0 } else { 0.0 } for i in 0..rows * rows]
+    for i in 0..rows {
+        let near: Vec<u64> = [j for j in 0..rows if j != i]
+        std.slice.sort_by(mut near) { a, b => order(d.values()[i * rows + a], d.values()[i * rows + b]).then(a.cmp(b)) }
+        let k = n_neighbors
+        let gap: Vec<f64> = [v[near[t / cols] * cols + t % cols] - v[i * cols + t % cols] for t in 0..k * cols]
+        let g: Vec<f64> = [dot(gap[(t / k) * cols..(t / k + 1) * cols], gap[(t % k) * cols..(t % k + 1) * cols]) for t in 0..k * k]
+        let trace: f64 = 0.0
+        for t in 0..k { trace += g[t * k + t] }
+        for t in 0..k { g[t * k + t] += if trace > 0.0 { reg * trace } else { reg } }
+        let w = solve_spd(move g, k, nums([1.0 for _ in 0..k]))?
+        let all: f64 = 0.0
+        for t in w { all += t }
+        for t in 0..k { off[i * rows + near[t]] -= w[t] / all }
+    }
+    let (_, u) = symmetric_eigen(cross(off, rows, nums([0.0 for _ in 0..rows]), nums([1.0 for _ in 0..rows])), rows)?
+    let parts: Vec<f64> = []
+    for c in 0..n_components { let at = rows - 2 - c; for t in u[at * rows..at * rows + rows] { parts.push(t) } }
+    face_up(mut parts, n_components, rows)
+    grid([parts[(i % n_components) * rows + i / n_components] for i in 0..rows * n_components], rows, n_components)?
+}
+
+// --- Clustering ---
+
+/// Rows send each other messages until some of them stand for the others. `preference` is how
+/// willing a row is to do so; the median likeness if left out.
+@derive(Copy)
+pub struct AffinityPropagation { pub damping: f64 = 0.5, pub max_iter: u64 = 200, pub convergence_iter: u64 = 15, pub preference: Option<f64> = .None }
+/// The rows that stand for a cluster, and the cluster of each row; -1 everywhere if none was found.
+pub fn AffinityPropagation.fit(o: AffinityPropagation, x: arr.Array<f64>) -> (Vec<u64>, Vec<i64>) fails { Error } {
+    need(o.damping >= 0.5 && o.damping < 1.0, "damping")?
+    let (n, _) = table(x)?
+    let s: Vec<f64> = [-t * t for t in pairwise_distances(x, x)?.values()]
+    let own = o.preference ?? median_of(s)
+    for i in 0..n { s[i * n + i] = own }
+    let a: Vec<f64> = [0.0 for _ in 0..n * n]
+    let r = a.clone()
+    let chosen: Vec<bool> = [false for _ in 0..n]
+    let steady: Vec<u64> = [0 for _ in 0..n]
+    for turn in 0..o.max_iter {
+        for i in 0..n {
+            let best = -std.f64.INFINITY
+            let second = best
+            let at: u64 = 0
+            for k in 0..n { let t = a[i * n + k] + s[i * n + k]; if t > best { second = best; best = t; at = k } else if t > second { second = t } }
+            for k in 0..n { r[i * n + k] = o.damping * r[i * n + k] + (1.0 - o.damping) * (s[i * n + k] - (if k == at { second } else { best })) }
+        }
+        for k in 0..n {
+            let sum: f64 = 0.0
+            for i in 0..n { sum += if i == k { r[k * n + k] } else { std.f64.max(r[i * n + k], 0.0) } }
+            for i in 0..n {
+                let t = if i == k { sum - r[k * n + k] } else { std.f64.min(sum - std.f64.max(r[i * n + k], 0.0), 0.0) }
+                a[i * n + k] = o.damping * a[i * n + k] + (1.0 - o.damping) * t
+            }
+        }
+        let any = false
+        let calm = true
+        for i in 0..n {
+            let now = a[i * n + i] + r[i * n + i] > 0.0
+            if turn > 0 && now == chosen[i] { steady[i] += 1 } else { steady[i] = 1 }
+            chosen[i] = now
+            any = any || now
+            calm = calm && steady[i] >= o.convergence_iter
+        }
+        if turn >= o.convergence_iter && calm && any { break }
+    }
+    let heads: Vec<u64> = [i for i in 0..n if chosen[i]]
+    if heads.is_empty() { return ([], [-1 for _ in 0..n]) }
+    let part = nearest_head(s, n, heads)
+    // The best row of each cluster takes over as its head.
+    for k in 0..heads.len() {
+        let ours: Vec<u64> = [i for i in 0..n if part[i] == k]
+        let score: Vec<f64> = []
+        for j in ours { let t: f64 = 0.0; for i in ours { t += s[i * n + j] }; score.push(t) }
+        heads[k] = ours[argmax(score)]
+    }
+    let last = nearest_head(s, n, heads)
+    let names: Vec<i64> = [h.to_i64() for h in heads]
+    names.sort()
+    let labels: Vec<i64> = [find(names, heads[k].to_i64()).to_i64() for k in last]
+    ([t.to_u64() for t in names], move labels)
+}
+priv fn nearest_head(s: [f64], n: u64, heads: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [argmax(nums([s[i * n + h] for h in heads])) for i in 0..n]
+    for k in 0..heads.len() { out[heads[k]] = k }
+    move out
+}
+/// Orders the rows so that dense places become valleys in the distance to the row before.
+@derive(Copy)
+pub struct OPTICS { pub min_samples: u64 = 5, pub max_eps: f64 = std.f64.INFINITY, pub metric: Metric = .Euclidean, pub xi: f64 = 0.05, pub min_cluster_size: Option<u64> = .None }
+pub struct Ordered { pub ordering: Vec<u64>, pub reachability: Vec<f64>, pub core_distances: Vec<f64>, pub predecessor: Vec<Option<u64>>, pub labels: Vec<i64> }
+priv fn trimmed(x: f64) -> f64 { if x < 1e290 { (x * 1e15).round_ties_even() / 1e15 } else { x } }
+pub fn OPTICS.fit(o: OPTICS, x: arr.Array<f64>) -> Ordered fails { Error } {
+    let (n, _) = table(x)?
+    need(o.min_samples >= 2 && o.min_samples <= n, "min_samples")?
+    need(o.xi > 0.0 && o.xi < 1.0, "xi")?
+    let d = pairwise_distances(x, x, o.metric)?
+    let v = d.values()
+    let core: Vec<f64> = []
+    for i in 0..n { let t = trimmed(sorted(v[i * n..i * n + n])[o.min_samples - 1]); core.push(if t > o.max_eps { std.f64.INFINITY } else { t }) }
+    let reach: Vec<f64> = [std.f64.INFINITY for _ in 0..n]
+    let before: Vec<Option<u64>> = [.None for _ in 0..n]
+    let done: Vec<bool> = [false for _ in 0..n]
+    let line: Vec<u64> = []
+    for _ in 0..n {
+        let next: Option<u64> = .None
+        for i in 0..n { if !done[i] { if next is .Some(b) && reach[i] >= reach[b] { continue }; next = .Some(i) } }
+        let .Some(p) = next else { break }
+        done[p] = true
+        line.push(p)
+        if core[p] == std.f64.INFINITY { continue }
+        for i in 0..n {
+            if done[i] || v[p * n + i] > o.max_eps { continue }
+            let t = trimmed(std.f64.max(v[p * n + i], core[p]))
+            if t < reach[i] { reach[i] = t; before[i] = .Some(p) }
+        }
+    }
+    let labels = valleys(line, reach, before, 1.0 - o.xi, o.min_samples, o.min_cluster_size ?? o.min_samples)
+    Ordered { ordering: move line, reachability: move reach, core_distances: move core, predecessor: move before, labels: move labels }
+}
+/// The clusters `DBSCAN` would find with this `eps`, up to rows at their edges.
+pub fn Ordered.dbscan(m: Ordered, eps: f64) -> Vec<i64> {
+    let out: Vec<i64> = [-1 for _ in m.ordering]
+    let k: i64 = -1
+    for i in m.ordering {
+        let far = m.reachability[i] > eps
+        let dense = m.core_distances[i] <= eps
+        if far && dense { k += 1 }
+        if !far || dense { out[i] = k }
+    }
+    move out
+}
+priv struct Slope { start: u64, end: u64, top: f64 }
+/// How far a steep stretch goes on, forgiving up to `patience` flat steps in a row.
+priv fn stretch_end(steep: [bool], along: [bool], start: u64, patience: u64) -> u64 {
+    let flat: u64 = 0
+    let end = start
+    for i in start..steep.len() {
+        if steep[i] { flat = 0; end = i } else if !along[i] { flat += 1; if flat > patience { break } } else { return end }
+    }
+    end
+}
+/// Clusters between a steep way down and a steep way up.
+priv fn valleys(line: [u64], reach: [f64], before: [Option<u64>], keep: f64, min_samples: u64, min_size: u64) -> Vec<i64> {
+    let n = line.len()
+    let r: Vec<f64> = [reach[i] for i in line]
+    r.push(std.f64.INFINITY)
+    let ratio: Vec<f64> = [r[i] / r[i + 1] for i in 0..n]
+    let up: Vec<bool> = [t <= keep for t in ratio]
+    let down: Vec<bool> = [t >= 1.0 / keep for t in ratio]
+    let falling: Vec<bool> = [t > 1.0 for t in ratio]
+    let rising: Vec<bool> = [t < 1.0 for t in ratio]
+    let open: Vec<Slope> = []
+    let found: Vec<(u64, u64)> = []
+    let index: u64 = 0
+    let top: f64 = 0.0
+    for at in 0..n {
+        if at < index || !(up[at] || down[at]) { continue }
+        for i in index..at + 1 { top = std.f64.max(top, r[i]) }
+        let kept: Vec<Slope> = []
+        if top < std.f64.INFINITY { for s in open { if top <= r[s.start] * keep { kept.push(Slope { start: s.start, end: s.end, top: std.f64.max(s.top, top) }) } } }
+        open = move kept
+        if down[at] {
+            let end = stretch_end(down, rising, at, min_samples)
+            open.push(Slope { start: at, end, top: 0.0 })
+            index = end + 1
+            top = r[index]
+            continue
+        }
+        let end = stretch_end(up, falling, at, min_samples)
+        index = end + 1
+        top = r[index]
+        let new: Vec<(u64, u64)> = []
+        for s in open {
+            let a = s.start
+            let b = end
+            if r[b + 1] * keep < s.top { continue }
+            let high = r[s.start]
+            if high * keep >= r[b + 1] { while r[a + 1] > r[b + 1] && a < s.end { a += 1 } }
+            else if r[b + 1] * keep >= high { while b > at && r[b - 1] > high { b -= 1 } }
+            // The last row must have been reached from within.
+            let whole = false
+            while a < b {
+                if r[a] > r[b] { whole = true; break }
+                if before[line[b]] is .Some(p) { for i in a..b { if line[i] == p { whole = true } } }
+                if whole { break }
+                b -= 1
+            }
+            if !whole || b - a + 1 < min_size || a > s.end || b < at { continue }
+            new.push((a, b))
+        }
+        for i in 0..new.len() { found.push(new[new.len() - 1 - i]) }
+    }
+    let part: Vec<i64> = [-1 for _ in 0..n]
+    let k: i64 = 0
+    for c in found {
+        let free = true
+        for i in c.0..c.1 + 1 { if part[i] != -1 { free = false } }
+        if free { for i in c.0..c.1 + 1 { part[i] = k }; k += 1 }
+    }
+    let out: Vec<i64> = [-1 for _ in 0..n]
+    for i in 0..n { out[line[i]] = part[i] }
+    move out
+}
+
+// --- Classification with Gaussian processes ---
+
+/// Chances from a Gaussian process, for a kernel that stays as given. More than two classes are taken
+/// one against the rest.
+pub struct GaussianProcessClassifier { pub kernel: Kernel = .Rbf { gamma: 0.5 }, pub max_iter_predict: u64 = 100 }
+pub struct GaussianProcessClasses { pub classes: Vec<i64>, known: arr.Array<f64>, kernel: Kernel, parts: Vec<Latent> }
+priv struct Latent { pull: Vec<f64>, root: Vec<f64>, l: Vec<f64> }
+pub fn GaussianProcessClassifier.fit(o: GaussianProcessClassifier, x: arr.Array<f64>, y: [i64]) -> GaussianProcessClasses fails { Error } {
+    let (n, _) = table(x)?
+    same_len(n, y.len())?
+    let (names, codes) = classes_of(y)
+    need(names.len() > 1, "y")?
+    let k = kernel_matrix(x, x, o.kernel)?
+    let parts: Vec<Latent> = []
+    for c in (if names.len() == 2 { 1u64 } else { 0u64 })..names.len() { parts.push(settle(k.values(), n, [if t == c { 1.0 } else { 0.0 } for t in codes], o.max_iter_predict)?) }
+    GaussianProcessClasses { classes: move names, known: x.clone(), kernel: o.kernel, parts: move parts }
+}
+/// Newton's method for the likeliest values under the curve.
+priv fn settle(k: [f64], n: u64, move y: Vec<f64>, steps: u64) -> Latent fails { Error } {
+    let f: Vec<f64> = [0.0 for _ in 0..n]
+    let old = -std.f64.INFINITY
+    let out = Latent { pull: [], root: [], l: [] }
+    for _ in 0..steps {
+        let p: Vec<f64> = [1.0 / (1.0 + (-t).exp()) for t in f]
+        let root: Vec<f64> = [(t * (1.0 - t)).sqrt() for t in p]
+        let l = cholesky(nums([root[i / n] * k[i] * root[i % n] + (if i / n == i % n { 1.0 } else { 0.0 }) for i in 0..n * n]), n)?
+        let b: Vec<f64> = [root[i] * root[i] * f[i] + y[i] - p[i] for i in 0..n]
+        let z = backward(l, n, forward(l, n, nums([root[i] * dot(k[i * n..i * n + n], b) for i in 0..n])))
+        let a: Vec<f64> = [b[i] - root[i] * z[i] for i in 0..n]
+        f = [dot(k[i * n..i * n + n], a) for i in 0..n]
+        let like = -0.5 * dot(a, f)
+        for i in 0..n { like -= (1.0 + (-(2.0 * y[i] - 1.0) * f[i]).exp()).ln() + l[i * n + i].ln() }
+        out = Latent { pull: [y[i] - p[i] for i in 0..n], root: move root, l: move l }
+        if like - old < 1e-10 { break }
+        old = like
+    }
+    move out
+}
+priv const BEND: [f64; 5] = [0.41, 0.4, 0.37, 0.44, 0.39]
+priv const SHARE: [f64; 5] = [-1854.8214151, 3516.89893646, 221.29346712, 128.12323805, -2010.49422654]
+pub fn GaussianProcessClasses.predict_proba(m: GaussianProcessClasses, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, _) = table_like(x, m.known.shape()[1])?
+    let n = m.known.shape()[0]
+    let k = kernel_matrix(x, m.known, m.kernel)?
+    let v = k.values()
+    let c = m.classes.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let own = kernel_matrix(take_rows(x, [i])?, take_rows(x, [i])?, m.kernel)?.values()[0]
+        let ps: Vec<f64> = []
+        for p in m.parts {
+            let mean = dot(v[i * n..i * n + n], p.pull)
+            let z = forward(p.l, n, nums([p.root[j] * v[i * n + j] for j in 0..n]))
+            let vary = own - dot(z, z)
+            // The average of a logistic curve under a normal one, by five error functions.
+            let alpha = 1.0 / (2.0 * vary)
+            let s: f64 = 0.0
+            for t in 0u64..5 { s += SHARE[t] * ((3.141592653589793 / alpha).sqrt() * (BEND[t] * mean * (alpha / (alpha + BEND[t] * BEND[t])).sqrt()).erf() / (2.0 * (vary * 6.283185307179586).sqrt()) + 0.5) }
+            ps.push(s)
+        }
+        if c == 2 { out.push(1.0 - ps[0]); out.push(ps[0]) } else { for p in even(move ps) { out.push(p) } }
+    }
+    grid(move out, rows, c)?
+}
+pub fn GaussianProcessClasses.predict(m: GaussianProcessClasses, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
+    if m.classes.len() > 2 { return pick(m.classes, m.predict_proba(x)?) }
+    let k = kernel_matrix(x, m.known, m.kernel)?
+    let n = m.known.shape()[0]
+    [m.classes[if dot(k.values()[i * n..i * n + n], m.parts[0].pull) > 0.0 { 1u64 } else { 0u64 }] for i in 0..x.shape()[0]]
+}
+
+// --- Baselines and combinations ---
+
+/// Answers without looking at `x`, to measure real models against.
+@derive(Copy)
+pub enum Guess { Prior, MostFrequent, Uniform, Constant(i64) }
+pub struct DummyClassifier { pub classes: Vec<i64>, pub chances: Vec<f64> }
+pub fn fit_dummy_classifier(y: [i64], strategy: Guess = .Prior) -> DummyClassifier fails { Error } {
+    if y.is_empty() { fail Error.BadShape }
+    let (names, codes) = classes_of(y)
+    let p: Vec<f64> = [0.0 for _ in names]
+    for c in codes { p[c] += 1.0 / y.len().to_f64() }
+    let k = names.len()
+    let only = match strategy { .Prior => return DummyClassifier { classes: move names, chances: move p }, .Uniform => return DummyClassifier { classes: move names, chances: [1.0 / k.to_f64() for _ in 0..k] }, .MostFrequent => argmax(p), .Constant(l) => find(names, l) }
+    if strategy is .Constant(l) { need(only < k && names[only] == l, "strategy")? }
+    DummyClassifier { classes: move names, chances: [if c == only { 1.0 } else { 0.0 } for c in 0..k] }
+}
+pub fn DummyClassifier.predict(m: DummyClassifier, rows: u64) -> Vec<i64> { let l = m.classes[argmax(m.chances)]; [l for _ in 0..rows] }
+@derive(Copy)
+pub enum Centre { Mean, Median, Quantile(f64), Constant(f64) }
+/// The one number a `DummyRegressor` answers with.
+pub fn fit_dummy_regressor(y: [f64], strategy: Centre = .Mean) -> f64 fails { Error } {
+    if y.is_empty() { fail Error.BadShape }
+    all_finite(y)?
+    match strategy { .Mean => mean_of(y), .Median => median_of(y), .Quantile(q) => { need(q >= 0.0 && q <= 1.0, "strategy")?; quantile(sorted(y), q) }, .Constant(c) => c }
+}
+/// `OneVsRestClassifier`: one yes-or-no model for every class. `score` fits on rows with labels 0 and 1
+/// and gives how sure it is of 1 for each row of `q`:
+/// `one_vs_rest(x, y, q) { a, b, c => learn.LinearSVC {}.fit(a, b)?.decision_function(c)?.values().to_vec() }?`
+pub fn one_vs_rest<E>(x: arr.Array<f64>, y: [i64], q: arr.Array<f64>, score: (arr.Array<f64>, [i64], arr.Array<f64>) -> Vec<f64> fails E) -> Vec<i64> fails { Error, E } {
+    let (names, codes) = classes_of(y)
+    let (rows, _) = table(q)?
+    let k = names.len()
+    need(k > 1, "y")?
+    let all: Vec<Vec<f64>> = []
+    for c in (if k == 2 { 1u64 } else { 0u64 })..k { let l: Vec<i64> = [if t == c { 1 } else { 0 } for t in codes]; all.push(score(x, l, q)?) }
+    if k == 2 { return [names[if s > 0.0 { 1u64 } else { 0u64 }] for s in all[0]] }
+    [names[argmax(nums([s[i] for s in all]))] for i in 0..rows]
+}
+/// `OneVsOneClassifier`: one model for every pair of classes, which then vote. `score` is as in
+/// `one_vs_rest`.
+pub fn one_vs_one<E>(x: arr.Array<f64>, y: [i64], q: arr.Array<f64>, score: (arr.Array<f64>, [i64], arr.Array<f64>) -> Vec<f64> fails E) -> Vec<i64> fails { Error, E } {
+    let (names, codes) = classes_of(y)
+    let (rows, _) = table(q)?
+    let k = names.len()
+    need(k > 1, "y")?
+    let votes: Vec<f64> = [0.0 for _ in 0..rows * k]
+    let sure = votes.clone()
+    for a in 0..k { for b in a + 1..k {
+        let ours: Vec<u64> = [i for i in 0..codes.len() if codes[i] == a || codes[i] == b]
+        let l: Vec<i64> = [if codes[i] == b { 1 } else { 0 } for i in ours]
+        let s = score(take_rows(x, ours)?, l, q)?
+        for i in 0..rows { sure[i * k + a] -= s[i]; sure[i * k + b] += s[i]; votes[i * k + (if s[i] > 0.0 { b } else { a })] += 1.0 }
+    } }
+    for i in 0..rows * k { votes[i] += sure[i] / (3.0 * (sure[i].abs() + 1.0)) }
+    [names[argmax(votes[i * k..i * k + k])] for i in 0..rows]
+}
+/// `VotingClassifier` on labels: the label most models chose, the smallest of equals.
+pub fn hard_vote(answers: [Vec<i64>], weights: Option<Vec<f64>> = .None) -> Vec<i64> fails { Error } {
+    if answers.is_empty() { fail Error.BadShape }
+    let w = weights ?? nums([1.0 for _ in answers])
+    same_len(answers.len(), w.len())?
+    let out: Vec<i64> = []
+    for i in 0..answers[0].len() {
+        let row: Vec<i64> = []
+        for a in answers { same_len(answers[0].len(), a.len())?; row.push(a[i]) }
+        let (names, codes) = classes_of(row)
+        let n: Vec<f64> = [0.0 for _ in names]
+        for j in 0..codes.len() { n[codes[j]] += w[j] }
+        out.push(names[argmax(n)])
+    }
+    move out
+}
+/// `VotingClassifier` with `voting="soft"`, and `VotingRegressor`: the weighted mean of the models' tables.
+pub fn soft_vote(answers: [arr.Array<f64>], weights: Option<Vec<f64>> = .None) -> arr.Array<f64> fails { Error } {
+    if answers.is_empty() { fail Error.BadShape }
+    let w = even(if weights is .Some(v) { v.clone() } else { nums([1.0 for _ in answers]) })
+    same_len(answers.len(), w.len())?
+    let (rows, cols) = table(answers[0])?
+    let out: Vec<f64> = [0.0 for _ in 0..rows * cols]
+    for k in 0..answers.len() { let (r, _) = table_like(answers[k], cols)?; same_len(rows, r)?; for i in 0..rows * cols { out[i] += w[k] * answers[k].values()[i] } }
+    grid(move out, rows, cols)?
+}
+/// `RFE`: fits, drops the `step` columns that matter least, and repeats until `n_features` are left.
+/// Gives every column its rank; the ones that stayed have rank 1. `weight` gives a column's importance.
+pub fn rfe<E>(x: arr.Array<f64>, n_features: u64, weight: (arr.Array<f64>) -> Vec<f64> fails E, step: u64 = 1) -> Vec<u64> fails { Error, E } {
+    let (rows, cols) = table(x)?
+    need(n_features > 0 && n_features <= cols, "n_features")?
+    need(step > 0, "step")?
+    let left: Vec<u64> = [j for j in 0..cols]
+    let place: Vec<u64> = [1 for _ in 0..cols]
+    for _ in 0..cols {
+        let k = left.len()
+        if k <= n_features { break }
+        let w = weight(chosen_columns(x, left)?)?
+        same_len(k, w.len())?
+        left = without_least(left, w, std.num.min(step, k - n_features))
+        for j in 0..cols { if !left.contains(j) { place[j] += 1 } }
+    }
+    move place
+}
+priv fn chosen_columns(x: arr.Array<f64>, left: [u64]) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    let k = left.len()
+    grid([x.values()[(i / k) * cols + left[i % k]] for i in 0..rows * k], rows, k)?
+}
+priv fn without_least(left: [u64], w: [f64], drop: u64) -> Vec<u64> {
+    let line = [i for i in 0..left.len()]
+    std.slice.sort_by(mut line) { a, b => order(w[a].abs(), w[b].abs()).then(a.cmp(b)) }
+    let out: Vec<u64> = [left[i] for i in line[0..drop]]
+    [j for j in left if !out.contains(j)]
+}

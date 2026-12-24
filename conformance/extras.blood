@@ -1,0 +1,49 @@
+namespace conform
+
+/// The models and scores of `extra.blood`.
+fn extra(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
+    if op == "multilabel_binarizer" {
+        let sets: Vec<Vec<i64>> = [[try { whole_number(w)? } catch { _ => 0 } for w in std.text.split(r, " ") if !w.is_empty()] for r in std.text.split(p[0], "~")]
+        return .Some(learn.fit_multi_label_binarizer(sets).transform(sets)?.values().to_vec())
+    }
+    let x = a[0]
+    .Some(match op {
+        "hamming" => [learn.hamming_loss(x, a[1])?],
+        "multi_confusion" => { let out: Vec<f64> = []; for t in learn.multilabel_confusion_matrix(labels(x), labels(a[1]))? { for v in t { out.push(v) } }; move out }
+        "at_thresholds" => { let r = learn.confusion_matrix_at_thresholds(labels(x), a[1].values())?; all_of([r.0, r.1, r.2, r.3, r.4]) }
+        "det" => { let r = learn.det_curve(labels(x), a[1].values())?; all_of([r.0, r.1, r.2]) }
+        "d2_probs" => [learn.d2_log_loss_score(labels(x), a[1])?, learn.d2_brier_score(labels(x), a[1])?],
+        "nan_distances" => learn.nan_euclidean_distances(x, a[1])?.values().to_vec(),
+        "nearest_of" => { let r = learn.pairwise_distances_argmin_min(x, a[1], metric_of(p[0]))?; all_of([places(r.0), r.1]) }
+        "ard" => line(learn.ARDRegression { fit_intercept: n[0] == 1.0 }.fit(x, a[1].values())?, learn.take_rows(x, [0, 1, 2, 3])?)?,
+        "lars" => line(learn.Lars { n_nonzero_coefs: n[0].to_u64(), fit_intercept: n[1] == 1.0 }.fit(x, a[1].values())?, learn.take_rows(x, [0, 1, 2, 3])?)?,
+        "lasso_lars" => line(learn.LassoLars { alpha: n[0], fit_intercept: n[1] == 1.0 }.fit(x, a[1].values())?, learn.take_rows(x, [0, 1, 2, 3])?)?,
+        "lars_ic" => { let (m, al, cr) = learn.LassoLarsIC { bic: n[0] == 1.0, fit_intercept: n[1] == 1.0 }.fit(x, a[1].values())?; all_of([m.coef.clone(), [m.intercept, al], cr]) }
+        "lars_path" => { let r = learn.lars_path(x, a[1].values())?; let out = r.alphas.clone(); for w in r.coefs { for v in w { out.push(v) } }; move out }
+        "multitask" => { let out: Vec<f64> = []; let ms = learn.MultiTaskElasticNet { alpha: n[0], l1_ratio: n[1], max_iter: 100000, tol: 1e-12 }.fit(x, a[1])?; for m in ms { for v in m.coef { out.push(v) }; out.push(m.intercept) }; move out }
+        "label_binarizer" => { let m = learn.fit_label_binarizer(labels(x))?; all_of([m.transform(labels(a[1]))?.values().to_vec(), ints(m.inverse_transform(m.transform(labels(x))?)?)]) }
+        "missing" => learn.fit_missing_indicator(x)?.transform(a[1])?.values().to_vec(),
+        "target" => learn.TargetEncoder { smooth: if n[0] < 0.0 { .None } else { .Some(n[0]) } }.fit(x, a[1].values())?.transform(a[2])?.values().to_vec(),
+        "spline" => learn.SplineTransformer { n_knots: n[0].to_u64(), degree: n[1].to_u64(), quantile_knots: n[2] == 1.0, include_bias: n[3] == 1.0 }.fit(x)?.transform(a[1])?.values().to_vec(),
+        "chi2_sampler" => learn.additive_chi2_sampler(x, n[0].to_u64())?.values().to_vec(),
+        "kernel_center" => learn.kernel_centerer(x)?.values().to_vec(),
+        "factors" => { let m = learn.FactorAnalysis { n_components: n[0].to_u64(), tol: n[1], max_iter: 5000 }.fit(x)?; all_of([m.covariance()?.values().to_vec(), m.noise_variance.clone(), m.components.values().to_vec(), m.transform(a[1])?.values().to_vec(), [m.loglike]]) }
+        "incremental_pca" => { let m = learn.IncrementalPCA { n_components: n[0].to_u64(), batch_size: .Some(n[1].to_u64()) }.fit(x)?; all_of([m.mean.clone(), m.components.values().to_vec(), m.explained_variance.clone(), m.explained_variance_ratio.clone(), m.singular_values.clone()]) }
+        "pls_svd" => { let r = learn.pls_svd(x, a[1], n[0].to_u64())?; both(r.0, r.1) }
+        "graphical_lasso" => { let r = learn.graphical_lasso(x, n[0], 2000)?; both(r.0, r.1) }
+        "lle" => learn.locally_linear_embedding(x, n[0].to_u64(), n[1].to_u64())?.values().to_vec(),
+        "affinity" => { let r = learn.AffinityPropagation { damping: n[0], preference: if n[1] == 1.0 { .None } else { .Some(n[1]) } }.fit(x)?; all_of([places(r.0), ints(r.1)]) }
+        "optics" => {
+            let m = learn.OPTICS { min_samples: n[0].to_u64(), xi: n[1], min_cluster_size: if n[2] < 0.0 { .None } else { .Some(n[2].to_u64()) } }.fit(x)?
+            let from_row: Vec<f64> = [if q is .Some(i) { i.to_f64() } else { -1.0 } for q in m.predecessor]
+            all_of([places(m.ordering), m.reachability.clone(), m.core_distances.clone(), from_row, ints(m.labels), ints(m.dbscan(n[3]))])
+        }
+        "gpc" => { let m = learn.GaussianProcessClassifier { kernel: .Rbf { gamma: n[0] } }.fit(x, labels(a[1]))?; guess(m.predict_proba(a[2])?, m.predict(a[2])?) }
+        "dummy" => learn.fit_dummy_classifier(labels(x), match p[0] { "prior" => .Prior, "uniform" => .Uniform, _ => .MostFrequent })?.chances.clone(),
+        "dummy_number" => [learn.fit_dummy_regressor(x.values(), match p[0] { "mean" => .Mean, "median" => .Median, _ => .Quantile(0.3) })?],
+        "ovr" => ints(learn.one_vs_rest<learn.Error>(x, labels(a[1]), a[2]) { s, t, q => learn.RidgeClassifier {}.fit(s, t)?.decision_function(q)?.values().to_vec() }?),
+        "ovo" => ints(learn.one_vs_one<learn.Error>(x, labels(a[1]), a[2]) { s, t, q => learn.RidgeClassifier {}.fit(s, t)?.decision_function(q)?.values().to_vec() }?),
+        "rfe" => places(learn.rfe<learn.Error>(x, n[0].to_u64(), { s => learn.LinearRegression {}.fit(s, a[1].values())?.coef.clone() }, n[1].to_u64())?),
+        _ => return .None,
+    })
+}

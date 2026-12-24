@@ -533,6 +533,125 @@ def facing(e):
     return e * np.sign(e[np.argmax(np.abs(e), axis=0), np.arange(e.shape[1])])
 
 
-for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words, more):
+def extras():
+    from sklearn import dummy, kernel_approximation as ka, multiclass
+    from sklearn.cluster import OPTICS, AffinityPropagation, cluster_optics_dbscan
+    from sklearn.linear_model import lars_path
+    kw = dict(tol=1e-13, max_iter=100000)
+    for t in range(14):
+        n, d, k = int(rng.integers(12, 40)), int(rng.integers(2, 6)), 2 + t % 3
+        x, y = blobs(n, d, k, 2.0)
+        u, v = line(n, d)
+        q = rng.normal(0, 3, (6, d))
+        # Scores
+        a, b = rng.integers(0, 2, (n, 3)), rng.integers(0, 2, (n, 3))
+        case("hamming", [], [a, b], lambda: M.hamming_loss(a, b))
+        g = np.where(rng.random(n) < 0.6, y, rng.integers(0, k, n))
+        case("multi_confusion", [], [y, g], lambda: M.multilabel_confusion_matrix(y, g))
+        w = np.r_[0, 1, rng.integers(0, 2, n - 2)]
+        s = np.round(rng.normal(0, 1, n) + w * (t % 4), 1)
+        case("at_thresholds", [], [w, s], lambda: M.confusion_matrix_at_thresholds(y_true=w, y_score=s))
+        case("det", [], [w, s], lambda: M.det_curve(w, s))
+        case("det", [], [w * 0 + 1, s], lambda: M.det_curve(w * 0 + 1, s, pos_label=1))
+        pr = rng.dirichlet(np.ones(k), n)
+        case("d2_probs", [], [y, pr], lambda: (M.d2_log_loss_score(y, pr), M.d2_brier_score(y, pr)))
+        h, hq = x.copy(), q.copy()
+        h[rng.random(h.shape) < 0.4] = np.nan
+        hq[rng.random(hq.shape) < 0.4] = np.nan
+        case("nan_distances", [], [h, hq], lambda: M.pairwise.nan_euclidean_distances(h, hq))
+        for m in ("euclidean", "manhattan"):
+            case("nearest_of", [m], [x, q], lambda: M.pairwise_distances_argmin_min(x, q, metric=m))
+        # Linear models
+        z = u[:, :1] * 0.7 + rng.normal(0, 0.3, (n, 2))
+        c = np.hstack([u, z])
+        for icept in (True, False):
+            f = lambda m, X: (lambda e: (e.coef_, e.intercept_, e.predict(X[:4])))(m.fit(X, v))
+            case("ard", [icept], [c, v], lambda: f(lm.ARDRegression(fit_intercept=icept), c), 1e-5)
+            for steps in (1, 2, 500):
+                if steps == 500 and not np.allclose(lm.Lars(fit_intercept=icept).fit(c, v).coef_, lm.LinearRegression(fit_intercept=icept).fit(c, v).coef_):
+                    continue  # It can stop one step before the least squares solution.
+                case("lars", [steps, icept], [c, v], lambda: f(lm.Lars(n_nonzero_coefs=steps, fit_intercept=icept), c), 1e-6)
+            for al in (0.0, 0.05, 0.5, 3.0, 1000.0):
+                case("lasso_lars", [al, icept], [c, v], lambda: f(lm.LassoLars(alpha=al, fit_intercept=icept), c), 1e-6)
+            for crit in ("aic", "bic"):
+                case("lars_ic", [crit == "bic", icept], [c, v], lambda: (lambda e: (e.coef_, e.intercept_, e.alpha_, e.criterion_))(lm.LassoLarsIC(criterion=crit, fit_intercept=icept).fit(c, v)), 1e-6)
+        case("lars_path", [], [c, v], lambda: (lambda r: (r[0], r[2].T))(lars_path(c, v, method="lasso")), 1e-6)
+        ys = np.column_stack([v, u @ rng.normal(0, 1, d) + rng.normal(0, 1, n), rng.normal(0, 1, n)])
+        for al, l1 in ((0.1, 0.5), (1.0, 1.0), (2.0, 0.2), (100.0, 1.0)):
+            case("multitask", [al, l1], [u, ys], lambda: (lambda e: np.column_stack([e.coef_, e.intercept_]))(lm.MultiTaskElasticNet(alpha=al, l1_ratio=l1, **kw).fit(u, ys)), 1e-6)
+        # Encoders
+        case("label_binarizer", [], [y, np.r_[y[:4], 9]], lambda: (lambda e: (e.transform(np.r_[y[:4], 9]), e.inverse_transform(e.transform(y))))(pp.LabelBinarizer().fit(y))) if k > 2 else None
+        case("label_binarizer", [], [y, y[:5]], lambda: (lambda e: (e.transform(y[:5]), e.inverse_transform(e.transform(y))))(pp.LabelBinarizer().fit(y)))
+        sets = [sorted(set(rng.integers(0, 6, int(rng.integers(0, 4))).tolist())) for _ in range(5)] + [[1, 2]]
+        case("multilabel_binarizer", ["~".join(" ".join(map(str, r)) for r in sets)], [], lambda: pp.MultiLabelBinarizer().fit_transform(sets))
+        holes = x.copy()
+        holes[rng.random(holes.shape) < 0.15] = np.nan
+        if np.isnan(holes).any():
+            case("missing", [], [holes, holes[:5]], lambda: impute.MissingIndicator().fit(holes).transform(holes[:5]))
+        cat = rng.integers(0, 4, (n, 2)).astype(float)
+        cq = np.vstack([cat[:4], [[9, 1]]])
+        for sm in ("auto", 0.0, 3.0):
+            for kind, target in (("continuous", v), ("binary", w)):
+                case("target", [-1.0 if sm == "auto" else sm], [cat, target, cq], lambda: pp.TargetEncoder(smooth=sm, target_type=kind).fit(cat, target).transform(cq))
+        wide = np.vstack([x[:5], q, x.min(0), x.max(0)])
+        for kn, deg, how, bias in ((5, 3, "uniform", True), (2, 1, "uniform", False), (4, 2, "quantile", True), (6, 4, "quantile", False)):
+            case("spline", [kn, deg, how == "quantile", bias], [x, wide], lambda: pp.SplineTransformer(kn, deg, knots=how, include_bias=bias).fit(x).transform(wide))
+        pos = np.round(np.abs(x), 1)
+        pos[0, 0] = 0
+        for st in (1, 2, 3):
+            case("chi2_sampler", [st], [pos], lambda: ka.AdditiveChi2Sampler(sample_steps=st).fit_transform(pos))
+        km = M.pairwise.rbf_kernel(x)
+        case("kernel_center", [], [km], lambda: pp.KernelCenterer().fit_transform(km))
+        # Factor models
+        for nc in (1, 2):
+            fa = decomposition.FactorAnalysis(nc, svd_method="lapack", tol=1e-4, max_iter=5000)
+            case("factors", [nc, 1e-4], [c, c[:4]], lambda: (lambda e: (e.get_covariance(), e.noise_variance_, facing(e.components_.T).T, e.transform(c[:4]) * np.sign(e.components_[np.arange(nc), np.argmax(np.abs(e.components_), axis=1)]), e.loglike_[-1]))(fa.fit(c)), 1e-5)
+            for bs in (d + 1, 10, n):
+                case("incremental_pca", [nc, bs], [x, q], lambda: (lambda e: (e.mean_, facing(e.components_.T).T, e.explained_variance_, e.explained_variance_ratio_, e.singular_values_))(decomposition.IncrementalPCA(nc, batch_size=bs).fit(x)), 1e-6)
+            case("pls_svd", [nc], [c, ys], lambda: cross_decomposition.PLSSVD(nc).fit_transform(c, ys), 1e-6)
+        emp = np.cov(c.T, bias=True)
+        for al in (0.05, 0.3, 2.0):
+            def tied():
+                try:
+                    r = covariance.graphical_lasso(emp, al, tol=1e-9, enet_tol=1e-11, max_iter=2000)
+                except FloatingPointError:  # Its solver gives up on some nearly dependent columns.
+                    return None
+                return np.linalg.inv(r[1]), (r[1] + r[1].T) / 2  # Its covariance is less exact than its inverse.
+            case("graphical_lasso", [al], [emp], tied, 1e-5)
+        for nn in (4, 7):
+            near = ne.kneighbors_graph(x, nn).toarray()
+            if np.sum(np.abs(np.linalg.eigvals(near / nn) - 1) < 1e-9) > 1:
+                continue  # Several closed groups: any mix of their layouts is as good.
+            case("lle", [nn, 2], [x], lambda: facing(manifold.LocallyLinearEmbedding(n_neighbors=nn, n_components=2, eigen_solver="dense").fit_transform(x)), 1e-4)
+        # Clusters
+        for da_, pref in ((0.5, None), (0.8, -30.0), (0.5, -5.0)):
+            def heads():
+                es = [AffinityPropagation(damping=da_, preference=pref, random_state=r).fit(x) for r in range(12)]
+                if len({tuple(e.labels_) + tuple(e.cluster_centers_indices_) for e in es}) > 1:
+                    return None  # It breaks ties with random noise.
+                return np.asarray(es[0].cluster_centers_indices_).ravel(), es[0].labels_
+            case("affinity", [da_, 1.0 if pref is None else pref], [x], heads)
+        big, _ = blobs(60, 2, k, 0.6)
+        for ms_, xi, size in ((5, 0.05, None), (3, 0.1, None), (4, 0.02, 8)):
+            e = OPTICS(min_samples=ms_, xi=xi, min_cluster_size=size).fit(big)
+            case("optics", [ms_, xi, size or -1, 1.0], [big], lambda: (e.ordering_, e.reachability_, e.core_distances_, e.predecessor_, e.labels_, cluster_optics_dbscan(reachability=e.reachability_, core_distances=e.core_distances_, ordering=e.ordering_, eps=1.0)))
+        # Gaussian process, baselines, combinations
+        for ga in (0.1, 0.5):
+            e = gp.GaussianProcessClassifier(gp.kernels.RBF((1 / (2 * ga)) ** 0.5), optimizer=None).fit(x, y)
+            for one in getattr(e.base_estimator_, "estimators_", [e.base_estimator_]):
+                one.L_ = np.tril(one.L_)  # The upper half can hold leftovers, which would spoil the variance.
+            case("gpc", [ga], [x, y, q], lambda: (e.predict_proba(q), e.predict(q)), 1e-6)
+        for st in ("prior", "most_frequent", "uniform"):
+            case("dummy", [st], [y], lambda: dummy.DummyClassifier(strategy=st).fit(x, y).predict_proba(x[:1]))
+        for st, qu in (("mean", None), ("median", None), ("quantile", 0.3)):
+            case("dummy_number", [st], [v], lambda: dummy.DummyRegressor(strategy=st, quantile=qu).fit(u, v).constant_)
+        ridge = lambda: lm.RidgeClassifier(1.0)
+        case("ovr", [], [x, y, q], lambda: multiclass.OneVsRestClassifier(ridge()).fit(x, y).predict(q))
+        case("ovo", [], [x, y, q], lambda: multiclass.OneVsOneClassifier(ridge()).fit(x, y).predict(q))
+        for keep, step in ((1, 1), (2, 2)):
+            case("rfe", [keep, step], [c, v], lambda: fs.RFE(lm.LinearRegression(), n_features_to_select=keep, step=step).fit(c, v).ranking_)
+
+
+for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words, more, extras):
     part()
 print("\n".join(OUT))
