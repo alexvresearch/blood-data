@@ -1,0 +1,55 @@
+/// Matmul on every small size and memory layout, with both BLAS providers. It lives here because
+/// this package is the one allowed to link the native library.
+namespace bench
+
+/// A `rows x cols` array of small whole numbers laid out in one of five ways, as `(array, view)`.
+fn backing(rows: u64, cols: u64, layout: u64) -> nd.Array fails { nd.Error } {
+    let shape: Vec<u64> = match layout {
+        0 => [rows, cols],
+        1 => [cols, rows],
+        2 => [rows, cols * 2 + 1],
+        3 => [rows * 2 + 1, cols + 1],
+        _ => [1, cols],
+    }
+    let n = nd.count(shape)?
+    nd.from_vec([(i * 7 % 11).to_f64() - 5.0 for i in 0..n], shape)?
+}
+
+fn shaped(a: nd.Array, rows: u64, cols: u64, layout: u64) -> nd.View from { a } fails { nd.Error } {
+    match layout {
+        0 => a.view(),
+        1 => a.view().transpose(),
+        2 => a.view().slice(1, 1, cols * 2 + 1, 2)?,
+        3 => a.view().slice(0, 1, rows * 2 + 1, 2)?.slice(1, 1, cols + 1)?,
+        _ => a.view().broadcast_to([rows, cols])?,
+    }
+}
+
+fn check_all() -> u64 needs { blas.Blas } fails { nd.Error, blas.Error } {
+    let tried: u64 = 0
+    for m in 0u64..5 { for k in 0u64..5 { for n in 0u64..5 {
+        for p in 0u64..5 { for q in 0u64..5 {
+            let a = backing(m, k, p)?
+            let b = backing(k, n, q)?
+            let x = shaped(a, m, k, p)?
+            let y = shaped(b, k, n, q)?
+            let got = x.matmul(y)?
+            assert got.shape() == [m, n]
+            for i in 0..m { for j in 0..n {
+                let want: f64 = 0.0
+                for t in 0..k { want = want + x.get([i, t])? * y.get([t, j])? }
+                assert got.get([i, j])? == want
+            } }
+            tried = tried + 1
+        } }
+    } } }
+    tried
+}
+
+test "exhaustive: matmul with the reference BLAS" {
+    provide { blas.Ref } { assert check_all()? == 3125 }
+}
+
+test "exhaustive: matmul with the native BLAS" {
+    provide { blas.cblas.Sys, blas.cblas.Live } { assert check_all()? == 3125 }
+}

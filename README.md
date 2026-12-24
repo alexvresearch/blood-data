@@ -27,6 +27,8 @@ Blood has no operator overloading for library types, so it is `a.add(b)`, not `a
 
 ## Limits
 
+What has and has not been checked is in [CORRECTNESS.md](CORRECTNESS.md).
+
 - `f64` on the CPU only. There is no GPU support.
 - Matmul uses whichever `blas.Blas` you provide; `blas.Ref` is a slow
   reference version, so use `blas.cblas` for real work.

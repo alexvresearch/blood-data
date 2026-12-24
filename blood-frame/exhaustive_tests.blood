@@ -1,0 +1,162 @@
+/// Checks every small table against naive models.
+namespace df
+
+/// Every list of up to `most` numbers below `base`.
+fn lists(most: u64, base: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[]]
+    let from: u64 = 0
+    for _ in 0..most {
+        let to = out.len()
+        for i in from..to {
+            for d in 0..base {
+                let t = out[i].clone()
+                t.push(d)
+                out.push(move t)
+            }
+        }
+        from = to
+    }
+    move out
+}
+
+/// Stable order of `ranks`, by repeatedly taking the first smallest (or largest) row left.
+fn slow_order(ranks: [u64], descending: bool) -> Vec<i64> {
+    let used = [false for _ in 0..ranks.len()]
+    let out: Vec<i64> = []
+    for _ in 0..ranks.len() {
+        let best: Option<u64> = .None
+        for i in 0..ranks.len() {
+            if used[i] { continue }
+            if best is .Some(b) {
+                let better = if descending { ranks[i] > ranks[b] } else { ranks[i] < ranks[b] }
+                if !better { continue }
+            }
+            best = .Some(i)
+        }
+        let .Some(b) = best else { break }
+        used[b] = true
+        out.push(b.to_i64())
+    }
+    move out
+}
+
+fn sorts_right(move col: Column, ranks: [u64]) -> bool fails { Error } {
+    let rows = [i.to_i64() for i in 0..ranks.len()]
+    let f = Frame.new().with("x", move col)?.with("row", .I64(move rows))?
+    f.sort_by("x")?.column("row")? == Column.I64(slow_order(ranks, false))
+        && f.sort_by("x", true)?.column("row")? == Column.I64(slow_order(ranks, true))
+}
+
+test "exhaustive: sorting every column of up to 5 values" {
+    let inf = std.f64.INFINITY
+    // Both zeros share rank 2.
+    let floats: [f64; 7] = [-inf, -1.0, -0.0, 0.0, 1e-300, inf, std.f64.NAN]
+    let float_rank: [u64; 7] = [0, 1, 2, 2, 3, 4, 5]
+    let ints: [i64; 5] = [i64.MIN, -1, 0, 1, i64.MAX]
+    let words: Vec<str> = ["", "a", "ab", "b"]
+    for t in lists(5, 7) {
+        let ranks = [float_rank[i] for i in t]
+        assert sorts_right(.F64([floats[i] for i in t]), ranks)?
+    }
+    for t in lists(5, 5) { assert sorts_right(.I64([ints[i] for i in t]), t)? }
+    for t in lists(5, 4) { assert sorts_right(.Str([words[i].clone() for i in t]), t)? }
+    for t in lists(5, 2) { assert sorts_right(.Bool([i == 1 for i in t]), t)? }
+}
+
+test "exhaustive: joins of every pair of key columns of up to 3 rows" {
+    // Values 1 and 2 are the two zeros, which are equal; NaN matches NaN.
+    let keys: [f64; 5] = [std.f64.NAN, 0.0, -0.0, 1.0, 2.0]
+    let class: [u64; 5] = [0, 1, 1, 2, 3]
+    let all = lists(3, 5)
+    for p in all {
+        let left = Frame.new().with("k", .F64([keys[i] for i in p]))?.with("l", .I64([i.to_i64() for i in 0..p.len()]))?
+        for q in all {
+            let right = Frame.new().with("k", .F64([keys[i] for i in q]))?.with("r", .I64([i.to_i64() for i in 0..q.len()]))?
+            let want_l: Vec<i64> = []
+            let want_r: Vec<i64> = []
+            for i in 0..p.len() { for j in 0..q.len() {
+                if class[p[i]] == class[q[j]] { want_l.push(i.to_i64()); want_r.push(j.to_i64()) }
+            } }
+            let out = left.join(right, "k")?
+            assert out.column("l")? == Column.I64(move want_l)
+            assert out.column("r")? == Column.I64(move want_r)
+        }
+    }
+}
+
+fn alike(a: f64, b: f64) -> bool { a == b || (a != a && b != b) }
+
+test "exhaustive: every aggregate on every table of up to 4 rows" {
+    let values: [f64; 3] = [std.f64.NAN, -1.0, 2.0]
+    // Each digit picks a first key (2), a second key (2) and a value (3).
+    for t in lists(4, 12) {
+        let a = [d % 2 for d in t]
+        let b = [d / 2 % 2 for d in t]
+        let v = [values[d / 4] for d in t]
+        let f = Frame.new()
+            .with("a", .Bool([x == 1 for x in a]))?
+            .with("b", .I64([x.to_i64() for x in b]))?
+            .with("v", .F64(v.clone()))?
+        let out = f.agg(["a", "b"], [("v", .Sum), ("v", .Mean), ("v", .Min), ("v", .Max), ("v", .Count)])?
+        let firsts = [i for i in 0..t.len() if !seen_before(a, b, i)]
+        assert out.rows() == firsts.len()
+        let sums = out.numbers("v_sum")?
+        let means = out.numbers("v_mean")?
+        let lows = out.numbers("v_min")?
+        let highs = out.numbers("v_max")?
+        let counts = out.numbers("v_count")?
+        let ka = out.numbers("a")?
+        let kb = out.numbers("b")?
+        for g in 0..firsts.len() {
+            let r = firsts[g]
+            assert ka[g] == a[r].to_f64() && kb[g] == b[r].to_f64()
+            let here = [v[i] for i in 0..t.len() if a[i] == a[r] && b[i] == b[r] && v[i] == v[i]]
+            let sum: f64 = 0.0
+            let low = std.f64.NAN
+            let high = std.f64.NAN
+            for x in here {
+                sum = sum + x
+                if !(low <= x) { low = x }
+                if !(high >= x) { high = x }
+            }
+            assert sums[g] == sum && counts[g] == here.len().to_f64()
+            assert alike(means[g], sum / here.len().to_f64())
+            assert alike(lows[g], low) && alike(highs[g], high)
+        }
+    }
+}
+
+fn seen_before(a: [u64], b: [u64], at: u64) -> bool {
+    for i in 0..at { if a[i] == a[at] && b[i] == b[at] { return true } }
+    false
+}
+
+test "exhaustive: csv keeps every pair of short awkward text cells" {
+    let marks: Vec<str> = ["a", ",", "\"", "\n", "\r", " "]
+    let cells: Vec<str> = []
+    for t in lists(3, 6) {
+        let s = ""
+        for i in t { s.push(marks[i]) }
+        cells.push(move s)
+    }
+    for x in cells {
+        let one = Frame.new().with("x", .Str([x.clone()]))?
+        assert read_csv(one.to_csv())? == one
+        for y in cells {
+            let two = Frame.new().with("x", .Str([x.clone()]))?.with("y", .Str([y.clone()]))?
+            assert read_csv(two.to_csv())? == two
+        }
+    }
+}
+
+test "exhaustive: number-like csv cells settle after one read" {
+    let marks: Vec<str> = ["0", "1", "-", "+", ".", "e"]
+    for t in lists(5, 6) {
+        let text = "x\n"
+        for i in t { text.push(marks[i]) }
+        text.push("\n")
+        let once = read_csv(text)?.to_csv()
+        let twice = read_csv(once)?.to_csv()
+        assert once.view_of() == twice.view_of()
+    }
+}

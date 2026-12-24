@@ -1,0 +1,67 @@
+/// Checks gradients exactly. Each loss is linear in each input, and every number is a small
+/// whole number, so raising one element by 1 changes the loss by precisely its gradient.
+namespace tensor
+
+fn small_shapes() -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[]]
+    for i in 0u64..4 { out.push([i]) }
+    for i in 0u64..4 { for j in 0u64..4 { out.push([i, j]) } }
+    move out
+}
+
+fn counting(shape: [u64], salt: u64) -> nd.Array fails { nd.Error } {
+    let n = nd.count(shape)?
+    nd.from_vec([((i + salt) * 5 % 7).to_f64() - 3.0 for i in 0..n], shape)?
+}
+
+fn linear_loss(mut t: Tape, op: u64, x: Var, y: Var) -> Var fails { nd.Error } {
+    let out = match op { 0 => t.add(x, y)?, 1 => t.sub(x, y)?, _ => t.mul(x, y)? }
+    let w = t.leaf(counting(t.value(out).shape(), 4)?)
+    let weighted = t.mul(out, w)?
+    t.sum(weighted)?
+}
+
+fn loss_of(op: u64, x: nd.Array, y: nd.Array) -> f64 fails { nd.Error } {
+    let t = Tape.new()
+    let a = t.leaf(x.clone())
+    let b = t.leaf(y.clone())
+    let l = linear_loss(mut t, op, a, b)?
+    t.value(l).sum()
+}
+
+fn exact(op: u64, x: nd.Array, y: nd.Array, on_x: bool, got: Option<nd.Array>) -> bool fails { nd.Error } {
+    let .Some(g) = got else { return false }
+    let base = if on_x { x.clone() } else { y.clone() }
+    if g.shape() != base.shape() { return false }
+    let before = loss_of(op, x, y)?
+    for i in 0..base.size() {
+        let v = base.values().to_vec()
+        v[i] = v[i] + 1.0
+        let up = nd.from_vec(move v, base.shape())?
+        let after = if on_x { loss_of(op, up, y)? } else { loss_of(op, x, up)? }
+        if g.values()[i] != after - before { return false }
+    }
+    true
+}
+
+test "exhaustive: gradients through every way two small shapes broadcast" {
+    provide { blas.Ref } {
+        let fits: u64 = 0
+        for p in small_shapes() { for q in small_shapes() {
+            if (try nd.broadcast_shape(p, q)).is_err() { continue }
+            fits = fits + 1
+            for op in 0u64..3 {
+                let x = counting(p, 0)?
+                let y = counting(q, 2)?
+                let t = Tape.new()
+                let a = t.leaf(x.clone())
+                let b = t.leaf(y.clone())
+                let l = linear_loss(mut t, op, a, b)?
+                let g = t.backward(l)?
+                assert exact(op, x, y, true, g.get(a))?
+                assert exact(op, x, y, false, g.get(b))?
+            }
+        } }
+        assert fits > 100
+    }
+}
