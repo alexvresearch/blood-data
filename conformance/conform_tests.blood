@@ -56,7 +56,7 @@ test "every recorded scikit-learn result is reproduced" {
             if check_model(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
             same = same + 1
         }
-        assert same == 8737
+        assert same == 8918
     }
 }
 

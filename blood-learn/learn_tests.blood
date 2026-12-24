@@ -232,3 +232,52 @@ test "nearly every new model refuses bad input" {
     assert try { let _ = fit_missing_indicator(x)?.transform(hole)?; false } catch { Error.BadOption { .. } => true, _ => false }
     assert try { let _ = additive_chi2_sampler(grid([-1.0], 1, 1)?)?; false } catch { Error.BadOption { .. } => true, _ => false }
 }
+
+test "sgd, extra trees, adaboost regressor, bagging and spectral clustering learn simple data" {
+    let x = grid([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 5.0, 5.0, 6.0, 5.0, 5.0, 6.0, 6.0, 6.0], 8, 2)?
+    let y: [i64] = [0, 0, 0, 0, 1, 1, 1, 1]
+    let yr: [f64] = [0.0, 1.0, 1.0, 2.0, 10.0, 11.0, 11.0, 12.0]
+    let sr = SGDRegressor { eta0: 0.02, max_iter: 400, tol: 1e-6, shuffle: .None }.fit(x, yr)?
+    assert r2_score(yr, sr.predict(x)?)? > 0.9
+    let sc = SGDClassifier { loss: .LogLoss, eta0: 0.1, max_iter: 200, shuffle: .None }.fit(x, y)?
+    assert accuracy_score(y, sc.predict(x)?)? == 1.0
+    let etc = ExtraTreeClassifier { seed: 3 }.fit(x, y)?
+    assert accuracy_score(y, etc.predict(x)?)? >= 0.75
+    let etr = ExtraTreeRegressor { seed: 3 }.fit(x, yr)?
+    assert r2_score(yr, etr.predict(x)?)? > 0.8
+    let ada = AdaBoostRegressor { n_estimators: 20, max_depth: 2, seed: 1 }.fit(x, yr)?
+    assert r2_score(yr, ada.predict(x)?)? > 0.9
+    let bc = bagging_classify<Error>(x, y, x, 5, 1.0, 2) { a, b, c => DecisionTreeClassifier { max_depth: 2 }.fit(a, b)?.predict(c)? }?
+    assert accuracy_score(y, bc)? == 1.0
+    let br = bagging_regress<Error>(x, yr, x, 5, 1.0, 2) { a, b, c => Ridge { alpha: 0.1 }.fit(a, b)?.predict(c)? }?
+    assert r2_score(yr, br)? > 0.95
+    let sp = SpectralClustering { n_clusters: 2, gamma: 0.5, seed: 0 }.fit_predict(x)?
+    assert sp[0] == sp[1] && sp[0] == sp[2] && sp[0] == sp[3]
+    assert sp[4] == sp[5] && sp[4] == sp[6] && sp[4] == sp[7]
+    assert sp[0] != sp[4]
+    let bk = BisectingKMeans { n_clusters: 2, seed: 0 }.fit(x)?
+    assert bk.labels[0] != bk.labels[4] && bk.inertia < 10.0
+}
+
+test "tfidf vectorizer, selectors, multi-task cv and threshold helpers" {
+    let docs = ["red cat sits", "blue dog runs", "red dog sits", "blue cat runs"]
+    let vec = TfidfVectorizer {}.fit(docs)?
+    let out = vec.transform(docs)?
+    assert out.shape()[0] == 4 && out.shape()[1] == vec.vocab.vocabulary.len()
+    let manual = TfidfTransformer {}.fit(CountVectorizer {}.fit(docs)?.transform(docs)?)?.transform(CountVectorizer {}.fit(docs)?.transform(docs)?)?
+    for i in 0..out.values().len() { assert (out.values()[i] - manual.values()[i]).abs() < 1e-12 }
+    assert generic_univariate_select([1.0, 5.0, 3.0, 2.0], [0.5, 0.01, 0.04, 0.2], .Fpr(0.05))? == [1, 2]
+    let x = grid([1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0, 5.0, 1.0, 6.0, -1.0], 6, 2)?
+    let y: [f64] = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0]
+    let sfs = sequential_feature_selector<Error>(x, 1, true) { cols => r2_score(y, LinearRegression {}.fit(cols, y)?.predict(cols)?)? }?
+    assert sfs == [0]
+    let p = grid([0.2, 0.8, 0.6, 0.4, 0.1, 0.9], 3, 2)?
+    assert predict_with_threshold(p, [10, 20], 0.85)? == [10, 10, 20]
+    let (cut, best) = tuned_threshold<Error>([0, 0, 1, 1], [0.1, 0.4, 0.5, 0.9], 1, 0) { w, g => accuracy_score(w, g)? }?
+    assert best == 1.0 && cut == 0.5
+    let (vals, cuts) = metric_at_thresholds<Error>([0, 0, 1, 1], [0.1, 0.4, 0.5, 0.9], 1) { _, _, _, tp => tp }?
+    assert vals.len() == cuts.len() && vals[0] == 1.0
+    let ym = grid([2.0, 1.0, 4.0, 2.0, 6.0, 3.0, 8.0, 4.0, 10.0, 5.0, 12.0, 6.0], 6, 2)?
+    let (ms, al) = MultiTaskElasticNetCV { alphas: [10.0, 1.0, 0.1], l1_ratio: 1.0, cv: 3 }.fit(x, ym)?
+    assert ms.len() == 2 && al == 0.1
+}

@@ -652,6 +652,59 @@ def extras():
             case("rfe", [keep, step], [c, v], lambda: fs.RFE(lm.LinearRegression(), n_features_to_select=keep, step=step).fit(c, v).ranking_)
 
 
-for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words, more, extras):
+def more_batch():
+    from sklearn import multioutput
+    for t in range(14):
+        n, d, k = int(rng.integers(12, 40)), int(rng.integers(2, 6)), 2 + t % 3
+        x, y = blobs(n, d, k, 2.0)
+        y = np.array([-2, 0, 5, 9])[y]
+        g = np.where(rng.random(n) < 0.6, y, np.array([-2, 0, 5, 9])[rng.integers(0, k, n)])
+        u, v = line(n, d)
+        q = rng.normal(0, 3, (6, d))
+        # classification_report
+        def rep():
+            r = M.classification_report(y, g, output_dict=True, zero_division=0)
+            out = []
+            for lbl in sorted(set(y.tolist()) | set(g.tolist())):
+                e = r[str(lbl)]
+                out += [e["precision"], e["recall"], e["f1-score"], e["support"]]
+            out += [r["accuracy"]]
+            for avg in ("macro avg", "weighted avg"):
+                e = r[avg]
+                out += [e["precision"], e["recall"], e["f1-score"], e["support"]]
+            return out
+        case("class_report", [], [y, g], rep)
+        # consensus_score (square and rectangular)
+        ka, kb = 2 + t % 3, 2 + (t + 1) % 3
+        ar = (rng.random((ka, n)) < 0.4).astype(float)
+        ac = (rng.random((ka, d + 2)) < 0.5).astype(float)
+        br = (rng.random((kb, n)) < 0.4).astype(float)
+        bc = (rng.random((kb, d + 2)) < 0.5).astype(float)
+        case("consensus", [], [ar, ac, br, bc], lambda: M.consensus_score((ar, ac), (br, bc)), 1e-8)
+        # RidgeClassifierCV
+        for fi in (0, 1):
+            def rccv():
+                m = lm.RidgeClassifierCV(alphas=(0.01, 0.1, 1.0, 10.0, 100.0), fit_intercept=bool(fi)).fit(x, y)
+                return np.atleast_2d(m.coef_), m.intercept_ + np.zeros(1 if k == 2 else k), m.predict(q), m.alpha_
+            case("ridge_class_cv", [fi], [x, y, q], rccv, 1e-7)
+        # MultiOutputRegressor & MultiOutputClassifier & RegressorChain
+        ys = np.column_stack([v, u @ rng.normal(0, 1, d) + rng.normal(0, 1, n)])
+        case("multi_reg", [], [u, ys, q], lambda: multioutput.MultiOutputRegressor(lm.Ridge(alpha=1.0)).fit(u, ys).predict(q), 1e-8)
+        case("reg_chain", [], [u, ys, q], lambda: multioutput.RegressorChain(lm.Ridge(alpha=1.0)).fit(u, ys).predict(q), 1e-8)
+        yc = np.column_stack([y, (rng.random(n) < 0.5).astype(int)])
+        case("multi_clf", [], [x, yc, q], lambda: multioutput.MultiOutputClassifier(lm.RidgeClassifier(alpha=1.0)).fit(x, yc).predict(q), 1e-8)
+        # SelectPercentile
+        sc = rng.normal(0, 5, d + 4)
+        sc[0] = np.nan if t % 5 == 0 else sc[0]
+        if not np.isnan(sc).any():
+            for pct in (10, 25, 50, 75, 100):
+                case("select_pct", [pct], [sc], lambda: np.flatnonzero(fs.SelectPercentile(lambda X, y: (sc, sc), percentile=pct).fit(np.zeros((3, len(sc))), [0, 1, 1]).get_support()))
+        # SelectFromModel (explicit threshold and mean)
+        imp = rng.normal(0, 2, d + 3)
+        case("select_model", [-1.0], [imp], lambda: np.flatnonzero(np.abs(imp) >= np.mean(np.abs(imp))))
+        case("select_model", [1.0], [imp], lambda: np.flatnonzero(np.abs(imp) >= 1.0))
+
+
+for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words, more, extras, more_batch):
     part()
 print("\n".join(OUT))

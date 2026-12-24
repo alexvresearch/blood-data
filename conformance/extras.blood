@@ -44,6 +44,34 @@ fn extra(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> f
         "ovr" => ints(learn.one_vs_rest<learn.Error>(x, labels(a[1]), a[2]) { s, t, q => learn.RidgeClassifier {}.fit(s, t)?.decision_function(q)?.values().to_vec() }?),
         "ovo" => ints(learn.one_vs_one<learn.Error>(x, labels(a[1]), a[2]) { s, t, q => learn.RidgeClassifier {}.fit(s, t)?.decision_function(q)?.values().to_vec() }?),
         "rfe" => places(learn.rfe<learn.Error>(x, n[0].to_u64(), { s => learn.LinearRegression {}.fit(s, a[1].values())?.coef.clone() }, n[1].to_u64())?),
+        "class_report" => {
+            let r = learn.classification_report(labels(x), labels(a[1]))?
+            let out: Vec<f64> = []
+            for m in r.per_class { out.push(m.precision); out.push(m.recall); out.push(m.f1); out.push(m.support.to_f64()) }
+            out.push(r.accuracy)
+            for m in [r.macro_avg, r.weighted_avg] { out.push(m.precision); out.push(m.recall); out.push(m.f1); out.push(m.support.to_f64()) }
+            move out
+        }
+        "consensus" => [learn.consensus_score(x, a[1], a[2], a[3])?],
+        "ridge_class_cv" => {
+            let (m, al) = learn.RidgeClassifierCV { alphas: [0.01, 0.1, 1.0, 10.0, 100.0], fit_intercept: n[0] == 1.0 }.fit(x, labels(a[1]))?
+            let out: Vec<f64> = []
+            for row in m.coef { for v in row { out.push(v) } }
+            for b in m.intercept { out.push(b) }
+            for p in m.predict(a[2])? { out.push(p.to_f64()) }
+            out.push(al)
+            move out
+        }
+        "multi_reg" => learn.multi_output_regress<learn.Error>(x, a[1], a[2]) { s, t, q => learn.Ridge { alpha: 1.0 }.fit(s, t)?.predict(q)? }?.values().to_vec(),
+        "reg_chain" => learn.regressor_chain<learn.Error>(x, a[1], a[2]) { s, t, q => learn.Ridge { alpha: 1.0 }.fit(s, t)?.predict(q)? }?.values().to_vec(),
+        "multi_clf" => {
+            let ys = a[1].shape()
+            let yi = try { arr.from_vec<i64>([v.to_i64() for v in a[1].values()], [ys[0], ys[1]])? } catch { _ => fail learn.Error.BadShape }
+            let p = learn.multi_output_classify<learn.Error>(x, yi, a[2]) { s, t, q => learn.RidgeClassifier { alpha: 1.0 }.fit(s, t)?.predict(q)? }?
+            [v.to_f64() for v in p.values()]
+        }
+        "select_pct" => places(learn.select_percentile(x.values(), n[0])?),
+        "select_model" => places(learn.select_from_model(x.values(), if n[0] < 0.0 { .None } else { .Some(n[0]) })),
         _ => return .None,
     })
 }

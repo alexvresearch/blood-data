@@ -1,0 +1,875 @@
+/// Further scikit-learn models, selectors, ensembles and scores.
+namespace learn
+
+// --- Metrics ---
+
+/// Precision, recall, F1 and support for a single class or average row.
+@derive(Copy, std.Eq, std.Show)
+pub struct ClassMetrics { pub precision: f64, pub recall: f64, pub f1: f64, pub support: u64 }
+
+/// Structured equivalent of `sklearn.metrics.classification_report(output_dict=True, zero_division=0)`.
+@derive(std.Eq, std.Show)
+pub struct ClassificationReport {
+    pub labels: Vec<i64>,
+    pub per_class: Vec<ClassMetrics>,
+    pub accuracy: f64,
+    pub macro_avg: ClassMetrics,
+    pub weighted_avg: ClassMetrics,
+}
+
+pub fn classification_report(want: [i64], got: [i64]) -> ClassificationReport fails { Error } {
+    let (labels, t) = tally(want, got)?
+    let k = labels.len()
+    let total = want.len()
+    let hit_all: f64 = 0.0
+    let per: Vec<ClassMetrics> = []
+    let mac_p: f64 = 0.0
+    let mac_r: f64 = 0.0
+    let mac_f: f64 = 0.0
+    let wt_p: f64 = 0.0
+    let wt_r: f64 = 0.0
+    let wt_f: f64 = 0.0
+    for c in 0..k {
+        let row: f64 = 0.0
+        let col: f64 = 0.0
+        for j in 0..k { row += t[c * k + j]; col += t[j * k + c] }
+        let hit = t[c * k + c]
+        hit_all += hit
+        let r = three(hit, row, col, 1.0)
+        per.push(ClassMetrics { precision: r.0, recall: r.1, f1: r.2, support: row.to_u64() })
+        mac_p += r.0 / k.to_f64()
+        mac_r += r.1 / k.to_f64()
+        mac_f += r.2 / k.to_f64()
+        let w = row / total.to_f64()
+        wt_p += w * r.0
+        wt_r += w * r.1
+        wt_f += w * r.2
+    }
+    ClassificationReport {
+        labels: move labels,
+        per_class: move per,
+        accuracy: hit_all / total.to_f64(),
+        macro_avg: ClassMetrics { precision: mac_p, recall: mac_r, f1: mac_f, support: total },
+        weighted_avg: ClassMetrics { precision: wt_p, recall: wt_r, f1: wt_f, support: total },
+    }
+}
+
+/// Evaluates `metric(tn, fp, fn, tp)` at every threshold returned by `confusion_matrix_at_thresholds`.
+/// Gives the metric values and the matching thresholds, highest first.
+pub fn metric_at_thresholds<E>(
+    want: [i64],
+    score: [f64],
+    pos: i64 = 1,
+    metric: (f64, f64, f64, f64) -> f64 fails E,
+) -> (Vec<f64>, Vec<f64>) fails { Error, E } {
+    let (tn, fp, fn_, tp, cuts) = confusion_matrix_at_thresholds(want, score, pos)?
+    let out: Vec<f64> = []
+    for i in 0..cuts.len() { out.push(metric(tn[i], fp[i], fn_[i], tp[i])?) }
+    (move out, move cuts)
+}
+
+/// Minimum-cost bipartite matching (Hungarian algorithm) for a `rows x cols` cost matrix.
+/// Gives the matched `(row, col)` pairs of length `min(rows, cols)`.
+priv fn linear_sum_assignment(cost: [f64], rows: u64, cols: u64) -> Vec<(u64, u64)> {
+    let transposed = rows > cols
+    let n = if transposed { cols } else { rows }
+    let m = if transposed { rows } else { cols }
+    if n == 0 || m == 0 { return [] }
+    let inf: f64 = 1e300
+    let u: Vec<f64> = [0.0 for _ in 0..n + 1]
+    let v: Vec<f64> = [0.0 for _ in 0..m + 1]
+    let p: Vec<u64> = [0u64 for _ in 0..m + 1]
+    let way: Vec<u64> = [0u64 for _ in 0..m + 1]
+    for i in 1..n + 1 {
+        p[0] = i
+        let j0: u64 = 0
+        let minv: Vec<f64> = [inf for _ in 0..m + 1]
+        let used: Vec<bool> = [false for _ in 0..m + 1]
+        loop {
+            used[j0] = true
+            let i0 = p[j0]
+            let delta = inf
+            let j1: u64 = 0
+            for j in 1..m + 1 {
+                if !used[j] {
+                    let c = if transposed { cost[(j - 1) * cols + (i0 - 1)] } else { cost[(i0 - 1) * cols + (j - 1)] }
+                    let cur = c - u[i0] - v[j]
+                    if cur < minv[j] { minv[j] = cur; way[j] = j0 }
+                    if minv[j] < delta { delta = minv[j]; j1 = j }
+                }
+            }
+            for j in 0..m + 1 {
+                if used[j] { u[p[j]] += delta; v[j] -= delta } else { minv[j] -= delta }
+            }
+            j0 = j1
+            if p[j0] == 0 { break }
+        }
+        loop {
+            let j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0 { break }
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    for j in 1..m + 1 {
+        if p[j] != 0 {
+            let r = p[j] - 1
+            let c = j - 1
+            out.push(if transposed { (c, r) } else { (r, c) })
+        }
+    }
+    move out
+}
+
+/// Similarity between two biclusterings (`sklearn.metrics.consensus_score`).
+/// Each side supplies `(rows, cols)` boolean/indicator arrays of shape `(n_clusters, n_samples)` and
+/// `(n_clusters, n_features)`.
+pub fn consensus_score(
+    a_rows: arr.Array<f64>, a_cols: arr.Array<f64>,
+    b_rows: arr.Array<f64>, b_cols: arr.Array<f64>,
+) -> f64 fails { Error } {
+    let (ka, nr) = table(a_rows)?
+    let (ka2, nc) = table(a_cols)?
+    same_len(ka, ka2)?
+    let (kb, nr2) = table_like(b_rows, nr)?
+    let (kb2, nc2) = table_like(b_cols, nc)?
+    same_len(kb, kb2)?
+    let ar = a_rows.values()
+    let ac = a_cols.values()
+    let br = b_rows.values()
+    let bc = b_cols.values()
+    let ra: Vec<f64> = [0.0 for _ in 0..ka]
+    let ca: Vec<f64> = [0.0 for _ in 0..ka]
+    for i in 0..ka {
+        for r in 0..nr { if ar[i * nr + r] != 0.0 { ra[i] += 1.0 } }
+        for c in 0..nc { if ac[i * nc + c] != 0.0 { ca[i] += 1.0 } }
+    }
+    let rb: Vec<f64> = [0.0 for _ in 0..kb]
+    let cb: Vec<f64> = [0.0 for _ in 0..kb]
+    for j in 0..kb {
+        for r in 0..nr { if br[j * nr + r] != 0.0 { rb[j] += 1.0 } }
+        for c in 0..nc { if bc[j * nc + c] != 0.0 { cb[j] += 1.0 } }
+    }
+    let cost: Vec<f64> = [0.0 for _ in 0..ka * kb]
+    for i in 0..ka {
+        for j in 0..kb {
+            let ri: f64 = 0.0
+            let ci: f64 = 0.0
+            for r in 0..nr { if ar[i * nr + r] != 0.0 && br[j * nr + r] != 0.0 { ri += 1.0 } }
+            for c in 0..nc { if ac[i * nc + c] != 0.0 && bc[j * nc + c] != 0.0 { ci += 1.0 } }
+            let inter = ri * ci
+            let denom = ra[i] * ca[i] + rb[j] * cb[j] - inter
+            let sim = if denom == 0.0 { 1.0 } else { inter / denom }
+            cost[i * kb + j] = -sim
+        }
+    }
+    let pairs = linear_sum_assignment(cost, ka, kb)
+    let total: f64 = 0.0
+    for (i, j) in pairs { total -= cost[i * kb + j] }
+    total / std.num.max(ka, kb).to_f64()
+}
+
+// --- Linear models ---
+
+/// `RidgeClassifierCV`: picks the `alpha` with the lowest leave-one-out squared error over the
+/// one-vs-rest targets in `{-1, 1}` (shared `alpha` across classes, matching `alpha_per_target=False`).
+pub struct RidgeClassifierCV { pub alphas: Vec<f64> = [0.1, 1.0, 10.0], pub fit_intercept: bool = true }
+
+pub fn RidgeClassifierCV.fit(o: RidgeClassifierCV, x: arr.Array<f64>, y: [i64]) -> (LinearClassifier, f64) fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = if classes.len() == 2 { 1u64 } else { classes.len() }
+    let first = if classes.len() == 2 { 1u64 } else { 0u64 }
+    let ys: Vec<Vec<f64>> = []
+    let cs: Vec<Centred> = []
+    for t in first..classes.len() {
+        let target: Vec<f64> = [if c == t { 1.0 } else { -1.0 } for c in codes]
+        cs.push(centre(x, target, o.fit_intercept)?)
+        ys.push(move target)
+    }
+    let g0 = gram(cs[0], 0.0)
+    let best: Option<(f64, f64)> = .None
+    for alpha in o.alphas {
+        need(alpha > 0.0, "alphas")?
+        let g = g0.clone()
+        for j in 0..cols { g[j * cols + j] += alpha }
+        let l = cholesky(move g, cols)?
+        let ws: Vec<Vec<f64>> = [backward(l, cols, forward(l, cols, pull(c))) for c in cs]
+        let miss: f64 = 0.0
+        for i in 0..rows {
+            let row = cs[0].a[i * cols..i * cols + cols]
+            let z = forward(l, cols, row.to_vec())
+            let own = dot(z, z) + (if o.fit_intercept { 1.0 / rows.to_f64() } else { 0.0 })
+            let denom = 1.0 - own
+            for t in 0..k {
+                let e = (cs[t].b[i] - dot(row, ws[t])) / denom
+                miss += e * e
+            }
+        }
+        let better = if best is .Some(b) { miss < b.0 } else { true }
+        if better { best = .Some((miss, alpha)) }
+    }
+    let .Some(b) = best else { fail Error.BadOption { name: "alphas" } }
+    (RidgeClassifier { alpha: b.1, fit_intercept: o.fit_intercept }.fit(x, y)?, b.1)
+}
+
+/// `MultiTaskLassoCV` and `MultiTaskElasticNetCV`: chooses `alpha` by unshuffled k-fold mean
+/// squared error over all target columns.
+pub struct MultiTaskElasticNetCV {
+    pub alphas: Vec<f64>,
+    pub l1_ratio: f64 = 0.5,
+    pub cv: u64 = 5,
+    pub max_iter: u64 = 1000,
+    pub tol: f64 = 0.0001,
+}
+
+pub fn MultiTaskElasticNetCV.fit(o: MultiTaskElasticNetCV, x: arr.Array<f64>, y: arr.Array<f64>) -> (Vec<LinearModel>, f64) fails { Error } {
+    let (rows, _) = table(x)?
+    let (yr, yc) = table(y)?
+    same_len(rows, yr)?
+    let folds = KFold { n_splits: o.cv }.split(rows)?
+    let alphas = sorted(o.alphas)
+    alphas.reverse()
+    let best: Option<(f64, f64)> = .None
+    for alpha in alphas {
+        let one = MultiTaskElasticNet { alpha, l1_ratio: o.l1_ratio, max_iter: o.max_iter, tol: o.tol }
+        let miss: f64 = 0.0
+        for f in folds {
+            let ms = one.fit(take_rows(x, f.train)?, take_rows(y, f.train)?)?
+            let held_x = take_rows(x, f.held)?
+            let held_y = take_rows(y, f.held)?
+            for j in 0..yc {
+                let want = column(held_y, j)
+                let got = ms[j].predict(held_x)?
+                miss += mean_squared_error(want, got)?
+            }
+        }
+        let better = if best is .Some(b) { miss < b.0 } else { true }
+        if better { best = .Some((miss, alpha)) }
+    }
+    let .Some(b) = best else { fail Error.BadOption { name: "alphas" } }
+    (MultiTaskElasticNet { alpha: b.1, l1_ratio: o.l1_ratio, max_iter: o.max_iter, tol: o.tol }.fit(x, y)?, b.1)
+}
+
+/// Loss function for `SGDRegressor`.
+@derive(Copy, std.Eq)
+pub enum RegLoss { SquaredError, Huber(f64) }
+
+/// `SGDRegressor`: stochastic gradient descent for linear regression with L2 penalty and inverse
+/// scaling learning rate `eta0 / t^power_t`.
+@derive(Copy)
+pub struct SGDRegressor {
+    pub loss: RegLoss = .SquaredError,
+    pub alpha: f64 = 0.0001,
+    pub eta0: f64 = 0.01,
+    pub power_t: f64 = 0.25,
+    pub fit_intercept: bool = true,
+    pub max_iter: u64 = 1000,
+    pub tol: f64 = 0.001,
+    pub shuffle: Option<u64> = .Some(0),
+}
+
+pub fn SGDRegressor.fit(o: SGDRegressor, x: arr.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    need(o.alpha >= 0.0, "alpha")?
+    need(o.eta0 > 0.0, "eta0")?
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let v = x.values()
+    let w: Vec<f64> = [0.0 for _ in 0..cols]
+    let b: f64 = 0.0
+    let order_idx = [i for i in 0..rows]
+    let r = std.rand.seeded(o.shuffle ?? 0)
+    let t: f64 = 1.0
+    let best = std.f64.INFINITY
+    let stuck: u64 = 0
+    for _ in 0..o.max_iter {
+        if o.shuffle is .Some(_) { r.shuffle(mut order_idx) }
+        let epoch_loss: f64 = 0.0
+        for idx in order_idx {
+            let row = v[idx * cols..idx * cols + cols]
+            let p = dot(row, w) + b
+            let diff = p - y[idx]
+            let grad = match o.loss {
+                .SquaredError => { epoch_loss += 0.5 * diff * diff; diff }
+                .Huber(eps) => {
+                    let a = diff.abs()
+                    if a <= eps { epoch_loss += 0.5 * diff * diff; diff }
+                    else { epoch_loss += eps * (a - 0.5 * eps); if diff > 0.0 { eps } else { -eps } }
+                }
+            }
+            let eta = o.eta0 / t.pow(o.power_t)
+            let decay = 1.0 - eta * o.alpha
+            for j in 0..cols { w[j] = decay * w[j] - eta * grad * row[j] }
+            if o.fit_intercept { b -= eta * grad }
+            t += 1.0
+        }
+        let avg = epoch_loss / rows.to_f64()
+        if avg > best - o.tol { stuck += 1 } else { stuck = 0 }
+        best = std.f64.min(best, avg)
+        if stuck >= 5 { break }
+    }
+    LinearModel { coef: move w, intercept: b }
+}
+
+/// Loss function for `SGDClassifier`.
+@derive(Copy, std.Eq)
+pub enum ClfLoss { Hinge, LogLoss, ModifiedHuber }
+
+/// `SGDClassifier`: stochastic gradient descent linear classifier (one-vs-rest for > 2 classes).
+@derive(Copy)
+pub struct SGDClassifier {
+    pub loss: ClfLoss = .Hinge,
+    pub alpha: f64 = 0.0001,
+    pub eta0: f64 = 0.01,
+    pub power_t: f64 = 0.25,
+    pub fit_intercept: bool = true,
+    pub max_iter: u64 = 1000,
+    pub tol: f64 = 0.001,
+    pub shuffle: Option<u64> = .Some(0),
+}
+
+pub fn SGDClassifier.fit(o: SGDClassifier, x: arr.Array<f64>, y: [i64]) -> LinearClassifier fails { Error } {
+    need(o.alpha >= 0.0, "alpha")?
+    need(o.eta0 > 0.0, "eta0")?
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let v = x.values()
+    let out = LinearClassifier { classes: move classes, coef: [], intercept: [] }
+    let first: u64 = if out.classes.len() == 2 { 1 } else { 0 }
+    for k in first..out.classes.len() {
+        let w: Vec<f64> = [0.0 for _ in 0..cols]
+        let b: f64 = 0.0
+        let order_idx = [i for i in 0..rows]
+        let r = std.rand.seeded(o.shuffle ?? 0)
+        let t: f64 = 1.0
+        let best = std.f64.INFINITY
+        let stuck: u64 = 0
+        for _ in 0..o.max_iter {
+            if o.shuffle is .Some(_) { r.shuffle(mut order_idx) }
+            let epoch_loss: f64 = 0.0
+            for idx in order_idx {
+                let row = v[idx * cols..idx * cols + cols]
+                let label = if codes[idx] == k { 1.0 } else { -1.0 }
+                let z = label * (dot(row, w) + b)
+                let dloss = match o.loss {
+                    .Hinge => if z < 1.0 { epoch_loss += 1.0 - z; -label } else { 0.0 }
+                    .LogLoss => { epoch_loss += softplus(-z); -label * sigmoid(-z) }
+                    .ModifiedHuber => {
+                        if z >= 1.0 { 0.0 }
+                        else if z >= -1.0 { epoch_loss += (1.0 - z) * (1.0 - z); -2.0 * label * (1.0 - z) }
+                        else { epoch_loss += -4.0 * z; -4.0 * label }
+                    }
+                }
+                let eta = o.eta0 / t.pow(o.power_t)
+                let decay = 1.0 - eta * o.alpha
+                for j in 0..cols { w[j] = decay * w[j] - eta * dloss * row[j] }
+                if o.fit_intercept { b -= eta * dloss }
+                t += 1.0
+            }
+            let avg = epoch_loss / rows.to_f64()
+            if avg > best - o.tol { stuck += 1 } else { stuck = 0 }
+            best = std.f64.min(best, avg)
+            if stuck >= 5 { break }
+        }
+        out.coef.push(move w)
+        out.intercept.push(b)
+    }
+    move out
+}
+
+// --- Trees and ensembles ---
+
+/// `ExtraTreeClassifier`: a single extremely randomized decision tree.
+@derive(Copy)
+pub struct ExtraTreeClassifier {
+    pub criterion: Criterion = .Gini,
+    pub max_depth: u64 = 1000000,
+    pub min_samples_split: u64 = 2,
+    pub min_samples_leaf: u64 = 1,
+    pub max_features: MaxFeatures = .Sqrt,
+    pub seed: u64 = 0,
+}
+
+pub fn ExtraTreeClassifier.fit(o: ExtraTreeClassifier, x: arr.Array<f64>, y: [i64]) -> TreeClassifier fails { Error } {
+    RandomForestClassifier {
+        n_estimators: 1, criterion: o.criterion, max_depth: o.max_depth,
+        min_samples_split: o.min_samples_split, min_samples_leaf: o.min_samples_leaf,
+        max_features: o.max_features, bootstrap: false, extra: true, seed: o.seed,
+    }.fit(x, y)?
+}
+
+/// `ExtraTreeRegressor`: a single extremely randomized regression tree.
+@derive(Copy)
+pub struct ExtraTreeRegressor {
+    pub max_depth: u64 = 1000000,
+    pub min_samples_split: u64 = 2,
+    pub min_samples_leaf: u64 = 1,
+    pub max_features: MaxFeatures = .All,
+    pub seed: u64 = 0,
+}
+
+pub fn ExtraTreeRegressor.fit(o: ExtraTreeRegressor, x: arr.Array<f64>, y: [f64]) -> TreeRegressor fails { Error } {
+    RandomForestRegressor {
+        n_estimators: 1, max_depth: o.max_depth, min_samples_split: o.min_samples_split,
+        min_samples_leaf: o.min_samples_leaf, max_features: o.max_features,
+        bootstrap: false, extra: true, seed: o.seed,
+    }.fit(x, y)?
+}
+
+@derive(Copy, std.Eq)
+pub enum AdaLoss { Linear, Square, Exponential }
+
+/// `AdaBoostRegressor` (AdaBoost.R2): boosts `DecisionTreeRegressor`s using weighted median
+/// predictions.
+@derive(Copy)
+pub struct AdaBoostRegressor {
+    pub n_estimators: u64 = 50,
+    pub learning_rate: f64 = 1.0,
+    pub max_depth: u64 = 3,
+    pub loss: AdaLoss = .Linear,
+    pub seed: u64 = 0,
+}
+
+pub struct AdaBoostedRegressor { priv trees: Vec<TreeRegressor>, pub weights: Vec<f64> }
+
+pub fn AdaBoostRegressor.fit(o: AdaBoostRegressor, x: arr.Array<f64>, y: [f64]) -> AdaBoostedRegressor fails { Error } {
+    let (rows, _) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    need(o.n_estimators > 0, "n_estimators")?
+    need(o.learning_rate > 0.0, "learning_rate")?
+    let w: Vec<f64> = [1.0 / rows.to_f64() for _ in 0..rows]
+    let out = AdaBoostedRegressor { trees: [], weights: [] }
+    let r = std.rand.seeded(o.seed)
+    for turn in 0..o.n_estimators {
+        // Weighted bootstrap draw so each weak tree sees the current sample weights.
+        let cdf: Vec<f64> = []
+        let acc: f64 = 0.0
+        for wi in w { acc += wi; cdf.push(acc) }
+        let idx: Vec<u64> = []
+        for _ in 0..rows {
+            let u = r.range_f64(0.0, 1.0) * acc
+            let lo: u64 = 0
+            let hi = rows - 1
+            while lo < hi { let mid = (lo + hi) / 2; if cdf[mid] < u { lo = mid + 1 } else { hi = mid } }
+            idx.push(lo)
+        }
+        let t = DecisionTreeRegressor { max_depth: o.max_depth }.fit(take_rows(x, idx)?, take(y, idx))?
+        let got = t.predict(x)?
+        let errs: Vec<f64> = [(got[i] - y[i]).abs() for i in 0..rows]
+        let max_err: f64 = 0.0
+        for e in errs { max_err = std.f64.max(max_err, e) }
+        if max_err <= 0.0 { out.trees.push(move t); out.weights.push(1.0); break }
+        let scaled: Vec<f64> = [match o.loss {
+            .Linear => e / max_err,
+            .Square => (e / max_err) * (e / max_err),
+            .Exponential => 1.0 - (-(e / max_err)).exp(),
+        } for e in errs]
+        let avg_err: f64 = 0.0
+        for i in 0..rows { avg_err += w[i] * scaled[i] }
+        if avg_err <= 0.0 { out.trees.push(move t); out.weights.push(1.0); break }
+        if avg_err >= 0.5 { if turn == 0 { out.trees.push(move t); out.weights.push(1.0) }; break }
+        let beta = avg_err / (1.0 - avg_err)
+        let alpha = o.learning_rate * (1.0 / beta).ln()
+        out.trees.push(move t)
+        out.weights.push(alpha)
+        let power = o.learning_rate
+        for i in 0..rows { w[i] *= beta.pow((1.0 - scaled[i]) * power) }
+        let s: f64 = 0.0
+        for wi in w { s += wi }
+        if s <= 0.0 { break }
+        for i in 0..rows { w[i] /= s }
+    }
+    move out
+}
+
+pub fn AdaBoostedRegressor.predict(m: AdaBoostedRegressor, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, _) = table(x)?
+    let k = m.trees.len()
+    if k == 0 { fail Error.BadShape }
+    let preds: Vec<Vec<f64>> = [t.predict(x)? for t in m.trees]
+    let total_w: f64 = 0.0
+    for wi in m.weights { total_w += wi }
+    let half = 0.5 * total_w
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let ord = [t for t in 0..k]
+        std.slice.sort_by(mut ord) { a, b => order(preds[a][i], preds[b][i]).then(a.cmp(b)) }
+        let acc: f64 = 0.0
+        let pick_t = ord[k - 1]
+        for t in ord { acc += m.weights[t]; if acc >= half { pick_t = t; break } }
+        out.push(preds[pick_t][i])
+    }
+    move out
+}
+
+/// `BaggingRegressor`: fits `n_estimators` models on bootstrap samples and averages predictions.
+pub fn bagging_regress<E>(
+    x: arr.Array<f64>, y: [f64], q: arr.Array<f64>,
+    n_estimators: u64 = 10, max_samples: f64 = 1.0, seed: u64 = 0,
+    fit_predict: (arr.Array<f64>, [f64], arr.Array<f64>) -> Vec<f64> fails E,
+) -> Vec<f64> fails { Error, E } {
+    let (rows, _) = table(x)?
+    same_len(rows, y.len())?
+    let (qrows, _) = table(q)?
+    need(n_estimators > 0, "n_estimators")?
+    need(max_samples > 0.0 && max_samples <= 1.0, "max_samples")?
+    let draw = std.num.max((rows.to_f64() * max_samples).round().to_u64(), 1)
+    let r = std.rand.seeded(seed)
+    let acc: Vec<f64> = [0.0 for _ in 0..qrows]
+    for _ in 0..n_estimators {
+        let idx: Vec<u64> = [r.below(rows) for _ in 0..draw]
+        let p = fit_predict(take_rows(x, idx)?, take(y, idx), q)?
+        same_len(qrows, p.len())?
+        for i in 0..qrows { acc[i] += p[i] / n_estimators.to_f64() }
+    }
+    move acc
+}
+
+/// `BaggingClassifier`: fits `n_estimators` classifiers on bootstrap samples and returns majority votes.
+pub fn bagging_classify<E>(
+    x: arr.Array<f64>, y: [i64], q: arr.Array<f64>,
+    n_estimators: u64 = 10, max_samples: f64 = 1.0, seed: u64 = 0,
+    fit_predict: (arr.Array<f64>, [i64], arr.Array<f64>) -> Vec<i64> fails E,
+) -> Vec<i64> fails { Error, E } {
+    let (rows, _) = table(x)?
+    same_len(rows, y.len())?
+    need(n_estimators > 0, "n_estimators")?
+    need(max_samples > 0.0 && max_samples <= 1.0, "max_samples")?
+    let draw = std.num.max((rows.to_f64() * max_samples).round().to_u64(), 1)
+    let r = std.rand.seeded(seed)
+    let answers: Vec<Vec<i64>> = []
+    for _ in 0..n_estimators {
+        let idx: Vec<u64> = [r.below(rows) for _ in 0..draw]
+        answers.push(fit_predict(take_rows(x, idx)?, take(y, idx), q)?)
+    }
+    hard_vote(answers)?
+}
+
+// --- Clustering ---
+
+/// `SpectralClustering`: embeds rows using the normalized graph Laplacian of an RBF or precomputed
+/// similarity matrix and runs `KMeans` on the row-normalized embedding.
+@derive(Copy)
+pub struct SpectralClustering {
+    pub n_clusters: u64 = 8,
+    pub gamma: f64 = 1.0,
+    pub precomputed: bool = false,
+    pub n_init: u64 = 10,
+    pub seed: u64 = 0,
+}
+
+pub fn SpectralClustering.fit_predict(o: SpectralClustering, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
+    let (n, _) = table(x)?
+    need(o.n_clusters >= 1 && o.n_clusters <= n, "n_clusters")?
+    let w_arr = if o.precomputed {
+        let (_, cols) = table_like(x, n)?
+        let _ = cols
+        x.clone()
+    } else {
+        kernel_matrix(x, x, .Rbf { gamma: o.gamma })?
+    }
+    let w = w_arr.values()
+    // Normalized Laplacian L = I - D^{-1/2} W D^{-1/2}.
+    let deg: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..n {
+        let s: f64 = 0.0
+        for j in 0..n { s += w[i * n + j] }
+        deg[i] = if s > 0.0 { 1.0 / s.sqrt() } else { 0.0 }
+    }
+    let lap: Vec<f64> = [0.0 for _ in 0..n * n]
+    for i in 0..n {
+        for j in 0..n {
+            let v = -deg[i] * w[i * n + j] * deg[j]
+            lap[i * n + j] = if i == j { 1.0 + v } else { v }
+        }
+    }
+    // `symmetric_eigen` returns largest first; smallest `n_clusters` are at the end.
+    let (_, vecs) = symmetric_eigen(move lap, n)?
+    let k = o.n_clusters
+    let emb: Vec<f64> = [0.0 for _ in 0..n * k]
+    for c in 0..k {
+        let eig = n - k + c
+        for i in 0..n { emb[i * k + c] = vecs[eig * n + i] }
+    }
+    for i in 0..n {
+        let norm_sq: f64 = 0.0
+        for c in 0..k { norm_sq += emb[i * k + c] * emb[i * k + c] }
+        let norm = norm_sq.sqrt()
+        if norm > 0.0 { for c in 0..k { emb[i * k + c] /= norm } }
+    }
+    let km = KMeans { n_clusters: k, n_init: o.n_init, seed: o.seed }.fit(grid(move emb, n, k)?)?
+    move km.labels
+}
+
+/// `BisectingKMeans`: divisive clustering that repeatedly bisects the cluster with the highest
+/// within-cluster sum of squared errors.
+@derive(Copy)
+pub struct BisectingKMeans { pub n_clusters: u64 = 8, pub max_iter: u64 = 300, pub seed: u64 = 0 }
+
+pub struct BisectedClusters { pub centers: arr.Array<f64>, pub labels: Vec<u64>, pub inertia: f64 }
+
+pub fn BisectingKMeans.fit(o: BisectingKMeans, x: arr.Array<f64>) -> BisectedClusters fails { Error } {
+    let (rows, cols) = table(x)?
+    need(o.n_clusters >= 1 && o.n_clusters <= rows, "n_clusters")?
+    let v = x.values()
+    let labels: Vec<u64> = [0u64 for _ in 0..rows]
+    let next_id: u64 = 1
+    while next_id < o.n_clusters {
+        // Compute inertia of each current cluster and pick the largest.
+        let best_c: u64 = 0
+        let best_sse: f64 = -1.0
+        let best_rows: Vec<u64> = []
+        for c in 0..next_id {
+            let member: Vec<u64> = [i for i in 0..rows if labels[i] == c]
+            if member.len() < 2 { continue }
+            let mean: Vec<f64> = [0.0 for _ in 0..cols]
+            for i in member { for j in 0..cols { mean[j] += v[i * cols + j] / member.len().to_f64() } }
+            let sse: f64 = 0.0
+            for i in member { for j in 0..cols { let d = v[i * cols + j] - mean[j]; sse += d * d } }
+            if sse > best_sse { best_sse = sse; best_c = c; best_rows = move member }
+        }
+        if best_rows.len() < 2 { break }
+        let sub = take_rows(x, best_rows)?
+        let split = KMeans { n_clusters: 2, max_iter: o.max_iter, seed: o.seed + next_id }.fit(sub)?
+        let moved: u64 = 0
+        for p in 0..best_rows.len() {
+            if split.labels[p] == 1 { labels[best_rows[p]] = next_id; moved += 1 }
+        }
+        if moved == 0 || moved == best_rows.len() { break }
+        next_id += 1
+    }
+    let centers: Vec<f64> = [0.0 for _ in 0..next_id * cols]
+    let counts: Vec<f64> = [0.0 for _ in 0..next_id]
+    for i in 0..rows {
+        let c = labels[i]
+        counts[c] += 1.0
+        for j in 0..cols { centers[c * cols + j] += v[i * cols + j] }
+    }
+    for c in 0..next_id {
+        if counts[c] > 0.0 { for j in 0..cols { centers[c * cols + j] /= counts[c] } }
+    }
+    let inertia: f64 = 0.0
+    for i in 0..rows {
+        let c = labels[i]
+        for j in 0..cols { let d = v[i * cols + j] - centers[c * cols + j]; inertia += d * d }
+    }
+    BisectedClusters { centers: grid(move centers, next_id, cols)?, labels: move labels, inertia }
+}
+
+// --- Text extraction and feature selection ---
+
+/// `TfidfVectorizer`: combines `CountVectorizer` and `TfidfTransformer` in one estimator.
+@derive(Copy)
+pub struct TfidfVectorizer {
+    pub lowercase: bool = true,
+    pub min_n: u64 = 1,
+    pub max_n: u64 = 1,
+    pub min_df: u64 = 1,
+    pub max_df: f64 = 1.0,
+    pub binary: bool = false,
+    pub norm: Option<Norm> = .Some(.L2),
+    pub use_idf: bool = true,
+    pub smooth_idf: bool = true,
+    pub sublinear_tf: bool = false,
+}
+
+pub struct FittedTfidfVectorizer { pub vocab: Vocabulary, pub tfidf: Tfidf }
+
+pub fn TfidfVectorizer.fit(o: TfidfVectorizer, texts: [str]) -> FittedTfidfVectorizer fails { Error } {
+    let cv = CountVectorizer { lowercase: o.lowercase, min_n: o.min_n, max_n: o.max_n, min_df: o.min_df, max_df: o.max_df, binary: o.binary }
+    let vocab = cv.fit(texts)?
+    let counts = vocab.transform(texts)?
+    let tf = TfidfTransformer { norm: o.norm, use_idf: o.use_idf, smooth_idf: o.smooth_idf, sublinear_tf: o.sublinear_tf }.fit(counts)?
+    FittedTfidfVectorizer { vocab: move vocab, tfidf: move tf }
+}
+
+pub fn FittedTfidfVectorizer.transform(m: FittedTfidfVectorizer, texts: [str]) -> arr.Array<f64> fails { Error } {
+    m.tfidf.transform(m.vocab.transform(texts)?)?
+}
+
+/// `SelectPercentile`: keeps the top `percentile` percent of columns by score.
+pub fn select_percentile(scores: [f64], percentile: f64 = 10.0) -> Vec<u64> fails { Error } {
+    need(percentile >= 0.0 && percentile <= 100.0, "percentile")?
+    if percentile == 0.0 || scores.is_empty() { return [] }
+    if percentile == 100.0 { return [i for i in 0..scores.len()] }
+    let finite: Vec<f64> = [s for s in scores if s == s]
+    if finite.is_empty() { return [] }
+    let cut = quantile(sorted(finite), (100.0 - percentile) / 100.0)
+    let out: Vec<u64> = [i for i in 0..scores.len() if scores[i] > cut]
+    // Match sklearn's tie handling when `scores == cut` fills remaining quota.
+    let need_n = (scores.len().to_f64() * percentile / 100.0).to_u64()
+    if out.len() < need_n {
+        let ties: Vec<u64> = [i for i in 0..scores.len() if scores[i] == cut]
+        let take_n = std.num.min(need_n - out.len(), ties.len())
+        for j in 0..take_n { out.push(ties[j]) }
+    }
+    out.sort()
+    move out
+}
+
+@derive(Copy, std.Eq)
+pub enum UnivariateMode { KBest(u64), Percentile(f64), Fpr(f64), Fdr(f64), Fwe(f64) }
+
+/// `GenericUnivariateSelect`: selects columns using `scores` (for `KBest`/`Percentile`) or
+/// `pvalues` (for `Fpr`/`Fdr`/`Fwe`).
+pub fn generic_univariate_select(scores: [f64], pvalues: [f64], mode: UnivariateMode = .Percentile(10.0)) -> Vec<u64> fails { Error } {
+    same_len(scores.len(), pvalues.len())?
+    match mode {
+        .KBest(k) => select_k_best(scores, k),
+        .Percentile(p) => select_percentile(scores, p)?,
+        .Fpr(a) => select_fpr(pvalues, a),
+        .Fdr(a) => select_fdr(pvalues, a),
+        .Fwe(a) => select_fwe(pvalues, a),
+    }
+}
+
+/// `SelectFromModel`: keeps columns whose importance meets or exceeds `threshold` (mean when `.None`).
+pub fn select_from_model(importances: [f64], threshold: Option<f64> = .None) -> Vec<u64> {
+    if importances.is_empty() { return [] }
+    let mag: Vec<f64> = [v.abs() for v in importances]
+    let cut = threshold ?? mean_of(mag)
+    [i for i in 0..mag.len() if mag[i] >= cut]
+}
+
+/// `SequentialFeatureSelector`: greedy forward or backward column selection maximizing `score`.
+pub fn sequential_feature_selector<E>(
+    x: arr.Array<f64>, n_features: u64, forward: bool = true,
+    score: (arr.Array<f64>) -> f64 fails E,
+) -> Vec<u64> fails { Error, E } {
+    let (_, cols) = table(x)?
+    need(n_features > 0 && n_features <= cols, "n_features")?
+    if forward {
+        let chosen: Vec<u64> = []
+        while chosen.len() < n_features {
+            let best_j = NOWHERE
+            let best_s = -std.f64.INFINITY
+            for j in 0..cols {
+                if chosen.contains(j) { continue }
+                let trial = chosen.clone()
+                trial.push(j)
+                trial.sort()
+                let s = score(take_columns(x, trial)?)?
+                if s > best_s { best_s = s; best_j = j }
+            }
+            if best_j == NOWHERE { break }
+            chosen.push(best_j)
+        }
+        chosen.sort()
+        return move chosen
+    }
+    let kept: Vec<u64> = [j for j in 0..cols]
+    while kept.len() > n_features {
+        let drop_pos = NOWHERE
+        let best_s = -std.f64.INFINITY
+        for p in 0..kept.len() {
+            let trial: Vec<u64> = [kept[i] for i in 0..kept.len() if i != p]
+            let s = score(take_columns(x, trial)?)?
+            if s > best_s { best_s = s; drop_pos = p }
+        }
+        if drop_pos == NOWHERE { break }
+        kept = [kept[i] for i in 0..kept.len() if i != drop_pos]
+    }
+    move kept
+}
+
+// --- Multi-output and thresholds ---
+
+/// `MultiOutputRegressor`: fits one regression model per target column of `y`.
+pub fn multi_output_regress<E>(
+    x: arr.Array<f64>, y: arr.Array<f64>, q: arr.Array<f64>,
+    fit_predict: (arr.Array<f64>, [f64], arr.Array<f64>) -> Vec<f64> fails E,
+) -> arr.Array<f64> fails { Error, E } {
+    let (rows, _) = table(x)?
+    let (yr, yc) = table(y)?
+    let (qrows, _) = table(q)?
+    same_len(rows, yr)?
+    let out: Vec<f64> = [0.0 for _ in 0..qrows * yc]
+    for j in 0..yc {
+        let pred = fit_predict(x, column(y, j), q)?
+        same_len(qrows, pred.len())?
+        for i in 0..qrows { out[i * yc + j] = pred[i] }
+    }
+    grid(move out, qrows, yc)?
+}
+
+/// `MultiOutputClassifier`: fits one classifier per target column of `y`.
+pub fn multi_output_classify<E>(
+    x: arr.Array<f64>, y: arr.Array<i64>, q: arr.Array<f64>,
+    fit_predict: (arr.Array<f64>, [i64], arr.Array<f64>) -> Vec<i64> fails E,
+) -> arr.Array<i64> fails { Error, E } {
+    let (rows, _) = table(x)?
+    let ys = y.shape()
+    if ys.len() != 2 || ys[0] != rows || ys[1] == 0 { fail Error.BadShape }
+    let yc = ys[1]
+    let (qrows, _) = table(q)?
+    let out: Vec<i64> = [0 for _ in 0..qrows * yc]
+    let yv = y.values()
+    for j in 0..yc {
+        let target: Vec<i64> = [yv[i * yc + j] for i in 0..rows]
+        let pred = fit_predict(x, target, q)?
+        same_len(qrows, pred.len())?
+        for i in 0..qrows { out[i * yc + j] = pred[i] }
+    }
+    try { arr.from_vec<i64>(move out, [qrows, yc])? } catch { _ => fail Error.BadShape }
+}
+
+/// `RegressorChain`: fits one regressor per target column, feeding earlier targets as extra
+/// columns of `x` during training and earlier predictions during inference.
+pub fn regressor_chain<E>(
+    x: arr.Array<f64>, y: arr.Array<f64>, q: arr.Array<f64>,
+    fit_predict: (arr.Array<f64>, [f64], arr.Array<f64>) -> Vec<f64> fails E,
+) -> arr.Array<f64> fails { Error, E } {
+    let (rows, cols) = table(x)?
+    let (yr, yc) = table(y)?
+    let (qrows, qcols) = table_like(q, cols)?
+    same_len(rows, yr)?
+    let x_aug = x.clone()
+    let q_aug = q.clone()
+    let out: Vec<f64> = [0.0 for _ in 0..qrows * yc]
+    for j in 0..yc {
+        let target = column(y, j)
+        let pred = fit_predict(x_aug, target, q_aug)?
+        same_len(qrows, pred.len())?
+        for i in 0..qrows { out[i * yc + j] = pred[i] }
+        if j + 1 < yc {
+            let cur_c = cols + j
+            let nx: Vec<f64> = []
+            let xv = x_aug.values()
+            for i in 0..rows { for c in 0..cur_c { nx.push(xv[i * cur_c + c]) }; nx.push(target[i]) }
+            x_aug = grid(move nx, rows, cur_c + 1)?
+            let nq: Vec<f64> = []
+            let qv = q_aug.values()
+            for i in 0..qrows { for c in 0..cur_c { nq.push(qv[i * cur_c + c]) }; nq.push(pred[i]) }
+            q_aug = grid(move nq, qrows, cur_c + 1)?
+        }
+    }
+    let _ = qcols
+    grid(move out, qrows, yc)?
+}
+
+/// `FixedThresholdClassifier`: applies a custom probability threshold to binary predictions.
+pub fn predict_with_threshold(proba: arr.Array<f64>, classes: [i64], threshold: f64 = 0.5) -> Vec<i64> fails { Error } {
+    let (rows, cols) = table(proba)?
+    need(cols == 2 && classes.len() == 2, "classes")?
+    let v = proba.values()
+    [if v[i * 2 + 1] >= threshold { classes[1] } else { classes[0] } for i in 0..rows]
+}
+
+/// `TunedThresholdClassifierCV` helper: chooses the score threshold maximizing `metric(want, got)`.
+pub fn tuned_threshold<E>(
+    want: [i64], score: [f64], pos: i64 = 1, neg: i64 = 0,
+    metric: ([i64], [i64]) -> f64 fails E,
+) -> (f64, f64) fails { Error, E } {
+    let (cuts, _, _) = ladder(want, score, pos)?
+    let best_t = cuts[0]
+    let best_s = -std.f64.INFINITY
+    for t in cuts {
+        let got: Vec<i64> = [if s >= t { pos } else { neg } for s in score]
+        let s = metric(want, got)?
+        if s > best_s { best_s = s; best_t = t }
+    }
+    (best_t, best_s)
+}
