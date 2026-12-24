@@ -32,8 +32,8 @@ Eigenvectors, SVD and QR are also checked by multiplying the parts back together
 
 ## Everything else
 
-Checked by examples, reference answers or random data instead: regression, PCA, nearest
-neighbours, optimizers, and the gradients of every other operation (against finite differences).
+Checked by examples or random data instead: optimizers, and the gradients of every other
+operation (against finite differences).
 
 Decimal results are rounded, so models are checked to a tolerance, not exactly. Blood is
 pre-alpha and its ownership checker has known gaps, so all of this also rests on the compiler.
@@ -56,3 +56,26 @@ These cases are left out of the recording because `df` differs on purpose:
 
 There is no row index. Text patterns are literal, not regular expressions. Time zones,
 categories, nested columns and multi-level column names are not supported.
+
+## `learn` against scikit-learn
+
+`conformance/sklearn_reference.py` records answers from scikit-learn 1.10.0, and `conform` replays
+them: all 7,565 cases match, over fitted coefficients, probabilities, labels, scores and refused
+input. Each line holds its tolerance: about 1e-9 for direct formulas, 1e-5 to 1e-7 for most
+solvers, 1e-4 for `SVC`, and 1e-3 for `SVR` and Huber regression.
+
+Left out of the recording, or loosened, because the original's answer is not exact or not unique:
+
+- `SVR` and `SVC`: scikit-learn keeps kernel values in 32 bits, so its last digits drift. In the two
+  cases where we scored both answers on the exact goal, the one here was slightly better.
+- Huber regression and ICA runs where scikit-learn stopped before it had settled.
+- Trees where two splits are equally good: scikit-learn draws one at random, `learn` takes the
+  first column.
+- Support vectors of straight and polynomial kernels, where several sets fit equally well.
+
+Random forests, extra trees, isolation forests, neural networks, k-means++ starts and shuffled splits
+draw other random numbers than Python does. They are tested by accuracy on new rows, by repeating
+exactly for the same seed, and for networks by comparing slopes with finite differences.
+
+LDA and QDA divide by the number of rows, as scikit-learn 1.10 does; earlier versions did not.
+`AgglomerativeClustering` numbers its clusters by first row, which can differ.

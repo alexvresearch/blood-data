@@ -1,57 +1,137 @@
 # blood-data
 
-Unofficial data and numeric libraries for the [Blood](https://blood-lang.org) language.
-Early days: Blood is pre-alpha, and so is this.
+NumPy, pandas and scikit-learn for the [Blood](https://blood-lang.org) language: the same names, the
+same options and, as far as they go, the same answers. Every port is replayed against results
+recorded from the original.
 
-| Folder | Package | What it does |
-|---|---|---|
-| `blood-array` | `nd` | A port of NumPy's core: `f64`, `f32`, `i64` and `bool` arrays, zero-copy views, about 200 functions, `linalg` |
-| `blood-frame` | `df` | Typed tables: CSV, filter, sort, group-by, inner and left joins |
-| `blood-learn` | `learn` | Linear, ridge and logistic regression, decision trees, PCA, nearest neighbours, scaling, metrics |
-| `blood-tensor` | `tensor` | Automatic gradients, cross-entropy, SGD and Adam |
+| Package | Port of | Recorded answers matched |
+|---|---|---:|
+| [`nd`](blood-array) | NumPy 2.5.5 | 15,810 of 15,810 |
+| [`df`](blood-frame) | pandas 3.1.2 | 33,812 of 33,812 |
+| [`learn`](blood-learn) | scikit-learn 1.10.0 | 7,565 of 7,565 |
+| [`tensor`](blood-tensor) | none yet: automatic gradients, SGD and Adam | |
+
+The ports are unofficial and unfinished; [how much is there](#how-much-is-there) counts what is
+missing. Blood itself is pre-alpha.
+
+## Install
+
+```sh
+blood pkg add github:alexvresearch/blood-data --path blood-array --name nd
+blood pkg add github:alexvresearch/blood-data --path blood-frame --name df
+blood pkg add github:alexvresearch/blood-data --path blood-learn --name learn
+```
+
+`df` uses `nd`, and `learn` uses both.
+
+## A quick look
+
+```blood
+let homes = df.read_csv("city,size,rooms,price\nOslo,50,2,210\nOslo,80,3,320\nRome,60,2,230\nRome,100,4,410\nLima,70,3,300\n")?
+let by_city = homes.agg(["city"], [("price", .Mean)])?
+
+let x = homes.to_array(["size", "rooms"])?
+let y = homes.numbers("price")?
+let model = learn.Ridge { alpha: 0.1 }.fit(x, y)?
+let error = learn.mean_absolute_error(y, model.predict(x)?)?
+
+let forest = learn.RandomForestRegressor { n_estimators: 50, max_depth: 4 }.fit(x, y)?
+let share = forest.feature_importances()
+```
+
+Options are named and have scikit-learn's defaults. `fit` gives back a new value that can
+predict, so an unfitted model cannot be used by mistake. Wrong shapes, NaN and
+impossible options are errors you can catch.
+
+## Coming from Python
+
+| Python | Blood |
+|---|---|
+| `a + b`, `a[::-1]`, `a[:, 1]` | `a.add(b)`, `a.view().flip(0)`, `a.view().select(1, 1)` |
+| `a.sum(axis=-1)`, `a.std(ddof=1)` | `a.sum_axis(-1)`, `a.std(1)` |
+| `np.linalg.solve(a, b)` | `nd.solve(a, b)` |
+| `f.sort_values(["k", "w"])` | `f.sort_values(["k", "w"])` |
+| `f.groupby("k").v.mean()` | `f.agg(["k"], [("v", .Mean)])` |
+| `f.v.rolling(100).mean()` | `f.column("v")?.rolling(100, .Mean)?` |
+| `Lasso(alpha=0.1).fit(x, y)` | `learn.Lasso { alpha: 0.1 }.fit(x, y)` |
+| `SVC(kernel="rbf", gamma=0.2)` | `learn.SVC { kernel: .Some(.Rbf { gamma: 0.2 }) }` |
+| `cross_val_score(Ridge(), x, y, cv=5)` | `learn.cross_val_score(x, y, folds) { a, b, c, d => .. }` |
+
+Blood has no operator overloading for library types, so it is `a.add(b)`, not `a + b`.
+
+## What is in `learn`
+
+- **Preparation:** standard, min-max, robust and power scaling, one-hot and ordinal encoding, bins,
+  quantiles, polynomial columns, filling gaps (mean, median, nearest neighbours), word counts, tf-idf
+- **Linear:** least squares, ridge, lasso, elastic net, logistic, Poisson, gamma, Tweedie, Huber,
+  Bayesian ridge, isotonic, matching pursuit, PLS, perceptron, linear SVM
+- **Trees:** decision trees, random forests, extra trees, gradient boosting, AdaBoost, isolation forest
+- **Kernels and neighbours:** SVC, SVR, one-class SVM, kernel ridge, Gaussian processes, k and
+  radius neighbours, outlier factor, kernel density
+- **Other classifiers:** five naive Bayes models, LDA, QDA, nearest centroid, label spreading, neural networks
+- **Structure:** k-means, DBSCAN, agglomerative, mean shift, Gaussian mixtures, PCA, truncated SVD,
+  NMF, ICA, kernel PCA, Isomap, spectral embedding, covariance with shrinkage
+- **Judging:** over 60 scores, k-fold, stratified, grouped and time-ordered splits, grid search, column selection
+
+## How fast
+
+Same machine (Apple M4 Pro) and the same data, median milliseconds. These are picks; all cases,
+including the ones that lose, are in [BENCHMARKS.md](BENCHMARKS.md).
+
+| Case | Here | Original |
+|---|---:|---:|
+| `df` read_csv, 200k rows x 7 | 24.9 | 38.3 |
+| `df` sort 1M rows by a number | 57.2 | 107.2 |
+| `df` group mean, 1M rows | 4.9 | **4.1** |
+| `df` merge 1M rows with 1000 | 21.9 | **5.3** |
+| `learn` random forest, 20k rows, 20 trees | 648 | 823 |
+| `learn` SVC, 2000 rows | 60.4 | 70.4 |
+| `learn` gradient boosting, 20 trees | 1,349 | 1,402 |
+| `learn` logistic regression, 4 classes | 75.5 | **26.1** |
+| `learn` nearest neighbours, 2000 on 20k rows | 155 | **13.5** |
+
+Blood runs on one thread here. scikit-learn uses several where it can.
+
+## How much is there
+
+Counted by public name with `python conformance/coverage.py missing`, which also lists every name
+that is not there yet. A name that counts can still lack some of its options.
+
+| | Ported |
+|---|---:|
+| NumPy functions | 145 of 389 |
+| `numpy.linalg` | 19 of 32 |
+| pandas `DataFrame` | 94 of 204 |
+| pandas `Series` | 99 of 203 |
+| pandas `Series.str` | 23 of 57 |
+| pandas `Series.dt` | 29 of 42 |
+| scikit-learn estimators | 94 of 207 |
+| `sklearn.metrics` | 62 of 79 |
+
+Some of what is missing makes no sense in Blood, such as plotting, pickling, printing options and
+aliases. The larger gaps:
+
+- `nd`: complex numbers, other integer sizes, `einsum`, `fft`, general eigenvalues, most of `numpy.random`
+- `df`: a row index, time zones, categories, regular expressions, Parquet, Excel and JSON
+- `learn`: pipelines, sparse tables, SGD, histogram boosting, t-SNE, HDBSCAN, and sample weights
+  everywhere but single trees
+- `tensor`: a real port of PyTorch, which comes next
+
+## How it is checked
+
+- `conformance` replays the recorded answers, including calls that must fail. The Python scripts
+  that recorded them are next to it.
+- Views, matmul, joins and more are also compared with a simpler version on **every** input up to
+  a small size: 2.2 million cases for views alone.
+- Random models, whose draws cannot match Python's, are tested by how well they predict.
+
+This is testing, not proof. [CORRECTNESS.md](CORRECTNESS.md) says exactly what is covered, and where
+the ports differ from the originals on purpose.
 
 ```sh
 blood check
 blood test
 ```
-
-```blood
-let f = df.read_csv(text)?
-let x = f.to_array(["size", "rooms"])?
-let y = f.numbers("price")?
-let model = learn.fit_linear(x, y)?
-let guesses = model.predict(x)?
-```
-
-Blood has no operator overloading for library types, so it is `a.add(b)`, not `a + b`.
-
-## Coming from NumPy
-
-Names and rules follow NumPy: negative axes and indices, `start:stop:step` slices, broadcasting,
-NaN handling, `ddof`. Results are compared with NumPy 2.5.5 in `conformance`.
-
-| NumPy | `nd` |
-|---|---|
-| `a + b`, `a[::-1]`, `a[:, 1]` | `a.add(b)`, `a.view().flip(0)`, `a.view().select(1, 1)` |
-| `a.sum(axis=-1)`, `a.std(ddof=1)` | `a.sum_axis(-1)`, `a.std(1)` |
-| `a.astype(np.float32)` | `let b: nd.Array<f32> = a.astype()` |
-| `np.linalg.solve(a, b)` | `nd.solve(a, b)` |
-| `np.where(c, a, b)` | `nd.where_(c.view(), a.view(), b.view())` |
-
-On purpose, `take` always checks its positions, and the mean of nothing is an error, not NaN.
-Not ported: complex numbers, other integer sizes, `fft`, `einsum`, the general `eig`, string and
-date arrays, writing through a view, and most of `numpy.random`.
-
-## Limits
-
-What has and has not been checked is in [CORRECTNESS.md](CORRECTNESS.md).
-
-- CPU only. Tables, models and tensors still use `f64` throughout.
-- Matmul uses whichever `blas.Blas` you provide; `blas.Ref` is a slow
-  reference version, so use `blas.cblas` for real work.
-- Missing numbers are NaN, so an integer column with gaps becomes `f64`.
-- Joins match on one column. There are no random forests.
-- Everything except an external BLAS runs on one thread. Timings are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## License
 

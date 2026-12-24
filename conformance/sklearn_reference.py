@@ -519,6 +519,14 @@ def more():
             f = lambda ps: (lambda X, y: ps)
             for op, cls in (("fpr", fs.SelectFpr), ("fwe", fs.SelectFwe), ("fdr", fs.SelectFdr)):
                 case(op, [al], [pv], lambda: cls(lambda X, y: (1 - pv, pv), alpha=al).fit(np.zeros((3, 12)), [0, 1, 1]).get_support(indices=True))
+    # One cluster, or one row in each.
+    same, split, half = np.zeros(6, int), np.arange(6), np.array([0, 0, 0, 1, 1, 1])
+    for a in (same, split, half):
+        for b in (same, split, half):
+            for op, f in dict(rand=M.rand_score, ari=M.adjusted_rand_score, fmi=M.fowlkes_mallows_score, mi=M.mutual_info_score, hcv=M.homogeneity_completeness_v_measure,
+                              nmi=M.normalized_mutual_info_score, ami=M.adjusted_mutual_info_score).items():
+                if not 0 < abs(np.max(f(a, b))) < 1e-12:  # Zero but for rounding.
+                    case(op, [], [a, b], lambda: f(a, b), 1e-8)
 
 
 def facing(e):

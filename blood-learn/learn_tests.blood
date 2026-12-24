@@ -118,10 +118,23 @@ test "bad input is refused, with the reason" {
     let gap = nd.from_vec<f64>([1.0, std.f64.NAN], [2, 1])?
     assert try { let _ = StandardScaler {}.fit(gap)?; false } catch { e => e is .NotFinite }
 }
+/// The example in the README.
 test "from csv to a fitted model" {
-    let f = df.read_csv("city,size,rooms,price\nOslo,50,2,210\nOslo,80,3,320\nRome,60,2,230\nRome,100,4,410\nLima,70,3,300\n")?
-    let m = LinearRegression {}.fit(f.to_array(["size", "rooms"])?, f.numbers("price")?)?
+    let homes = df.read_csv("city,size,rooms,price\nOslo,50,2,210\nOslo,80,3,320\nRome,60,2,230\nRome,100,4,410\nLima,70,3,300\n")?
+    let by_city = homes.agg(["city"], [("price", .Mean)])?
+
+    let x = homes.to_array(["size", "rooms"])?
+    let y = homes.numbers("price")?
+    let model = learn.Ridge { alpha: 0.1 }.fit(x, y)?
+    let error = learn.mean_absolute_error(y, model.predict(x)?)?
+
+    let forest = learn.RandomForestRegressor { n_estimators: 50, max_depth: 4 }.fit(x, y)?
+    let share = forest.feature_importances()
+    assert by_city.rows() == 3
+    assert error < 5.0
+    assert (share[0] + share[1] - 1.0).abs() < 1e-12
     // The prices were made with price = 2 * size + 50 * rooms + 10.
+    let m = learn.LinearRegression {}.fit(x, y)?
     assert (m.coef[0] - 2.0).abs() < 1e-8 && (m.coef[1] - 50.0).abs() < 1e-8 && (m.intercept - 10.0).abs() < 1e-7
 }
 test "a network learns curved borders and curves" {

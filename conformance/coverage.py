@@ -10,7 +10,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
-import sklearn
+import sklearn.metrics
 from sklearn.utils import all_estimators
 
 warnings.filterwarnings("ignore")
@@ -20,21 +20,22 @@ ROOT = pathlib.Path(__file__).parent.parent
 def ours(folder):
     text = "\n".join(p.read_text() for p in (ROOT / folder).glob("*.blood") if "tests" not in p.name)
     names = re.findall(r"pub (?:fn|struct|enum) (?:\w+\.)?(\w+)", text) + re.findall(r"`(\w+)`", "\n".join(re.findall(r"///.*", text)))
+    names += [re.sub(r"^(str|dt|text|time)_", "", n) for n in names]
     return {n.lower().replace("_", "") for n in names}
 
 
 # Same thing under another name.
 ALIAS = {
-    "minmaxscaler": "minmaxscaler", "onehotencoder": "onehotencoder", "simpleimputer": "fitimputer", "knnimputer": "knnimpute", "maxabsscaler": "maxabsscaler",
+    "simpleimputer": "fitimputer", "knnimputer": "knnimpute", 
     "powertransformer": "fitpower", "normalizer": "normalize", "binarizer": "binarize", "lineardiscriminantanalysis": "fitlda", "quadraticdiscriminantanalysis": "fitqda",
-    "nearestcentroid": "fitnearestcentroid", "localoutlierfactor": "localoutlierfactor", "kerneldensity": "kerneldensity", "kernelpca": "kernelpca", "truncatedsvd": "truncatedsvd",
-    "nmf": "nmf", "fastica": "fastica", "plsregression": "fitpls", "extratreesclassifier": "extratreesclassifier", "mlpclassifier": "fitclassifier", "mlpregressor": "fitregressor",
-    "radiusneighborsclassifier": "classify", "radiusneighborsregressor": "regress", "variancethreshold": "variancethreshold", "gridsearchcv": "gridsearch", "labelspreading": "labelspreading",
-    "elasticnetcv": "lassocv", "selectfpr": "selectfpr", "nearestneighbors": "nearestneighbors", "classicalmds": "classicalmds", "spectralembedding": "spectralembedding",
-    "isomap": "isomap", "orthogonalmatchingpursuit": "orthogonalmatchingpursuit", "categoricalnb": "fitcategoricalnb",
+    "nearestcentroid": "fitnearestcentroid", 
+    "plsregression": "fitpls", "mlpclassifier": "fitclassifier", "mlpregressor": "fitregressor",
+    "radiusneighborsclassifier": "classify", "radiusneighborsregressor": "regress", "gridsearchcv": "gridsearch", 
+    "elasticnetcv": "lassocv", 
+    "categoricalnb": "fitcategoricalnb",
     "precisionrecallfscoresupport": "precisionrecallfscore", "coverageerror": "labelranking", "labelrankingloss": "labelranking", "labelrankingaverageprecisionscore": "labelranking",
-    "pairwisekernels": "kernelmatrix", "euclideandistances": "pairwisedistances", "computeclassweight": "balancedclassweights", "rregression": "rregression",
-    "tweedieregressor": "tweedieregressor", "empiricalcovariance": "empiricalcovariance",
+    "pairwisekernels": "kernelmatrix", "euclideandistances": "pairwisedistances", "computeclassweight": "balancedclassweights", 
+    
 }
 
 
@@ -61,5 +62,4 @@ report("pandas.Series", methods(pd.Series), df)
 report("pandas.Series.str", methods(pd.Series.str), df)
 report("pandas.Series.dt", methods(pd.Series(pd.to_datetime(["2020"])).dt), df)
 report("sklearn estimators", [n for n, _ in all_estimators()], learn)
-import sklearn.metrics
 report("sklearn.metrics", functions(sklearn.metrics), learn)

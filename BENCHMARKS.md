@@ -26,10 +26,6 @@ blood build bench.main --release -o /tmp/bench && /tmp/bench       # everything
 | frame sort 1M | 188.28 | 27.08 |  |
 | frame join 1M x 1000 | 10.42 | 14.56 |  |
 | frame filter 1M | 3.83 | 4.08 |  |
-| learn linear 100k x 10 | 10.73 | 10.11 |  |
-| learn logistic 100k x 10 | 81.02 | 50.11 |  |
-| learn pca 100k x 10 | 3.71 | 3.77 |  |
-| learn knn 200 x 10k | 128.50 | 4.88 |  |
 | tensor train step 256x64x64 | 5.67 | 4.20 |  |
 | array matmul 500x500 (Accelerate) | 0.60 | 0.31 |  |
 | tensor train step 256x64x64 (Accelerate) | 0.15 | 0.09 |  |
@@ -103,3 +99,39 @@ milliseconds. Both gave the same answers. To repeat: `python bench/pandas_bench.
 | corr | 7.55 | 3.37 |
 
 `merge` and `drop_duplicates` are slower because `df` copies every text cell of the result.
+
+## Against scikit-learn
+
+scikit-learn 1.10.0, same machine and the same data (20,000 rows of 20 columns unless noted), median
+of up to 7 runs in milliseconds, default options. `learn` uses one thread; scikit-learn uses
+several where it can, most of all in nearest neighbours. To repeat: `python bench/sklearn_bench.py
+DIR`, then `bench models DIR`.
+
+| Case | `learn` | scikit-learn |
+|---|---:|---:|
+| StandardScaler | 0.85 | 1.48 |
+| LinearRegression | 4.02 | 2.42 |
+| Ridge | 0.98 | 0.76 |
+| Lasso | 2.93 | 0.99 |
+| LogisticRegression, 2 classes | 10.84 | 3.31 |
+| LogisticRegression, 4 classes | 75.51 | 26.13 |
+| GaussianNB | 2.12 | 4.20 |
+| LinearDiscriminantAnalysis | 3.95 | 6.03 |
+| KNeighborsClassifier, 2000 rows | 155.27 | 13.52 |
+| DecisionTreeClassifier | 166.95 | 194.07 |
+| DecisionTreeRegressor | 150.25 | 146.19 |
+| RandomForestClassifier, 20 trees | 648.43 | 822.68 |
+| GradientBoostingRegressor, 20 trees | 1348.92 | 1401.53 |
+| SVC, 2000 rows | 60.38 | 70.43 |
+| SVR, 2000 rows | 96.94 | 142.23 |
+| KMeans, 4 clusters | 4.67 | 6.00 |
+| DBSCAN, 2000 rows | 5.88 | 3.30 |
+| AgglomerativeClustering, 2000 rows | 44.93 | 24.94 |
+| GaussianMixture, 4 components | 136.97 | 65.53 |
+| PCA | 0.77 | 0.39 |
+| roc_auc_score | 1.42 | 2.94 |
+| silhouette_score, 2000 rows | 12.28 | 18.24 |
+
+Both sides gave the same results to the digits compared, with three exceptions. Logistic regression stops at
+scikit-learn's default tolerance there and at the exact answer here. The Gaussian mixture is cut
+off after 10 rounds from different starting weights. Random forests draw different random numbers.
