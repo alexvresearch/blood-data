@@ -37,7 +37,7 @@ pre-alpha and its ownership checker has known gaps, so all of this also rests on
 ## `df` against pandas
 
 `conformance/pandas_reference.py` records answers from pandas 3.1.2, and `conform` replays them:
-all 51,468 cases match in names, types and values (floats within the tolerance on each line).
+all 51,474 cases match in names, types and values (floats within the tolerance on each line).
 
 These cases are left out of the recording because `df` differs on purpose:
 

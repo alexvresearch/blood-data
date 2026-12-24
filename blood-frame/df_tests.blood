@@ -271,3 +271,33 @@ test "whole tables" {
     let noon = Column.Time([12 * HOUR, DAY, NAT])
     assert noon.dt_at_time(12 * HOUR)? == [true, false, false]
 }
+
+test "str encode/decode and table helpers" {
+    let words = Column.Str([.Some("hi"), .None, .Some("é")])
+    let enc = words.str_encode()?
+    assert enc[0] == .Some([104u8, 105]) && enc[1] == .None
+    assert str_decode(enc)? == words
+    assert try { let _ = str_decode([.Some([255u8])])?; false } catch { Error.BadText { .. } => true, _ => false }
+    let f = from_dict([("a", Column.I64([1, 2, 3])), ("tags", Column.Str([.Some("x,y"), .None, .Some("z")]))])?
+    assert !f.empty() && f.ndim() == 2 && f.column("a")?.ndim() == 1 && !f.column("a")?.empty()
+    assert f.column("a")?.to_list() == ["1", "2", "3"]
+    let (rest, popped) = f.pop("tags")?
+    assert rest.names() == ["a"] && popped.len() == 3
+    assert rest.squeeze()? == Column.I64([1, 2, 3])
+    assert rest.pipe<u64, Error> { t => t.rows() } == 3
+    let tr = f.truncate(.Some(1), .Some(2))
+    assert tr.rows() == 2 && tr.column("a")? == Column.I64([2, 3])
+    let ex = f.explode("tags", ",")?
+    assert ex.rows() == 4 && ex.column("a")? == Column.I64([1, 1, 2, 3])
+    assert ex.column("tags")? == Column.Str([.Some("x"), .Some("y"), .None, .Some("z")])
+    let back = from_dict(f.to_dict())?
+    assert back.equals(f)
+    let mem = f.memory_usage()
+    assert mem.rows() == 2 && mem.column("bytes")? == Column.I64([24, 4])
+    let md = rest.to_markdown()
+    assert md == "| a |\n| --- |\n| 1 |\n| 2 |\n| 3 |"
+    let html = rest.to_html()
+    assert html.contains("<th>a</th>") && html.contains("<td>2</td>")
+    let tex = rest.to_latex()
+    assert tex.contains("\\begin{tabular}{l}") && tex.contains("2 \\\\")
+}

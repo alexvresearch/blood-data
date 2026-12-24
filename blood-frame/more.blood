@@ -1,0 +1,293 @@
+/// Remaining `.str` methods and table helpers (`pop`, `pipe`, `truncate`, `explode`, `to_markdown`,
+/// `to_html`, `to_latex`, `to_dict`, `from_dict`, `memory_usage`, `squeeze`, `copy`, `empty`, `ndim`).
+namespace df
+
+// --- Remaining `.str` methods ---
+
+/// Maps Unicode code points via `table`; `.None` deletes the character.
+pub fn Column.str_translate(c: Column, table: [(u32, Option<str>)]) -> Column fails { Error } {
+    c.str_map { s =>
+        let out = ""
+        for ch in scalars(s) {
+            let hit = false
+            for (from_cp, to_s) in table {
+                if ch == from_cp {
+                    hit = true
+                    if to_s is .Some(rep) { out.push(rep) }
+                    break
+                }
+            }
+            if !hit { std.text.push_scalar(mut out, ch) }
+        }
+        move out
+    }?
+}
+
+/// Wraps long strings on whitespace into lines of at most `width` characters (matching `textwrap.wrap`).
+pub fn Column.str_wrap(c: Column, width: u64) -> Column fails { Error } {
+    if width == 0 { fail Error.BadArgument { name: "width" } }
+    c.str_map { s => wrapped(s, width) }?
+}
+
+priv fn wrapped(s: str, width: u64) -> str {
+    // Match Python's `textwrap.TextWrapper` defaults (`expand_tabs`, `replace_whitespace`,
+    // `drop_whitespace`, `break_long_words` all true).
+    let chunks: Vec<(str, bool)> = [] // (text, is_whitespace)
+    let raw = scalars(s)
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < raw.len() {
+        let ch = raw[i]
+        if ch == 9 { // tab expansion to 8-col stops
+            let spaces = 8 - (col % 8)
+            col += spaces
+            let sp = ""
+            for _ in 0..spaces { sp.push(" ") }
+            if !chunks.is_empty() && chunks[chunks.len() - 1].1 {
+                chunks[chunks.len() - 1].0.push(sp)
+            } else {
+                chunks.push((move sp, true))
+            }
+            i += 1
+        } else if is_blank(ch) {
+            col += 1
+            if !chunks.is_empty() && chunks[chunks.len() - 1].1 {
+                chunks[chunks.len() - 1].0.push(" ")
+            } else {
+                chunks.push((" ", true))
+            }
+            i += 1
+        } else {
+            let w = ""
+            while i < raw.len() && !is_blank(raw[i]) {
+                std.text.push_scalar(mut w, raw[i])
+                col += 1
+                i += 1
+            }
+            chunks.push((move w, false))
+        }
+    }
+    if chunks.is_empty() { return "" }
+    chunks.reverse()
+    let lines: Vec<str> = []
+    while !chunks.is_empty() {
+        let cur_line: Vec<(str, bool)> = []
+        let cur_len: u64 = 0
+        if chunks[chunks.len() - 1].1 && !lines.is_empty() {
+            chunks.truncate(chunks.len() - 1)
+        }
+        while !chunks.is_empty() {
+            let top = chunks[chunks.len() - 1].0.clone()
+            let l = std.text.char_count(top)
+            if cur_len + l <= width {
+                let flag = chunks[chunks.len() - 1].1
+                chunks.truncate(chunks.len() - 1)
+                cur_line.push((move top, flag))
+                cur_len += l
+            } else {
+                break
+            }
+        }
+        if !chunks.is_empty() {
+            let top_len = std.text.char_count(chunks[chunks.len() - 1].0)
+            if top_len > width {
+                let space_left = if width < cur_len { 0 } else { width - cur_len }
+                let take = if cur_line.is_empty() { width } else { space_left }
+                if take > 0 {
+                    let top_text = chunks[chunks.len() - 1].0.clone()
+                    let top_ws = chunks[chunks.len() - 1].1
+                    chunks.truncate(chunks.len() - 1)
+                    let cs = chars_of(top_text)
+                    cur_line.push((join_chars(cs[0..take]), top_ws))
+                    if take < cs.len() {
+                        chunks.push((join_chars(cs[take..cs.len()]), top_ws))
+                    }
+                } else {
+                    // Match Python's `textwrap._handle_long_word`, which appends `""` when `space_left == 0`
+                    // (leaving an earlier whitespace chunk on line 0 intact).
+                    cur_line.push(("", true))
+                }
+            }
+        }
+        if !cur_line.is_empty() && cur_line[cur_line.len() - 1].1 {
+            cur_line.truncate(cur_line.len() - 1)
+        }
+        if !cur_line.is_empty() {
+            let line = ""
+            for pair in cur_line { line.push(pair.0) }
+            lines.push(move line)
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Encodes each present string as UTF-8 bytes (`Series.str.encode`).
+pub fn Column.str_encode(c: Column) -> Vec<Option<Vec<u8>>> fails { Error } {
+    let v = words_of(c)?
+    let out: Vec<Option<Vec<u8>>> = []
+    for x in v {
+        if x is .Some(s) { out.push(.Some(std.bytes.of_str(s))) } else { out.push(.None) }
+    }
+    move out
+}
+
+/// Decodes UTF-8 byte slices back into a text column (`Series.str.decode`).
+pub fn str_decode(raw: [Option<Vec<u8>>]) -> Column fails { Error } {
+    let out: Vec<Option<str>> = []
+    for x in raw {
+        let .Some(b) = x else { out.push(.None); continue }
+        let s = try { std.text.from_utf8_slice(b.view_of())? } catch { _ => fail Error.BadText { line: 0 } }
+        out.push(.Some(move s))
+    }
+    Column.Str(move out)
+}
+
+// --- Frame and Column helpers ---
+
+pub fn Frame.empty(f: Frame) -> bool { f.is_empty() }
+pub fn Frame.ndim(_f: Frame) -> u64 { 2 }
+pub fn Column.empty(c: Column) -> bool { c.len() == 0 }
+pub fn Column.ndim(_c: Column) -> u64 { 1 }
+
+/// Returns the column values rendered as strings, or `""` for missing (`Series.to_list` / `tolist`).
+pub fn Column.to_list(c: Column) -> Vec<str> {
+    [if missing_at(c, i) { "" } else { text_at(c, i) } for i in 0..c.len()]
+}
+
+/// Removes and returns column `name` alongside the remaining table (`DataFrame.pop`).
+pub fn Frame.pop(f: Frame, name: str) -> (Frame, Column) fails { Error } {
+    let i = index_of(f, name)?
+    let removed = f.cols[i].clone()
+    let rest = f.drop([name.clone()])?
+    (move rest, move removed)
+}
+
+/// Applies `func` to the table and returns its result (`DataFrame.pipe`).
+pub fn Frame.pipe<R, E>(f: Frame, func: Frame -> R fails E) -> R fails { E } {
+    func(f)?
+}
+
+/// Keeps rows between `before` and `after` inclusive (`DataFrame.truncate`).
+pub fn Frame.truncate(f: Frame, before: Option<u64> = .None, after: Option<u64> = .None) -> Frame {
+    if f.rows == 0 { return f.clone() }
+    let start = before ?? 0
+    let stop = match after { .Some(a) => std.num.min(a + 1, f.rows), .None => f.rows }
+    if start >= stop || start >= f.rows { return pick_rows(f, []) }
+    let rows: Vec<u64> = [i for i in start..stop]
+    pick_rows(f, rows)
+}
+
+/// Splits a delimited text column into one row per piece, repeating all other columns (`DataFrame.explode`).
+pub fn Frame.explode(f: Frame, name: str, sep: str = ",") -> Frame fails { Error } {
+    if sep.is_empty() { fail Error.BadArgument { name: "sep" } }
+    let idx = index_of(f, name)?
+    let words = words_of(f.cols[idx])?
+    let src_rows: Vec<u64> = []
+    let pieces: Vec<Option<str>> = []
+    for r in 0..f.rows {
+        let .Some(s) = words[r] else { src_rows.push(r); pieces.push(.None); continue }
+        for part in std.text.split(s, sep) {
+            src_rows.push(r)
+            pieces.push(.Some(part.clone()))
+        }
+    }
+    let out = Frame.new()
+    for k in 0..f.names.len() {
+        let c = if k == idx { Column.Str(pieces.clone()) } else { take_rows(f.cols[k], src_rows) }
+        append(mut out, f.names[k], move c)?
+    }
+    out.rows = src_rows.len()
+    move out
+}
+
+/// Returns the single column of a one-column table (`DataFrame.squeeze`).
+pub fn Frame.squeeze(f: Frame) -> Column fails { Error } {
+    if f.cols.len() != 1 { fail Error.BadArgument { name: "columns" } }
+    f.cols[0].clone()
+}
+
+/// Builds a table from `(name, column)` pairs (`DataFrame.from_dict`).
+pub fn from_dict(cols: [(str, Column)]) -> Frame fails { Error } {
+    let out = Frame.new()
+    for (name, c) in cols { append(mut out, name, c.clone())? }
+    move out
+}
+
+/// Exports the table as `(name, column)` pairs (`DataFrame.to_dict`).
+pub fn Frame.to_dict(f: Frame) -> Vec<(str, Column)> {
+    [(f.names[i].clone(), f.cols[i].clone()) for i in 0..f.cols.len()]
+}
+
+/// Estimates in-memory byte size of each column (`DataFrame.memory_usage`).
+pub fn Frame.memory_usage(f: Frame) -> Frame {
+    let sizes: Vec<i64> = []
+    for c in f.cols {
+        let bytes: u64 = match c {
+            .F64(v) => v.len() * 8,
+            .I64(v) => v.len() * 8,
+            .Time(v) => v.len() * 8,
+            .Bool(v) => v.len(),
+            .Str(v) => {
+                let s: u64 = 0
+                for x in v { if x is .Some(w) { s += w.len() } }
+                s
+            }
+        }
+        sizes.push(bytes.to_i64())
+    }
+    Frame { names: ["column", "bytes"], cols: [text(f.names), Column.I64(move sizes)], rows: f.names.len() }
+}
+
+/// Formats the table as a GitHub-flavored Markdown table (`DataFrame.to_markdown`).
+pub fn Frame.to_markdown(f: Frame, na_rep: str = "") -> str {
+    if f.names.is_empty() { return "" }
+    let header = "| ${std.text.join(f.names, " | ")} |"
+    let sep_cells: Vec<str> = ["---" for _ in f.names]
+    let rule = "| ${std.text.join(sep_cells, " | ")} |"
+    let lines: Vec<str> = [move header, move rule]
+    for r in 0..f.rows {
+        let cells: Vec<str> = [if missing_at(f.cols[k], r) { na_rep.clone() } else { text_at(f.cols[k], r) } for k in 0..f.cols.len()]
+        lines.push("| ${std.text.join(cells, " | ")} |")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Formats the table as an HTML `<table>` (`DataFrame.to_html`).
+pub fn Frame.to_html(f: Frame, na_rep: str = "NaN") -> str {
+    let out = "<table>\n<thead>\n<tr>"
+    for n in f.names { out.push("<th>${escape_html(n)}</th>") }
+    out.push("</tr>\n</thead>\n<tbody>\n")
+    for r in 0..f.rows {
+        out.push("<tr>")
+        for k in 0..f.cols.len() {
+            let cell = if missing_at(f.cols[k], r) { na_rep.clone() } else { text_at(f.cols[k], r) }
+            out.push("<td>${escape_html(cell)}</td>")
+        }
+        out.push("</tr>\n")
+    }
+    out.push("</tbody>\n</table>")
+    move out
+}
+
+priv fn escape_latex(s: str) -> str {
+    s.replace("\\", "\\textbackslash{}").replace("&", "\\&").replace("%", "\\%").replace("$", "\\$").replace("#", "\\#").replace("_", "\\_").replace("{", "\\{").replace("}", "\\}")
+}
+
+/// Formats the table as a LaTeX `tabular` environment (`DataFrame.to_latex`).
+pub fn Frame.to_latex(f: Frame, na_rep: str = "NaN") -> str {
+    let align = ""
+    for _ in f.names { align.push("l") }
+    let out = "\\begin{tabular}{$align}\n\\toprule\n"
+    let hdr: Vec<str> = [escape_latex(n) for n in f.names]
+    out.push("${std.text.join(hdr, " & ")} \\\\\n\\midrule\n")
+    for r in 0..f.rows {
+        let cells: Vec<str> = [escape_latex(if missing_at(f.cols[k], r) { na_rep.clone() } else { text_at(f.cols[k], r) }) for k in 0..f.cols.len()]
+        out.push("${std.text.join(cells, " & ")} \\\\\n")
+    }
+    out.push("\\bottomrule\n\\end{tabular}")
+    move out
+}

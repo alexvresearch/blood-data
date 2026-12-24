@@ -610,4 +610,10 @@ case("update", [], pd.DataFrame({"i": I(1, 2)}), same, pd.DataFrame({"i": F(nan,
 case("to_json", ["records"], X(S("\x7f\x80~")), lambda d: S(d.to_json(orient="records")), rtol=0)
 for doc in ['[{"a":1},{"b":2},{"b":3},{"a":4,"b":5}]', '[{"a":null},{"a":null}]', '[{"a":null,"b":1}]', '[{"a":1,"a":2}]']:
     case("read_json", [esc(doc), "records"], X(I()), lambda d: pd.read_json(io.StringIO(doc), orient="records", dtype=False, convert_dates=False).pipe(lambda t: t.astype({c: float for c in t if t[c].isna().all()})), rtol=0)
+# str.wrap and str.translate
+wrap_s = S("one two three four", "superlongword here", "  spaced   out  ", "", "short", "éé éé éé", None)
+for w in [1, 4, 6, 10, 40]:
+    case("str_wrap", [w], X(wrap_s), lambda d: d.x.str.wrap(w), rtol=0)
+trans_s = S("hello world", "abc123", "éa", "", None)
+case("str_translate", ["a:X,e:,o:00,2:"], X(trans_s), lambda d: d.x.str.translate(str.maketrans({"a": "X", "e": None, "o": "00", "2": None})), rtol=0)
 print("\n".join(OUT))

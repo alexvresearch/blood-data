@@ -7,7 +7,7 @@ recorded from the original.
 | Package | Port of | Recorded answers matched |
 |---|---|---:|
 | [`arr`](blood-array) | NumPy 2.5.5, core only | 15,810 of 15,810 |
-| [`df`](blood-frame) | pandas 3.1.2 | 51,468 of 51,468 |
+| [`df`](blood-frame) | pandas 3.1.2 | 51,474 of 51,474 |
 | [`learn`](blood-learn) | scikit-learn 1.10.0 | 8,918 of 8,918 |
 | [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,875 of 4,875, in single and in double precision |
 
@@ -148,9 +148,9 @@ that is not there yet. A name that counts can still lack some of its options.
 |---|---:|
 | NumPy functions | 149 of 389 |
 | `numpy.linalg` | 19 of 32 |
-| pandas `DataFrame` | 130 of 204 |
-| pandas `Series` | 138 of 203 |
-| pandas `Series.str` | 53 of 57 |
+| pandas `DataFrame` | 144 of 204 |
+| pandas `Series` | 152 of 203 |
+| pandas `Series.str` | 57 of 57 |
 | pandas `Series.dt` | 32 of 42 |
 | scikit-learn estimators | 144 of 207 |
 | `sklearn.metrics` | 74 of 79 |

@@ -30,7 +30,7 @@ test "every recorded pandas result is reproduced" {
             if check_table(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
             same = same + 1
         }
-        assert same == 51468
+        assert same == 51474
     }
 }
 

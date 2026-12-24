@@ -51466,3 +51466,9 @@ read_json	%5B%7B%22a%22%3A1%7D%2C%7B%22b%22%3A2%7D%2C%7B%22b%22%3A3%7D%2C%7B%22a
 read_json	%5B%7B%22a%22%3Anull%7D%2C%7B%22a%22%3Anull%7D%5D|records	x:i:		a:f:~,~	0.0
 read_json	%5B%7B%22a%22%3Anull%2C%22b%22%3A1%7D%5D|records	x:i:		a:f:~;b:i:1	0.0
 read_json	%5B%7B%22a%22%3A1%2C%22a%22%3A2%7D%5D|records	x:i:		a:i:2	0.0
+str_wrap	1	x:s:one two three four,superlongword here,  spaced   out  ,%-,short,éé éé éé,~		r:s:o%0An%0Ae%0At%0Aw%0Ao%0At%0Ah%0Ar%0Ae%0Ae%0Af%0Ao%0Au%0Ar,s%0Au%0Ap%0Ae%0Ar%0Al%0Ao%0An%0Ag%0Aw%0Ao%0Ar%0Ad%0Ah%0Ae%0Ar%0Ae, %0As%0Ap%0Aa%0Ac%0Ae%0Ad%0Ao%0Au%0At,%-,s%0Ah%0Ao%0Ar%0At,é%0Aé%0Aé%0Aé%0Aé%0Aé,~	0.0
+str_wrap	4	x:s:one two three four,superlongword here,  spaced   out  ,%-,short,éé éé éé,~		r:s:one%0Atwo %0Athre%0Ae%0Afour,supe%0Arlon%0Agwor%0Ad%0Ahere,  sp%0Aaced%0Aout,%-,shor%0At,éé%0Aéé%0Aéé,~	0.0
+str_wrap	6	x:s:one two three four,superlongword here,  spaced   out  ,%-,short,éé éé éé,~		r:s:one%0Atwo%0Athree%0Afour,superl%0Aongwor%0Ad here,spaced%0Aout,%-,short,éé éé%0Aéé,~	0.0
+str_wrap	10	x:s:one two three four,superlongword here,  spaced   out  ,%-,short,éé éé éé,~		r:s:one two%0Athree four,superlongw%0Aord here,  spaced%0Aout,%-,short,éé éé éé,~	0.0
+str_wrap	40	x:s:one two three four,superlongword here,  spaced   out  ,%-,short,éé éé éé,~		r:s:one two three four,superlongword here,  spaced   out,%-,short,éé éé éé,~	0.0
+str_translate	a:X,e:,o:00,2:	x:s:hello world,abc123,éa,%-,~		r:s:hll00 w00rld,Xbc13,éX,%-,~	0.0

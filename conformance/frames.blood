@@ -123,6 +123,17 @@ fn on_column(op: str, p: [str], n: [i64], x: df.Column, f: df.Frame) -> Option<d
         "str_pad" => col(x.str_pad(n[0].to_u64(), match p[1] { "left" => .Left, "right" => .Right, _ => .Both }, unescape(p[2])?)?)?,
         "str_zfill" => col(x.str_zfill(n[0].to_u64())?)?, "str_repeat" => col(x.str_repeat(n[0].to_u64())?)?,
         "str_cat" => col(x.str_cat(f.column("y")?, unescape(p[0])?)?)?,
+        "str_wrap" => col(x.str_wrap(n[0].to_u64())?)?,
+        "str_translate" => {
+            let tbl: Vec<(u32, Option<str>)> = []
+            for pair in std.text.split(p[0], ",") {
+                if pair.is_empty() { continue }
+                let kv = std.text.split(pair, ":")
+                let rep: Option<str> = if kv[1].is_empty() { Option.None } else { Option.Some(kv[1].clone()) }
+                tbl.push((std.text.scalar_at(kv[0], 0), move rep))
+            }
+            col(x.str_translate(tbl)?)?
+        }
         "str_swapcase" => col(x.str_swapcase()?)?, "str_casefold" => col(x.str_casefold()?)?,
         "str_isalpha" => flags(x.str_isalpha()?)?, "str_isalnum" => flags(x.str_isalnum()?)?, "str_isdecimal" => flags(x.str_isdecimal()?)?,
         "str_isdigit" => flags(x.str_isdigit()?)?, "str_isnumeric" => flags(x.str_isnumeric()?)?, "str_isspace" => flags(x.str_isspace()?)?,
