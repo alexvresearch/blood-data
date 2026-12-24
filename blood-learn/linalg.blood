@@ -16,7 +16,7 @@ pub enum Error {
 }
 
 /// The `(rows, columns)` of a non-empty, finite 2-D array.
-priv fn table(x: nd.Array) -> (u64, u64) fails { Error } {
+priv fn table(x: nd.Array<f64>) -> (u64, u64) fails { Error } {
     let s = x.shape()
     if s.len() != 2 || s[0] == 0 || s[1] == 0 { fail Error.BadShape }
     all_finite(x.values())?

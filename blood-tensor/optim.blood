@@ -2,7 +2,7 @@
 namespace tensor
 
 /// Plain gradient descent: `p -= rate * grad`. Parameters the loss ignores stay put.
-pub fn sgd_step(mut params: [nd.Array], vars: [Var], grads: Grads, rate: f64) fails { Error, nd.Error } {
+pub fn sgd_step(mut params: [nd.Array<f64>], vars: [Var], grads: Grads, rate: f64) fails { Error, nd.Error } {
     if params.len() != vars.len() { fail Error.BadParameters }
     for i in 0..vars.len() {
         if grads.get(vars[i]) is .Some(g) { params[i] = params[i].sub(g.scale(rate)?)? }
@@ -16,13 +16,13 @@ pub struct Adam {
     pub beta2: f64,
     pub epsilon: f64,
     priv steps: u64,
-    priv first: Vec<nd.Array>,
-    priv second: Vec<nd.Array>,
+    priv first: Vec<nd.Array<f64>>,
+    priv second: Vec<nd.Array<f64>>,
 }
 
-pub fn Adam.new(params: [nd.Array], rate: f64 = 0.001) -> Adam fails { nd.Error } {
-    let first: Vec<nd.Array> = []
-    let second: Vec<nd.Array> = []
+pub fn Adam.new(params: [nd.Array<f64>], rate: f64 = 0.001) -> Adam fails { nd.Error } {
+    let first: Vec<nd.Array<f64>> = []
+    let second: Vec<nd.Array<f64>> = []
     for p in params {
         first.push(nd.zeros(p.shape())?)
         second.push(nd.zeros(p.shape())?)
@@ -30,7 +30,7 @@ pub fn Adam.new(params: [nd.Array], rate: f64 = 0.001) -> Adam fails { nd.Error 
     Adam { rate, beta1: 0.9, beta2: 0.999, epsilon: 1e-8, steps: 0, first: move first, second: move second }
 }
 
-pub fn Adam.step(mut o: Adam, mut params: [nd.Array], vars: [Var], grads: Grads) fails { Error, nd.Error } {
+pub fn Adam.step(mut o: Adam, mut params: [nd.Array<f64>], vars: [Var], grads: Grads) fails { Error, nd.Error } {
     if params.len() != vars.len() || params.len() != o.first.len() { fail Error.BadParameters }
     for i in 0..params.len() {
         if params[i].shape() != o.first[i].shape() { fail Error.BadParameters }
@@ -47,11 +47,17 @@ pub fn Adam.step(mut o: Adam, mut params: [nd.Array], vars: [Var], grads: Grads)
     let rate = o.rate
     for i in 0..vars.len() {
         let .Some(g) = grads.get(vars[i]) else { continue }
-        o.first[i] = o.first[i].view().zip(g.view()) { m, x => b1 * m + (1.0 - b1) * x }?
-        o.second[i] = o.second[i].view().zip(g.view()) { s, x => b2 * s + (1.0 - b2) * x * x }?
-        let move_by = o.first[i].view().zip(o.second[i].view()) { m, s =>
-            rate * (m / fix1) / ((s / fix2).sqrt() + eps)
-        }?
+        let x = g.values().to_vec()
+        let n = x.len()
+        if n != o.first[i].size() { fail Error.BadParameters }
+        let first = o.first[i].values().to_vec()
+        let second = o.second[i].values().to_vec()
+        for j in 0..n { first[j] = b1 * first[j] + (1.0 - b1) * x[j] }
+        for j in 0..n { second[j] = b2 * second[j] + (1.0 - b2) * x[j] * x[j] }
+        for j in 0..n { x[j] = rate * (first[j] / fix1) / ((second[j] / fix2).sqrt() + eps) }
+        o.first[i] = nd.from_vec(move first, params[i].shape())?
+        o.second[i] = nd.from_vec(move second, params[i].shape())?
+        let move_by = nd.from_vec(move x, params[i].shape())?
         params[i] = params[i].sub(move_by)?
     }
 }

@@ -1,4 +1,4 @@
-/// `tensor`: reverse-mode automatic differentiation over `nd.Array`, with SGD and Adam.
+/// `tensor`: reverse-mode automatic differentiation over `nd.Array<f64>`, with SGD and Adam.
 Package {
     name: "tensor"
     version: "0.1.0"

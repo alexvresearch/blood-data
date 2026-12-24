@@ -7,8 +7,8 @@ struct Model { dims: Vec<u64>, items: Vec<f64> }
 enum Step {
     Permute { axes: Vec<u64> },
     Transpose,
-    Slice { axis: u64, start: u64, stop: u64, step: u64 },
-    Select { axis: u64, index: u64 },
+    Slice { axis: i64, start: i64, stop: i64, step: i64 },
+    Select { axis: i64, index: i64 },
     Broadcast { shape: Vec<u64> },
 }
 
@@ -60,10 +60,29 @@ fn Model.at(m: Model, index: [u64]) -> f64 {
     m.items[flat]
 }
 
+/// The positions `range(len)[start:stop:step]` visits, found by walking one step at a time.
+fn walk(len: i64, start: i64, stop: i64, step: i64) -> Vec<u64> {
+    let at = if start < 0 { start + len } else { start }
+    let end = if stop < 0 { stop + len } else { stop }
+    if step > 0 && at < 0 { at = 0 }
+    if step < 0 && at >= len { at = len - 1 }
+    let out: Vec<u64> = []
+    while at >= 0 && at < len && (if step > 0 { at < end } else { at > end }) { out.push(at.to_u64()); at = at + step }
+    move out
+}
+
+/// `axis` counted from the front, or `None` if there is no such axis.
+fn front(axis: i64, rank: u64) -> Option<u64> {
+    let k = if axis < 0 { axis + rank.to_i64() } else { axis }
+    if k < 0 || k >= rank.to_i64() { .None } else { .Some(k.to_u64()) }
+}
+
 /// What `s` should produce, or `None` if it should be refused.
 fn Model.apply(m: Model, s: Step) -> Option<Model> {
     let rank = m.dims.len()
     let dims: Vec<u64> = []
+    let picked: Vec<u64> = []
+    let at: u64 = 0
     match s {
         .Permute { axes } => {
             if axes.len() != rank { return .None }
@@ -72,15 +91,19 @@ fn Model.apply(m: Model, s: Step) -> Option<Model> {
         }
         .Transpose => dims = [m.dims[rank - 1 - i] for i in 0..rank],
         .Slice { axis, start, stop, step } => {
-            if axis >= rank || step == 0 || start > stop || stop > m.dims[axis] { return .None }
-            let kept: u64 = 0
-            for i in start..stop { if (i - start) % step == 0 { kept = kept + 1 } }
+            let .Some(k) = front(axis, rank) else { return .None }
+            if step == 0 { return .None }
+            picked = walk(m.dims[k].to_i64(), start, stop, step)
+            at = k
             dims = m.dims.clone()
-            dims[axis] = kept
+            dims[k] = picked.len()
         }
         .Select { axis, index } => {
-            if axis >= rank || index >= m.dims[axis] { return .None }
-            dims = [m.dims[i] for i in 0..rank if i != axis]
+            let .Some(k) = front(axis, rank) else { return .None }
+            let .Some(one) = front(index, m.dims[k]) else { return .None }
+            picked = [one]
+            at = k
+            dims = [m.dims[i] for i in 0..rank if i != k]
         }
         .Broadcast { shape } => {
             if rank > shape.len() { return .None }
@@ -98,11 +121,9 @@ fn Model.apply(m: Model, s: Step) -> Option<Model> {
         match s {
             .Permute { axes } => for i in 0..rank { src[axes[i]] = to[i] },
             .Transpose => for i in 0..rank { src[rank - 1 - i] = to[i] },
-            .Slice { axis, start, step, .. } => {
-                for i in 0..rank { src[i] = if i == axis { start + to[i] * step } else { to[i] } }
-            }
-            .Select { axis, index } => {
-                for i in 0..rank { src[i] = if i == axis { index } else if i < axis { to[i] } else { to[i - 1] } }
+            .Slice { .. } => for i in 0..rank { src[i] = if i == at { picked[to[i]] } else { to[i] } },
+            .Select { .. } => {
+                for i in 0..rank { src[i] = if i == at { picked[0] } else if i < at { to[i] } else { to[i - 1] } }
             }
             .Broadcast { .. } => {
                 for i in 0..rank { src[i] = if m.dims[i] == 1 { 0 } else { to[to.len() - rank + i] } }
@@ -113,7 +134,7 @@ fn Model.apply(m: Model, s: Step) -> Option<Model> {
     .Some(Model { dims: move dims, items: move items })
 }
 
-fn apply(v: View, s: Step) -> View from { v } fails { Error } {
+fn apply(v: View<f64>, s: Step) -> View<f64> fails { Error } {
     match s {
         .Permute { axes } => v.permute(axes)?,
         .Transpose => v.transpose(),
@@ -123,18 +144,20 @@ fn apply(v: View, s: Step) -> View from { v } fails { Error } {
     }
 }
 
-/// Every step worth trying on `dims`, including ones just past each limit.
-fn steps(dims: [u64], targets: [Vec<u64>]) -> Vec<Step> {
+/// Every step worth trying on `dims`, including ones just past each limit. `wide` adds every
+/// negative position and longer strides.
+fn steps(dims: [u64], targets: [Vec<u64>], wide: bool) -> Vec<Step> {
     let rank = dims.len()
     let out: Vec<Step> = [.Transpose]
     for t in tuples(rank, rank + 1) { out.push(.Permute { axes: t.clone() }) }
     out.push(.Permute { axes: [i for i in 0..rank + 1] })
-    for axis in 0..rank + 1 {
-        let len = if axis < rank { dims[axis] } else { 1 }
-        for index in 0..len + 1 { out.push(.Select { axis, index }) }
-        for start in 0..len + 2 {
-            for stop in 0..len + 2 {
-                for step in 0u64..4 { out.push(.Slice { axis, start, stop, step }) }
+    let least: i64 = if wide { -rank.to_i64() - 1 } else { 0 }
+    for axis in least..rank.to_i64() + 1 {
+        let len: i64 = if front(axis, rank) is .Some(k) { dims[k].to_i64() } else { 1 }
+        for index in -len - 1..len + 1 { out.push(.Select { axis, index }) }
+        for start in (if wide { -len - 2 } else { -1 })..len + 2 {
+            for stop in (if wide { -len - 2 } else { -1 })..len + 2 {
+                for step in (if wide { -3i64 } else { -1 })..(if wide { 4i64 } else { 3 }) { out.push(.Slice { axis, start, stop, step }) }
             }
         }
     }
@@ -142,7 +165,7 @@ fn steps(dims: [u64], targets: [Vec<u64>]) -> Vec<Step> {
     move out
 }
 
-fn start(dims: [u64]) -> (Array, Model) fails { Error } {
+fn start(dims: [u64]) -> (Array<f64>, Model) fails { Error } {
     let n = product(dims)
     let a = arange(n).reshape(dims)?
     let m = Model { dims: dims.to_vec(), items: [i.to_f64() for i in 0..n] }
@@ -150,7 +173,7 @@ fn start(dims: [u64]) -> (Array, Model) fails { Error } {
 }
 
 /// The view shows exactly the model's elements, through both `to_array` and `get`.
-fn same(v: View, m: Model) -> bool fails { Error } {
+fn same(v: View<f64>, m: Model) -> bool fails { Error } {
     if v.shape() != m.dims { return false }
     let own = v.to_array()?
     if own.shape() != m.dims || own.values() != m.items { return false }
@@ -167,7 +190,7 @@ test "exhaustive: single view steps on every shape up to 3x3x3" {
         let (a, m) = start(dims)?
         let v = a.view()
         assert same(v, m)?
-        for s in steps(dims, all) {
+        for s in steps(dims, all, true) {
             tried = tried + 1
             let want = m.apply(s)
             let got = try apply(v, s)
@@ -179,7 +202,7 @@ test "exhaustive: single view steps on every shape up to 3x3x3" {
             }
         }
     }
-    assert tried == 27756
+    assert tried == 229812
 }
 
 test "exhaustive: pairs of view steps on every shape up to 2x2x2" {
@@ -188,10 +211,10 @@ test "exhaustive: pairs of view steps on every shape up to 2x2x2" {
     for dims in all {
         let (a, m) = start(dims)?
         let v = a.view()
-        for s in steps(dims, all) {
+        for s in steps(dims, all, false) {
             let .Some(w) = m.apply(s) else { continue }
             let g = apply(v, s)?
-            for s2 in steps(w.dims, all) {
+            for s2 in steps(w.dims, all, false) {
                 tried = tried + 1
                 let want = w.apply(s2)
                 let got = try apply(g, s2)
@@ -204,7 +227,7 @@ test "exhaustive: pairs of view steps on every shape up to 2x2x2" {
             }
         }
     }
-    assert tried == 389335
+    assert tried == 1939923
 }
 
 test "exhaustive: get and set accept exactly the valid indices" {
@@ -266,13 +289,13 @@ test "exhaustive: folding every axis of every single-step view" {
     for dims in all {
         let (a, m) = start(dims)?
         let v = a.view()
-        for s in steps(dims, all) {
+        for s in steps(dims, all, false) {
             let .Some(w) = m.apply(s) else { continue }
             let g = apply(v, s)?
             for axis in 0..w.dims.len() + 1 {
                 tried = tried + 1
                 // `acc * 2 + x` gives a different answer if the order is wrong.
-                let got = try g.fold_axis(axis, 1.0) { acc, x => acc * 2.0 + x }
+                let got = try g.fold_axis(axis.to_i64(), 1.0f64) { acc, x => acc * 2.0 + x }
                 if axis == w.dims.len() { assert got.is_err(); continue }
                 let rest = [w.dims[i] for i in 0..w.dims.len() if i != axis]
                 let want: Vec<f64> = []
@@ -291,9 +314,9 @@ test "exhaustive: folding every axis of every single-step view" {
                 }
                 let ok = if got is .Ok(f) { f.shape() == rest && f.values() == want } else { false }
                 assert ok
-                assert g.to_array()?.sum_axis(axis)?.values() == sums
+                assert g.to_array()?.sum_axis(axis.to_i64() - w.dims.len().to_i64())?.values() == sums
             }
         }
     }
-    assert tried == 19162
+    assert tried == 63292
 }

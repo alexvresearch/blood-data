@@ -1,0 +1,23 @@
+namespace conform
+
+test "every recorded NumPy result is reproduced" {
+    provide { std.sys.Host } {
+        let same: u64 = 0
+        for line in std.text.split(std.sys.Fs.read_text("conformance/numpy_cases.txt")?, "\n") {
+            if line.is_empty() { continue }
+            if check(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
+            same = same + 1
+        }
+        assert same == 15810
+    }
+}
+
+test "wrong answers are noticed" {
+    assert check("add\tf64\t\t2:1.0 2.0;2:3.0 4.0\t2:4.0 6.0\t0.0\t0.0")? == Verdict.Same
+    assert check("add\tf64\t\t2:1.0 2.0;2:3.0 4.0\t2:4.0 6.000000000000001\t0.0\t0.0")? == Verdict.Different
+    assert check("add\tf64\t\t2:1.0 2.0;2:3.0 4.0\t2x1:4.0 6.0\t0.0\t0.0")? == Verdict.Different
+    assert check("add\tf64\t\t2:1.0 2.0;2:3.0 4.0\t!\t0.0\t0.0")? == Verdict.Different
+    assert check("add\tf64\t\t1:-0.0;1:-0.0\t1:0.0\t0.0\t0.0")? == Verdict.Different
+    assert check("add\tf64\t\t2:1.0 2.0;3:3.0 4.0 5.0\t!\t0.0\t0.0")? == Verdict.Same
+    assert check("nothing\tf64\t\t1:1.0\t!\t0.0\t0.0")? == Verdict.Unknown
+}

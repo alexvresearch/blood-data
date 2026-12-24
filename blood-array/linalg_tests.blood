@@ -1,0 +1,109 @@
+/// Decompositions are checked by putting them back together, since signs and the order within
+/// repeated values are free. Their unique parts are compared with NumPy in `conform`.
+namespace nd
+
+fn random(rows: u64, cols: u64, seed: u64) -> Array<f64> fails { Error } {
+    let r = std.rand.seeded(seed)
+    from_vec([r.normal() for _ in 0..rows * cols], [rows, cols])?
+}
+/// A matrix of rank `rank` at most.
+fn thin(rows: u64, cols: u64, rank: u64, seed: u64) -> Array<f64> fails { Error } {
+    random(rows, rank, seed)?.dot(random(rank, cols, seed + 100)?)?
+}
+fn t(a: Array<f64>) -> Array<f64> fails { Error } { a.view().transpose().to_array()? }
+fn near(a: Array<f64>, b: Array<f64>, tol: f64) -> bool fails { Error } {
+    if a.shape() != b.shape() { return false }
+    a.size() == 0 || a.sub(b)?.absolute()?.max()? <= tol
+}
+fn orthonormal(q: Array<f64>) -> bool fails { Error } { near(t(q)?.dot(q)?, eye(q.shape()[1])?, 1e-13)? }
+
+fn svd_holds(a: Array<f64>) -> bool fails { Error } {
+    let d = svd(a)?
+    let k = d.s.size()
+    for i in 0..k {
+        if d.s.values()[i] < 0.0 { return false }
+        if i > 0 && d.s.values()[i] > d.s.values()[i - 1] { return false }
+    }
+    let back = d.u.mul(d.s)?.dot(d.vt)?
+    near(back, a, 1e-13 * (1.0 + norm(a)))? && orthonormal(d.u)? && orthonormal(t(d.vt)?)?
+}
+
+test "svd rebuilds matrices of every shape and rank" (seed: u64) {
+    for m in 1u64..7 { for n in 1u64..7 {
+        assert svd_holds(random(m, n, seed)?)?
+        for rank in 1u64..3 { assert svd_holds(thin(m, n, rank, seed)?)? }
+        assert svd_holds(zeros([m, n])?)?
+        assert svd_holds(ones([m, n])?)?
+    } }
+    assert svd_holds(random(40, 25, seed)?)?
+    assert svd_holds(thin(30, 30, 7, seed)?)?
+}
+
+test "svd keeps small singular values and extreme scales" {
+    for scale in [1e-140f64, 1e-9, 1.0, 1e9, 1e140] {
+        let a = from_vec<f64>([3.0, 0.0, 4.0, 5.0], [2, 2])?.scale(scale)?
+        let s = svd(a)?.s
+        assert (s.values()[0] / scale - 6.708203932499369).abs() < 1e-14
+        assert (s.values()[1] / scale - 2.23606797749979).abs() < 1e-14
+    }
+}
+
+test "eigh rebuilds symmetric matrices, including repeated values" (seed: u64) {
+    for n in 1u64..9 {
+        for kind in 0u64..3 {
+            let r = random(n, n, seed)?
+            let a = if kind == 0 { r.add(t(r)?)? } else if kind == 1 { ones([n, n])? } else { eye(n)?.scale(2.0)? }
+            let (w, v) = eigh(a)?
+            for i in 1..n { assert w.values()[i - 1] <= w.values()[i] }
+            assert orthonormal(v)?
+            assert near(v.mul(w)?.dot(t(v)?)?, a, 1e-13 * (1.0 + norm(a)))?
+        }
+    }
+}
+
+test "eigh and cholesky read only the lower half" {
+    let a = from_vec<f64>([2.0, 99.0, 1.0, 2.0], [2, 2])?
+    assert near(eigh(a)?.0, from_vec<f64>([1.0, 3.0], [2])?, 1e-15)?
+    assert cholesky(a)?.values()[2] == 1.0 / (2.0f64).sqrt()
+}
+
+test "qr rebuilds matrices of every shape" (seed: u64) {
+    for m in 1u64..7 { for n in 1u64..7 {
+        for a in [random(m, n, seed)?, thin(m, n, 1, seed)?, zeros([m, n])?] {
+            let (q, r) = qr(a)?
+            assert orthonormal(q)? && near(q.dot(r)?, a, 1e-13 * (1.0 + norm(a)))?
+            assert r.view().tril(-1)?.count_nonzero() == 0
+        }
+    } }
+}
+
+test "pinv satisfies the four Penrose equations" (seed: u64) {
+    for m in 1u64..6 { for n in 1u64..6 { for rank in 1u64..4 {
+        let a = thin(m, n, rank, seed)?
+        let p = pinv(a, 1e-10)?
+        let ap = a.dot(p)?
+        let pa = p.dot(a)?
+        let tol = 1e-9 * (1.0 + norm(a)) * (1.0 + norm(p))
+        assert near(ap.dot(a)?, a, tol)? && near(pa.dot(p)?, p, tol * (1.0 + norm(p)))?
+        assert near(ap, t(ap)?, tol)? && near(pa, t(pa)?, tol)?
+    } } }
+}
+
+test "singular and malformed input is refused" {
+    let twin = from_vec<f64>([1.0, 2.0, 2.0, 4.0], [2, 2])?
+    let wide = zeros([2, 3])?
+    let bad = from_vec<f64>([1.0, std.f64.NAN, 0.0, 1.0], [2, 2])?
+    assert (try inv(twin)) is .Err(.Singular)
+    assert (try solve(twin, ones([2])?)) is .Err(.Singular)
+    assert (try cholesky(eye(2)?.scale(-1.0)?)) is .Err(.Singular)
+    assert (try det(wide)) is .Err(.ShapeMismatch { .. })
+    assert (try solve(eye(2)?, ones([3])?)) is .Err(.ShapeMismatch { .. })
+    for r in [(try svd(bad)).is_err(), (try eigh(bad)).is_err(), (try qr(bad)).is_err(), (try inv(bad)).is_err()] { assert r }
+}
+
+test "empty matrices" {
+    let none = zeros([0, 0])?
+    assert det(none)? == 1.0 && inv(none)?.size() == 0
+    assert svd(none)?.s.size() == 0 && eigh(none)?.0.size() == 0 && matrix_rank(none)? == 0
+    assert qr(zeros([3, 0])?)?.0.shape() == [3u64, 0]
+}

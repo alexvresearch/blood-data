@@ -9,8 +9,8 @@ fn near(a: [f64], b: [f64], tol: f64 = 1e-9) -> bool {
     true
 }
 
-fn points() -> nd.Array fails { nd.Error } {
-    nd.from_vec([1.0, 2.0, 2.0, 1.0, 3.0, 5.0, 4.0, 3.0, 5.0, 8.0, 6.0, 2.0], [6, 2])?
+fn points() -> nd.Array<f64> fails { nd.Error } {
+    nd.from_vec<f64>([1.0, 2.0, 2.0, 1.0, 3.0, 5.0, 4.0, 3.0, 5.0, 8.0, 6.0, 2.0], [6, 2])?
 }
 
 test "least squares and ridge match the normal equations" {
@@ -40,9 +40,9 @@ test "pca matches the closed form" {
 
 test "dependent and constant columns are refused, and ridge handles them" {
     let y: Vec<f64> = [1.0, 2.0, 3.0, 5.0]
-    let twins = nd.from_vec([1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 5.0, 10.0], [4, 2])?
+    let twins = nd.from_vec<f64>([1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 5.0, 10.0], [4, 2])?
     assert (try fit_linear(twins, y)) is .Err(.Singular)
-    let constant = nd.from_vec([1.0, 0.1, 2.0, 0.1, 3.0, 0.1, 5.0, 0.1], [4, 2])?
+    let constant = nd.from_vec<f64>([1.0, 0.1, 2.0, 0.1, 3.0, 0.1, 5.0, 0.1], [4, 2])?
     assert (try fit_linear(constant, y)) is .Err(.Singular)
     let r = fit_ridge(twins, y, 0.1)?
     assert near([r.coef[1]], [2.0 * r.coef[0]])
@@ -50,7 +50,7 @@ test "dependent and constant columns are refused, and ridge handles them" {
 
 test "column units do not affect whether a fit works" {
     let y: Vec<f64> = [1.0, 2.0, 2.0, 5.0]
-    let x = nd.from_vec([1.0, 3e-9, 2.0, 1e-9, 3.0, 4e-9, 5.0, 2e-9], [4, 2])?
+    let x = nd.from_vec<f64>([1.0, 3e-9, 2.0, 1e-9, 3.0, 4e-9, 5.0, 2e-9], [4, 2])?
     let m = fit_linear(x, y)?
     assert m.predict(x)?.len() == 4
 }
@@ -67,14 +67,14 @@ test "random planted lines are recovered" (seed: u64) {
 }
 
 test "separable classes still converge" {
-    let x = nd.from_vec([-1000.0, -1.0, 1.0, 1000.0], [4, 1])?
+    let x = nd.from_vec<f64>([-1000.0, -1.0, 1.0, 1000.0], [4, 1])?
     let labels: Vec<bool> = [false, false, true, true]
     assert fit_logistic(x, labels, 0.001)?.predict(x)? == labels
 }
 
 test "pca components are orthonormal and rebuild the data" (seed: u64) {
     let rng = std.rand.seeded(seed)
-    let x = nd.from_vec([rng.normal() for _ in 0u64..60], [12, 5])?
+    let x = nd.from_vec<f64>([rng.normal() for _ in 0u64..60], [12, 5])?
     let p = fit_pca(x, 5)?
     provide { blas.Ref } {
         let gram = p.components.matmul(p.components.view().transpose().to_array()?)?
@@ -86,14 +86,14 @@ test "pca components are orthonormal and rebuild the data" (seed: u64) {
 }
 
 test "scaler gives mean 0 and deviation 1, leaving constants alone" {
-    let x = nd.from_vec([1.0, 0.1, 3.0, 0.1, 5.0, 0.1], [3, 2])?
+    let x = nd.from_vec<f64>([1.0, 0.1, 3.0, 0.1, 5.0, 0.1], [3, 2])?
     let z = fit_scaler(x)?.transform(x)?
     assert near(z.values(), [-1.224744871391589, 0.0, 0.0, 0.0, 1.224744871391589, 0.0])
 }
 
 test "knn votes and breaks ties" {
-    let x = nd.from_vec([0.0, 1.0, 10.0, 11.0], [4, 1])?
-    let q = nd.from_vec([0.4, 10.6, 5.5], [3, 1])?
+    let x = nd.from_vec<f64>([0.0, 1.0, 10.0, 11.0], [4, 1])?
+    let q = nd.from_vec<f64>([0.4, 10.6, 5.5], [3, 1])?
     assert fit_knn(x, [7, 7, 3, 3], 2)?.predict(q)? == [7u64, 3, 3]
     assert fit_knn(x, [7, 7, 3, 3], 1)?.predict(q)? == [7u64, 3, 7]
 }
@@ -113,7 +113,7 @@ test "metrics and bad input" {
     assert mean_squared_error([1.0, 2.0], [1.0, 4.0])? == 2.0
     assert r2_score([1.0, 2.0, 3.0], [2.0, 2.0, 2.0])? == 0.0
     assert accuracy<u64>([1, 2, 3, 4], [1, 2, 0, 4])? == 0.75
-    let nan = nd.from_vec([1.0, std.f64.NAN], [2, 1])?
+    let nan = nd.from_vec<f64>([1.0, std.f64.NAN], [2, 1])?
     assert (try fit_linear(nan, [1.0, 2.0])) is .Err(.NotFinite)
     assert (try fit_linear(points()?, [1.0])) is .Err(.BadLength { .. })
     assert (try fit_logistic(points()?, [true, true, true, true, true, true])) is .Err(.BadOption { .. })

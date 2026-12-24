@@ -1,8 +1,8 @@
 namespace tensor
 
-fn random(mut rng: std.rand.Rng, shape: [u64], lo: f64, hi: f64) -> nd.Array fails { nd.Error } {
+fn random(mut rng: std.rand.Rng, shape: [u64], lo: f64, hi: f64) -> nd.Array<f64> fails { nd.Error } {
     let n = nd.count(shape)?
-    nd.from_vec([rng.range_f64(lo, hi) for _ in 0..n], shape)?
+    nd.from_vec<f64>([rng.range_f64(lo, hi) for _ in 0..n], shape)?
 }
 
 /// Runs case `which` on `x` and `y`, ending in a scalar that weights elements unequally.
@@ -29,7 +29,7 @@ fn run_case(mut t: Tape, which: u64, x: Var, y: Var) -> Var
     t.sum(weighted)?
 }
 
-fn loss_at(which: u64, x: nd.Array, y: nd.Array) -> f64
+fn loss_at(which: u64, x: nd.Array<f64>, y: nd.Array<f64>) -> f64
     needs { blas.Blas } fails { Error, nd.Error, blas.Error }
 {
     let t = Tape.new()
@@ -39,7 +39,7 @@ fn loss_at(which: u64, x: nd.Array, y: nd.Array) -> f64
     t.value(l).sum()
 }
 
-fn check_slope(which: u64, x: nd.Array, y: nd.Array, on_x: bool, got: Option<nd.Array>)
+fn check_slope(which: u64, x: nd.Array<f64>, y: nd.Array<f64>, on_x: bool, got: Option<nd.Array<f64>>)
     needs { blas.Blas } fails { Error, nd.Error, blas.Error }
 {
     let base = if on_x { x.clone() } else { y.clone() }
@@ -82,7 +82,7 @@ test "gradients match finite differences for every operation" (seed: u64) {
 test "a value used twice adds up its gradients" {
     provide { blas.Ref } {
         let t = Tape.new()
-        let x = t.leaf(nd.full([], 3.0)?)
+        let x = t.leaf(nd.full<f64>([], 3.0)?)
         let unused = t.leaf(nd.full([], 1.0)?)
         let sq = t.mul(x, x)?
         let y = t.add(sq, x)?
@@ -96,18 +96,18 @@ test "a value used twice adds up its gradients" {
 
 test "cross entropy survives huge logits" {
     let t = Tape.new()
-    let x = t.leaf(nd.from_vec([1000.0, 0.0, 0.0, 1000.0], [2, 2])?)
+    let x = t.leaf(nd.from_vec<f64>([1000.0, 0.0, 0.0, 1000.0], [2, 2])?)
     let l = t.cross_entropy(x, [0, 0])?
     assert t.value(l).get([])? == 500.0
 }
 
 test "first Adam step moves by the learning rate" {
     provide { blas.Ref } {
-        let params = [nd.from_vec([1.0, 1.0], [2])?]
+        let params = [nd.from_vec<f64>([1.0, 1.0], [2])?]
         let opt = Adam.new(params, 0.1)?
         let t = Tape.new()
         let p = t.leaf(params[0].clone())
-        let w = t.leaf(nd.from_vec([5.0, -0.01], [2])?)
+        let w = t.leaf(nd.from_vec<f64>([5.0, -0.01], [2])?)
         let m = t.mul(p, w)?
         let l = t.sum(m)?
         opt.step(mut params, [p], t.backward(l)?)?
@@ -118,7 +118,7 @@ test "first Adam step moves by the learning rate" {
 
 test "a small network learns xor" {
     provide { blas.Ref } {
-        let x = nd.from_vec([0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], [4, 2])?
+        let x = nd.from_vec<f64>([0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], [4, 2])?
         let labels: Vec<u64> = [0, 1, 1, 0]
         let rng = std.rand.seeded(1)
         let params = [
@@ -150,7 +150,7 @@ test "a small network learns xor" {
 
 test "gradient descent finds the minimum of a square" {
     provide { blas.Ref } {
-        let params = [nd.full([], 0.0)?]
+        let params = [nd.full<f64>([], 0.0)?]
         for _ in 0u64..100 {
             let t = Tape.new()
             let p = t.leaf(params[0].clone())

@@ -1,0 +1,57 @@
+/// Rules that NumPy only warns about, or where this package differs on purpose.
+namespace nd
+
+test "averages of nothing" {
+    let none = zeros([0])?
+    assert (try none.mean()) is .Err(.Empty)
+    for x in [none.var(), none.std(), none.median(), none.nanmean()] { assert x != x }
+    assert none.nansum() == 0.0 && none.prod() == 1.0
+    assert (try none.argmax()) is .Err(.Empty)
+    assert (try zeros([2, 0])?.argmin_axis(1)) is .Err(.Empty)
+    assert zeros([0, 2])?.max_axis(1)?.size() == 0
+}
+
+test "take always checks its positions" {
+    let v = zeros([0, 3])?
+    assert (try v.view().take([5], 1)) is .Err(.OutOfBounds { .. })
+    assert v.view().take([2, -3], 1)?.shape() == [0u64, 2]
+}
+
+test "integers keep their exact values" {
+    let big: i64 = 9_007_199_254_740_993
+    let a = from_vec<i64>([big, 1, big - 1], [3])?
+    assert a.max()? == big && a.sum() == 2 * big && a.sort()?.values() == [1i64, big - 1, big]
+    assert a.unique()?.size() == 3 && a.argmax()? == 0
+    assert from_vec<i64>([i64.MAX], [1])?.shift(1)?.values() == [i64.MIN]
+}
+
+test "every slice position is accepted, even the extremes" {
+    let a = arange(5)
+    let v = a.view()
+    let ends: Vec<Option<i64>> = [.None, .Some(i64.MIN), .Some(-1), .Some(0), .Some(2), .Some(i64.MAX)]
+    for start in ends { for stop in ends { for step in [i64.MIN, -2, -1, 1, 2, i64.MAX] {
+        let got = v.slice_with(0, Slice { start, stop, step })?.to_array()?
+        for i in 1..got.size() { assert (got.values()[i] > got.values()[i - 1]) == (step > 0) }
+    } } }
+    assert v.slice_with(0, Slice { step: -1 })?.to_array()?.values() == [4.0f64, 3.0, 2.0, 1.0, 0.0]
+    assert v.slice_with(0, Slice { start: .Some(i64.MAX), step: i64.MIN })?.to_array()?.values() == [4.0f64]
+}
+
+test "f32 products run through BLAS" {
+    provide { blas.Ref } {
+        let a: Array<f32> = arange(6).reshape([2, 3])?.astype()
+        let p = a.view().matmul_f32(a.view().transpose())?
+        assert p.values() == [5.0f32, 14.0, 14.0, 50.0]
+    }
+}
+
+test "user closures may capture" {
+    let a = arange(4)
+    let k = 3.0
+    let table = arange(4)
+    assert a.view().map { x => x * k }?.values()[1] == 3.0
+    assert a.view().zip(a.view()) { x, y => x * k + y }?.values()[1] == 4.0
+    assert a.view().fold_axis(0, 0.0f64) { x, y => x + y * k }?.values()[0] == 18.0
+    assert a.view().map { x => table.values()[x.to_u64()] + k }?.values()[3] == 6.0
+    assert a.map { x => x + k }?.values()[0] == 3.0
+}

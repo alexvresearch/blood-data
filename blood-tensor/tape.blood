@@ -32,24 +32,24 @@ priv enum Op {
     CrossEntropy { a: u64, labels: Vec<u64> },
 }
 
-priv struct Node { value: nd.Array, op: Op }
+priv struct Node { value: nd.Array<f64>, op: Op }
 
 pub struct Tape { priv nodes: Vec<Node> }
 
 /// Gradients of one loss with respect to every value on its tape.
-pub struct Grads { priv by_id: Vec<Option<nd.Array>> }
+pub struct Grads { priv by_id: Vec<Option<nd.Array<f64>>> }
 
 pub fn Tape.new() -> Tape { Tape { nodes: [] } }
 
-priv fn Tape.push(mut t: Tape, move value: nd.Array, move op: Op) -> Var {
+priv fn Tape.push(mut t: Tape, move value: nd.Array<f64>, move op: Op) -> Var {
     t.nodes.push(Node { value: move value, op: move op })
     Var { id: t.nodes.len() - 1 }
 }
 
 /// Records an input or parameter.
-pub fn Tape.leaf(mut t: Tape, move value: nd.Array) -> Var { t.push(move value, .Leaf) }
+pub fn Tape.leaf(mut t: Tape, move value: nd.Array<f64>) -> Var { t.push(move value, .Leaf) }
 
-pub fn Tape.value(t: Tape, v: Var) -> view nd.Array from { t } { t.nodes[v.id].value }
+pub fn Tape.value(t: Tape, v: Var) -> view nd.Array<f64> from { t } { t.nodes[v.id].value }
 
 // --- Recorded operations. Binary ones broadcast like `nd`. ---
 
@@ -85,7 +85,7 @@ pub fn Tape.scale(mut t: Tape, a: Var, k: f64) -> Var fails { nd.Error } {
 
 /// `max(x, 0)`; the slope at exactly 0 is taken as 0.
 pub fn Tape.relu(mut t: Tape, a: Var) -> Var fails { nd.Error } {
-    let out = t.nodes[a.id].value.view().map { x => if x <= 0.0 { 0.0 } else { x } }?
+    let out = t.nodes[a.id].value.maximum(nd.full<f64>([], 0.0)?)?
     t.push(move out, .Relu { a: a.id })
 }
 
@@ -142,19 +142,19 @@ pub fn Tape.cross_entropy(mut t: Tape, logits: Var, labels: [u64]) -> Var fails 
 // --- Backward pass ---
 
 /// Sums `g` over the axes that broadcasting added or stretched, back to `shape`.
-priv fn unbroadcast(move g: nd.Array, shape: [u64]) -> nd.Array fails { nd.Error } {
+priv fn unbroadcast(move g: nd.Array<f64>, shape: [u64]) -> nd.Array<f64> fails { nd.Error } {
     while g.ndim() > shape.len() { g = g.sum_axis(0)? }
     for i in 0..shape.len() {
         if shape[i] == 1 && g.shape()[i] != 1 {
             let kept = g.shape().to_vec()
             kept[i] = 1
-            g = g.sum_axis(i)?.reshape(kept)?
+            g = g.sum_axis(i.to_i64())?.reshape(kept)?
         }
     }
     move g
 }
 
-priv fn accumulate(mut by_id: Vec<Option<nd.Array>>, id: u64, move g: nd.Array, shape: [u64]) fails { nd.Error } {
+priv fn accumulate(mut by_id: Vec<Option<nd.Array<f64>>>, id: u64, move g: nd.Array<f64>, shape: [u64]) fails { nd.Error } {
     let part = unbroadcast(move g, shape)?
     let next = if by_id[id] is .Some(old) { old.add(part)? } else { move part }
     by_id[id] = .Some(move next)
@@ -163,7 +163,7 @@ priv fn accumulate(mut by_id: Vec<Option<nd.Array>>, id: u64, move g: nd.Array, 
 pub fn Tape.backward(t: Tape, loss: Var) -> Grads needs { blas.Blas } fails { Error, nd.Error, blas.Error } {
     let root = t.nodes[loss.id].value
     if root.size() != 1 { fail Error.NotScalar { size: root.size() } }
-    let by_id: Vec<Option<nd.Array>> = [.None for _ in 0..t.nodes.len()]
+    let by_id: Vec<Option<nd.Array<f64>>> = [.None for _ in 0..t.nodes.len()]
     by_id[loss.id] = .Some(nd.ones(root.shape())?)
     for back in 0..loss.id + 1 {
         let id = loss.id - back
@@ -199,8 +199,10 @@ pub fn Tape.backward(t: Tape, loss: Var) -> Grads needs { blas.Blas } fails { Er
             }
             .Scale { a, k } => accumulate(mut by_id, a, g.scale(k)?, out.shape())?,
             .Relu { a } => {
-                let d = out.view().map { y => if y > 0.0 { 1.0 } else { 0.0 } }?
-                accumulate(mut by_id, a, g.mul(d)?, out.shape())?
+                let kept = g.values().to_vec()
+                let y = out.values()[0..kept.len()]
+                for j in 0..kept.len() { kept[j] = if y[j] > 0.0 { kept[j] } else { kept[j] * 0.0 } }
+                accumulate(mut by_id, a, nd.from_vec(move kept, out.shape())?, out.shape())?
             }
             .Tanh { a } => {
                 let d = out.view().map { y => 1.0 - y * y }?
@@ -222,7 +224,7 @@ pub fn Tape.backward(t: Tape, loss: Var) -> Grads needs { blas.Blas } fails { Er
 }
 
 /// `(softmax(x) - one_hot(labels)) * g / rows`.
-priv fn cross_entropy_slope(x: nd.Array, labels: [u64], g: f64) -> nd.Array fails { nd.Error } {
+priv fn cross_entropy_slope(x: nd.Array<f64>, labels: [u64], g: f64) -> nd.Array<f64> fails { nd.Error } {
     let k = x.shape()[1]
     let v = x.values()
     let weight = g / labels.len().to_f64()
@@ -241,4 +243,4 @@ priv fn cross_entropy_slope(x: nd.Array, labels: [u64], g: f64) -> nd.Array fail
 }
 
 /// The gradient for `v`, or `None` if the loss does not depend on it.
-pub fn Grads.get(g: Grads, v: Var) -> Option<nd.Array> { g.by_id.get_cloned(v.id) ?? .None }
+pub fn Grads.get(g: Grads, v: Var) -> Option<nd.Array<f64>> { g.by_id.get_cloned(v.id) ?? .None }

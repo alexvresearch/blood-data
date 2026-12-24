@@ -1,4 +1,4 @@
-/// `learn`: small, deterministic machine-learning models over `nd.Array`.
+/// `learn`: small, deterministic machine-learning models over `nd.Array<f64>`.
 Package {
     name: "learn"
     version: "0.1.0"

@@ -1,0 +1,206 @@
+/// Elementwise functions, named as in NumPy.
+namespace nd
+
+pub fn View.sqrt<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.sqrt()) }? }
+pub fn Array.sqrt<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().sqrt()? }
+pub fn View.cbrt<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.cbrt()) }? }
+pub fn Array.cbrt<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().cbrt()? }
+pub fn View.exp<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.exp()) }? }
+pub fn Array.exp<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().exp()? }
+pub fn View.exp2<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.exp2()) }? }
+pub fn Array.exp2<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().exp2()? }
+pub fn View.expm1<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.expm1()) }? }
+pub fn Array.expm1<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().expm1()? }
+pub fn View.log<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.ln()) }? }
+pub fn Array.log<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().log()? }
+pub fn View.log2<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.log2()) }? }
+pub fn Array.log2<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().log2()? }
+pub fn View.log10<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.log10()) }? }
+pub fn Array.log10<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().log10()? }
+pub fn View.log1p<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.log1p()) }? }
+pub fn Array.log1p<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().log1p()? }
+pub fn View.sin<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.sin()) }? }
+pub fn Array.sin<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().sin()? }
+pub fn View.cos<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.cos()) }? }
+pub fn Array.cos<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().cos()? }
+pub fn View.tan<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.tan()) }? }
+pub fn Array.tan<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().tan()? }
+pub fn View.arcsin<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.asin()) }? }
+pub fn Array.arcsin<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().arcsin()? }
+pub fn View.arccos<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.acos()) }? }
+pub fn Array.arccos<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().arccos()? }
+pub fn View.arctan<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.atan()) }? }
+pub fn Array.arctan<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().arctan()? }
+pub fn View.sinh<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.sinh()) }? }
+pub fn Array.sinh<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().sinh()? }
+pub fn View.cosh<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.cosh()) }? }
+pub fn Array.cosh<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().cosh()? }
+pub fn View.tanh<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.tanh()) }? }
+pub fn Array.tanh<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().tanh()? }
+pub fn View.arcsinh<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(arcsinh_of(x)) }? }
+pub fn Array.arcsinh<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().arcsinh()? }
+pub fn View.arccosh<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>((x + (x - 1.0).sqrt() * (x + 1.0).sqrt()).ln()) }? }
+pub fn Array.arccosh<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().arccosh()? }
+pub fn View.arctanh<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(0.5 * (2.0 * x / (1.0 - x)).log1p()) }? }
+pub fn Array.arctanh<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().arctanh()? }
+pub fn View.floor<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.floor()) }? }
+pub fn Array.floor<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().floor()? }
+pub fn View.ceil<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.ceil()) }? }
+pub fn Array.ceil<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().ceil()? }
+pub fn View.trunc<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.trunc()) }? }
+pub fn Array.trunc<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().trunc()? }
+pub fn View.rint<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x.round_ties_even()) }? }
+pub fn Array.rint<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().rint()? }
+pub fn View.reciprocal<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(1.0 / x) }? }
+pub fn Array.reciprocal<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().reciprocal()? }
+pub fn View.degrees<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x * (180.0 / std.f64.PI)) }? }
+pub fn Array.degrees<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().degrees()? }
+pub fn View.radians<T: Elem + Num + Real + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { t => let x = t.to_float(); Elem.of_float<T>(x * (std.f64.PI / 180.0)) }? }
+pub fn Array.radians<T: Elem + Num + Real + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().radians()? }
+
+priv fn arcsinh_of(x: f64) -> f64 {
+    let a = x.abs()
+    let r = if a > 1e150 { a.ln() + (2.0f64).ln() } else { (a + a * a / (1.0 + (a * a + 1.0).sqrt())).log1p() }
+    r.copysign(x)
+}
+
+/// Rounds to `decimals` places, with halves going to the even digit.
+pub fn View.round<T: Elem + Num + Real + std.Copy>(v: View<T>, decimals: u64 = 0) -> Array<T> from {} fails { Error } {
+    let k = (10.0f64).pow(decimals.to_f64())
+    v.map { t => Elem.of_float<T>((t.to_float() * k).round_ties_even() / k) }?
+}
+pub fn View.negative<T: Elem + Num + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { x => x.times(Elem.zero<T>().minus(Elem.one<T>())) }? }
+pub fn Array.negative<T: Elem + Num + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().negative()? }
+pub fn View.absolute<T: Elem + Num + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { x => if x.before(Elem.zero<T>()) { Elem.zero<T>().minus(x) } else { x.plus(Elem.zero<T>()) } }? }
+pub fn Array.absolute<T: Elem + Num + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().absolute()? }
+pub fn View.square<T: Elem + Num + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { x => x.times(x) }? }
+pub fn Array.square<T: Elem + Num + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().square()? }
+pub fn View.sign<T: Elem + Num + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } { v.map { x => if x.is_nan() { x.plus(x) } else if x.before(Elem.zero<T>()) { Elem.zero<T>().minus(Elem.one<T>()) } else if Elem.zero<T>().before(x) { Elem.one<T>() } else { Elem.zero<T>() } }? }
+pub fn Array.sign<T: Elem + Num + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { a.view().sign()? }
+
+// --- Arithmetic between two arrays, with broadcasting ---
+
+pub fn View.add<T: Elem + Num + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { combine(a, b, .Plus)? }
+pub fn Array.add<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().add(b.view())? }
+pub fn View.sub<T: Elem + Num + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { combine(a, b, .Minus)? }
+pub fn Array.sub<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().sub(b.view())? }
+pub fn View.mul<T: Elem + Num + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { combine(a, b, .Times)? }
+pub fn Array.mul<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().mul(b.view())? }
+pub fn View.div<T: Elem + Num + Real + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { combine(a, b, .Over)? }
+pub fn Array.div<T: Elem + Num + Real + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().div(b.view())? }
+pub fn View.maximum<T: Elem + Num + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { combine(a, b, .Larger)? }
+pub fn Array.maximum<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().maximum(b.view())? }
+pub fn View.minimum<T: Elem + Num + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { combine(a, b, .Smaller)? }
+pub fn Array.minimum<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().minimum(b.view())? }
+pub fn View.power<T: Elem + Num + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { a.zip(b) { x, y => power_of<T>(x, y) }? }
+pub fn Array.power<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().power(b.view())? }
+pub fn View.floor_divide<T: Elem + Num + Real + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { a.zip(b) { x, y => floor_div<T>(x, y) }? }
+pub fn Array.floor_divide<T: Elem + Num + Real + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().floor_divide(b.view())? }
+pub fn View.remainder<T: Elem + Num + Real + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { a.zip(b) { x, y => Elem.of_float<T>(floor_mod(x.to_float(), y.to_float())) }? }
+pub fn Array.remainder<T: Elem + Num + Real + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().remainder(b.view())? }
+pub fn View.hypot<T: Elem + Num + Real + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { a.zip(b) { x, y => Elem.of_float<T>(x.to_float().hypot(y.to_float())) }? }
+pub fn Array.hypot<T: Elem + Num + Real + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().hypot(b.view())? }
+pub fn View.arctan2<T: Elem + Num + Real + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } { a.zip(b) { x, y => Elem.of_float<T>(x.to_float().atan2(y.to_float())) }? }
+pub fn Array.arctan2<T: Elem + Num + Real + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().arctan2(b.view())? }
+
+priv fn Array.merge_scalar<T: Elem + Num + std.Copy>(a: Array<T>, k: T, op: Op) -> Array<T> from {} {
+    let out: Array<T> = a.zeros_like()
+    let by: Vec<T> = Vec.filled(std.num.min(a.data.len(), 1024), Elem.zero<T>())
+    for i in 0..by.len() { by[i] = k.own() }
+    let done: u64 = 0
+    while done < a.data.len() {
+        let end = std.num.min(done + 1024, a.data.len())
+        combine_run(op, a.data[done..end], by, mut out.data.slice_mut(done, end))
+        done = end
+    }
+    move out
+}
+/// Multiplies every element by `k`.
+pub fn Array.scale<T: Elem + Num + std.Copy>(a: Array<T>, k: T) -> Array<T> from {} fails { Error } { a.merge_scalar(k, .Times) }
+/// Adds `k` to every element.
+pub fn Array.shift<T: Elem + Num + std.Copy>(a: Array<T>, k: T) -> Array<T> from {} fails { Error } { a.merge_scalar(k, .Plus) }
+
+priv fn power_of<T: Elem + Num + std.Copy>(x: T, y: T) -> T from {} { Elem.of_float<T>(x.to_float().pow(y.to_float())) }
+
+/// Integer power by repeated squaring, wrapping on overflow. Exponents must not be negative.
+pub fn Array.int_power(a: Array<i64>, n: u64) -> Array<i64> from {} fails { Error } {
+    let out: Array<i64> = a.ones_like()
+    let base = a.clone()
+    let left = n
+    while left > 0 {
+        if left % 2 == 1 { out = out.mul(base)? }
+        left = left / 2
+        if left > 0 { base = base.mul(base)? }
+    }
+    move out
+}
+
+priv fn floor_mod(a: f64, b: f64) -> f64 {
+    let r = a % b
+    if r == 0.0 { return (0.0f64).copysign(b) }
+    if (r < 0.0) != (b < 0.0) { r + b } else { r }
+}
+
+/// Follows NumPy step by step, in the element type, so that rounding agrees.
+priv fn floor_div<T: Elem + Num + Real + std.Copy>(a: T, b: T) -> T from {} {
+    if b.same(Elem.zero<T>()) { return a.over(b) }
+    let r = Elem.of_float<T>(a.to_float() % b.to_float())
+    let q = a.minus(r).over(b)
+    if !r.same(Elem.zero<T>()) && (b.to_float() < 0.0) != (r.to_float() < 0.0) { q = q.minus(Elem.one<T>()) }
+    if q.same(Elem.zero<T>()) { return Elem.of_float<T>((0.0f64).copysign(a.over(b).to_float())) }
+    let f = Elem.of_float<T>(q.to_float().floor())
+    if q.minus(f).to_float() > 0.5 { f.plus(Elem.one<T>()) } else { f }
+}
+
+/// Limits every element to `lo..=hi`; NaN stays NaN.
+pub fn View.clip<T: Elem + Num + std.Copy>(v: View<T>, lo: T, hi: T) -> Array<T> from {} fails { Error } {
+    v.map { x => (if x.before(lo) { lo } else if hi.before(x) && !x.is_nan() { hi } else { x }).own() }?
+}
+pub fn Array.clip<T: Elem + Num + std.Copy>(a: Array<T>, lo: T, hi: T) -> Array<T> from {} fails { Error } { a.view().clip(lo, hi)? }
+
+// --- Comparisons. NaN is unequal to everything and never less or greater. ---
+
+pub fn View.equal<T: Elem + std.Copy>(a: View<T>, b: View<T>) -> Array<bool> from {} fails { Error } { a.zip(b) { x, y => x.same(y) }? }
+pub fn Array.equal<T: Elem + std.Copy>(a: Array<T>, b: Array<T>) -> Array<bool> from {} fails { Error } { a.view().equal(b.view())? }
+pub fn View.not_equal<T: Elem + std.Copy>(a: View<T>, b: View<T>) -> Array<bool> from {} fails { Error } { a.zip(b) { x, y => !x.same(y) }? }
+pub fn Array.not_equal<T: Elem + std.Copy>(a: Array<T>, b: Array<T>) -> Array<bool> from {} fails { Error } { a.view().not_equal(b.view())? }
+pub fn View.less<T: Elem + std.Copy>(a: View<T>, b: View<T>) -> Array<bool> from {} fails { Error } { a.zip(b) { x, y => x.before(y) && !y.is_nan() }? }
+pub fn Array.less<T: Elem + std.Copy>(a: Array<T>, b: Array<T>) -> Array<bool> from {} fails { Error } { a.view().less(b.view())? }
+pub fn View.greater<T: Elem + std.Copy>(a: View<T>, b: View<T>) -> Array<bool> from {} fails { Error } { a.zip(b) { x, y => y.before(x) && !x.is_nan() }? }
+pub fn Array.greater<T: Elem + std.Copy>(a: Array<T>, b: Array<T>) -> Array<bool> from {} fails { Error } { a.view().greater(b.view())? }
+pub fn View.less_equal<T: Elem + std.Copy>(a: View<T>, b: View<T>) -> Array<bool> from {} fails { Error } { a.zip(b) { x, y => x.same(y) || x.before(y) && !y.is_nan() }? }
+pub fn Array.less_equal<T: Elem + std.Copy>(a: Array<T>, b: Array<T>) -> Array<bool> from {} fails { Error } { a.view().less_equal(b.view())? }
+pub fn View.greater_equal<T: Elem + std.Copy>(a: View<T>, b: View<T>) -> Array<bool> from {} fails { Error } { a.zip(b) { x, y => x.same(y) || y.before(x) && !x.is_nan() }? }
+pub fn Array.greater_equal<T: Elem + std.Copy>(a: Array<T>, b: Array<T>) -> Array<bool> from {} fails { Error } { a.view().greater_equal(b.view())? }
+pub fn Array.logical_and(a: Array<bool>, b: Array<bool>) -> Array<bool> from {} fails { Error } { a.view().zip(b.view()) { (x: bool, y: bool) -> bool => x && y }? }
+pub fn Array.logical_or(a: Array<bool>, b: Array<bool>) -> Array<bool> from {} fails { Error } { a.view().zip(b.view()) { (x: bool, y: bool) -> bool => x || y }? }
+pub fn Array.logical_xor(a: Array<bool>, b: Array<bool>) -> Array<bool> from {} fails { Error } { a.view().zip(b.view()) { (x: bool, y: bool) -> bool => x != y }? }
+pub fn Array.logical_not(a: Array<bool>) -> Array<bool> from {} fails { Error } { a.view().map { (x: bool) -> bool => !x }? }
+pub fn Array.isnan<T: Elem + std.Copy>(a: Array<T>) -> Array<bool> from {} fails { Error } { a.view().map { x => x.is_nan() }? }
+pub fn Array.isfinite<T: Elem + std.Copy>(a: Array<T>) -> Array<bool> from {} fails { Error } { a.view().map { x => x.to_float().is_finite() }? }
+pub fn Array.isinf<T: Elem + std.Copy>(a: Array<T>) -> Array<bool> from {} fails { Error } { a.view().map { x => x.to_float().is_infinite() }? }
+
+/// `np.where`: elements of `a` where `cond` holds and of `b` elsewhere, all broadcast together.
+pub fn where_<T: Elem + std.Copy>(cond: View<bool>, a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } {
+    let shape = broadcast_shape(broadcast_shape(cond.dims, a.dims)?, b.dims)?
+    let c = cond.broadcast_to(shape)?.to_array()?
+    let out = a.broadcast_to(shape)?.to_array()?
+    let other = b.broadcast_to(shape)?.to_array()?
+    for i in 0..out.data.len() { if !c.data[i] { out.data[i] = other.data[i].own() } }
+    move out
+}
+
+/// `|a - b| <= atol + rtol * |b|`, elementwise.
+pub fn Array.isclose<T: Elem + std.Copy>(a: Array<T>, b: Array<T>, rtol: f64 = 1e-5, atol: f64 = 1e-8, equal_nan: bool = false) -> Array<bool> from {} fails { Error } {
+    a.view().zip(b.view()) { s, t =>
+        let x = s.to_float()
+        let y = t.to_float()
+        x == y || (y.is_finite() && (x - y).abs() <= atol + rtol * y.abs()) || (equal_nan && x != x && y != y)
+    }?
+}
+pub fn Array.allclose<T: Elem + std.Copy>(a: Array<T>, b: Array<T>, rtol: f64 = 1e-5, atol: f64 = 1e-8) -> bool fails { Error } { a.isclose(b, rtol, atol)?.all() }
+pub fn Array.array_equal<T: Elem + std.Copy>(a: Array<T>, b: Array<T>) -> bool {
+    if a.dims != b.dims { return false }
+    for i in 0..a.data.len() { if !a.data[i].same(b.data[i]) { return false } }
+    true
+}

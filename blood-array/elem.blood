@@ -1,0 +1,110 @@
+/// What an array can hold: `f64`, `f32`, `i64` and `bool`.
+namespace nd
+
+pub trait Elem {
+    fn zero() -> Self
+    fn one() -> Self
+    fn highest() -> Self
+    fn lowest() -> Self
+    /// Ascending order with NaN after every number.
+    fn before(a: Self, b: Self) -> bool
+    fn same(a: Self, b: Self) -> bool
+    fn is_nan(a: Self) -> bool
+    /// A copy that is known not to borrow from anything.
+    fn own(a: Self) -> Self from {}
+    fn to_float(a: Self) -> f64
+    /// Rounds toward zero for integers; any nonzero value is `true`.
+    fn of_float(x: f64) -> Self
+}
+
+/// Element types with arithmetic. Integers wrap on overflow, as in NumPy.
+pub trait Num {
+    fn plus(a: Self, b: Self) -> Self from {}
+    fn minus(a: Self, b: Self) -> Self from {}
+    fn times(a: Self, b: Self) -> Self from {}
+    /// The larger value; NaN if either is NaN, and `0.0` over `-0.0`.
+    fn larger(a: Self, b: Self) -> Self from {}
+    fn smaller(a: Self, b: Self) -> Self from {}
+    /// Only used with `Real` types; whole numbers give 0.
+    fn over(a: Self, b: Self) -> Self from {}
+}
+
+/// Floating-point element types: the ones that can be divided.
+pub trait Real { fn epsilon() -> Self }
+
+impl Elem for f64 {
+    fn zero() -> f64 { 0.0 }
+    fn one() -> f64 { 1.0 }
+    fn highest() -> f64 { std.f64.INFINITY }
+    fn lowest() -> f64 { -std.f64.INFINITY }
+    @inline(always) fn before(a: f64, b: f64) -> bool { a < b || (b != b && a == a) }
+    @inline(always) fn same(a: f64, b: f64) -> bool { a == b }
+    @inline(always) fn is_nan(a: f64) -> bool { a != a }
+    @inline(always) fn own(a: f64) -> f64 { a }
+    @inline(always) fn to_float(a: f64) -> f64 { a }
+    @inline(always) fn of_float(x: f64) -> f64 { x }
+}
+impl Num for f64 {
+    @inline(always) fn plus(a: f64, b: f64) -> f64 { a + b }
+    @inline(always) fn minus(a: f64, b: f64) -> f64 { a - b }
+    @inline(always) fn times(a: f64, b: f64) -> f64 { a * b }
+    @inline(always) fn larger(a: f64, b: f64) -> f64 { if a > b || a != a || (a == b && b.to_bits() >> 63 == 1) { a } else { b } }
+    @inline(always) fn smaller(a: f64, b: f64) -> f64 { if a < b || a != a || (a == b && a.to_bits() >> 63 == 1) { a } else { b } }
+    @inline(always) fn over(a: f64, b: f64) -> f64 { a / b }
+}
+impl Real for f64 { fn epsilon() -> f64 { 2.220446049250313e-16 } }
+
+impl Elem for f32 {
+    fn zero() -> f32 { 0.0 }
+    fn one() -> f32 { 1.0 }
+    fn highest() -> f32 { std.f64.INFINITY.to_f32() }
+    fn lowest() -> f32 { (-std.f64.INFINITY).to_f32() }
+    @inline(always) fn before(a: f32, b: f32) -> bool { a < b || (b != b && a == a) }
+    @inline(always) fn same(a: f32, b: f32) -> bool { a == b }
+    @inline(always) fn is_nan(a: f32) -> bool { a != a }
+    @inline(always) fn own(a: f32) -> f32 { a }
+    @inline(always) fn to_float(a: f32) -> f64 { a.to_f64() }
+    @inline(always) fn of_float(x: f64) -> f32 { x.to_f32() }
+}
+impl Num for f32 {
+    @inline(always) fn plus(a: f32, b: f32) -> f32 { a + b }
+    @inline(always) fn minus(a: f32, b: f32) -> f32 { a - b }
+    @inline(always) fn times(a: f32, b: f32) -> f32 { a * b }
+    @inline(always) fn larger(a: f32, b: f32) -> f32 { if a > b || a != a || (a == b && b.to_bits() >> 31 == 1) { a } else { b } }
+    @inline(always) fn smaller(a: f32, b: f32) -> f32 { if a < b || a != a || (a == b && a.to_bits() >> 31 == 1) { a } else { b } }
+    @inline(always) fn over(a: f32, b: f32) -> f32 { a / b }
+}
+impl Real for f32 { fn epsilon() -> f32 { 1.1920929e-7 } }
+
+impl Elem for i64 {
+    fn zero() -> i64 { 0 }
+    fn one() -> i64 { 1 }
+    fn highest() -> i64 { i64.MAX }
+    fn lowest() -> i64 { i64.MIN }
+    @inline(always) fn before(a: i64, b: i64) -> bool { a < b }
+    @inline(always) fn same(a: i64, b: i64) -> bool { a == b }
+    @inline(always) fn is_nan(a: i64) -> bool { false }
+    @inline(always) fn own(a: i64) -> i64 { a }
+    @inline(always) fn to_float(a: i64) -> f64 { a.to_f64() }
+    @inline(always) fn of_float(x: f64) -> i64 { x.to_i64() }
+}
+impl Num for i64 {
+    @inline(always) @overflow(wrap) fn plus(a: i64, b: i64) -> i64 { a + b }
+    @inline(always) @overflow(wrap) fn minus(a: i64, b: i64) -> i64 { a - b }
+    @inline(always) @overflow(wrap) fn times(a: i64, b: i64) -> i64 { a * b }
+    @inline(always) fn larger(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+    @inline(always) fn smaller(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+    @inline(always) fn over(a: i64, b: i64) -> i64 { 0 }
+}
+impl Elem for bool {
+    fn zero() -> bool { false }
+    fn one() -> bool { true }
+    fn highest() -> bool { true }
+    fn lowest() -> bool { false }
+    @inline(always) fn before(a: bool, b: bool) -> bool { !a && b }
+    @inline(always) fn same(a: bool, b: bool) -> bool { a == b }
+    @inline(always) fn is_nan(a: bool) -> bool { false }
+    @inline(always) fn own(a: bool) -> bool { a }
+    @inline(always) fn to_float(a: bool) -> f64 { if a { 1.0 } else { 0.0 } }
+    @inline(always) fn of_float(x: f64) -> bool { x != 0.0 }
+}

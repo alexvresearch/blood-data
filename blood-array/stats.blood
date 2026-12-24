@@ -1,0 +1,247 @@
+/// Reductions and statistics, named as in NumPy. Whole-array forms return a number; the
+/// `_axis` forms drop one axis, which may be negative. Averages are always `f64`.
+namespace nd
+
+priv fn sum_float<T: Elem + std.Copy>(xs: [T]) -> f64 {
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    let whole = xs.len() / 2 * 2
+    let i: u64 = 0
+    while i < whole { a = a + xs[i].to_float(); b = b + xs[i + 1].to_float(); i = i + 2 }
+    if whole < xs.len() { a = a + xs[whole].to_float() }
+    a + b
+}
+
+pub fn Array.sum<T: Elem + Num + std.Copy>(a: Array<T>) -> T from {} { reduce_run(.Plus, a.data, Elem.zero<T>()) }
+pub fn Array.prod<T: Elem + Num + std.Copy>(a: Array<T>) -> T from {} {
+    let acc = Elem.one<T>()
+    for x in a.data { acc = acc.times(x) }
+    acc
+}
+
+/// Smallest element, or NaN if there is one.
+pub fn Array.min<T: Elem + Num + std.Copy>(a: Array<T>) -> T from {} fails { Error } {
+    if a.data.is_empty() { fail Error.Empty }
+    reduce_run(.Smaller, a.data, a.data[0])
+}
+
+/// Largest element, or NaN if there is one.
+pub fn Array.max<T: Elem + Num + std.Copy>(a: Array<T>) -> T from {} fails { Error } {
+    if a.data.is_empty() { fail Error.Empty }
+    reduce_run(.Larger, a.data, a.data[0])
+}
+
+/// Position of the first smallest element (of the first NaN, if any).
+priv fn arg_best<T: Elem + std.Copy>(xs: [T], low: bool) -> i64 {
+    let at: u64 = 0
+    for i in 0..xs.len() {
+        if xs[i].is_nan() { return i.to_i64() }
+        if if low { xs[i].before(xs[at]) } else { xs[at].before(xs[i]) } { at = i }
+    }
+    at.to_i64()
+}
+pub fn Array.argmin<T: Elem + std.Copy>(a: Array<T>) -> i64 fails { Error } { if a.data.is_empty() { fail Error.Empty }; arg_best(a.data, true) }
+pub fn Array.argmax<T: Elem + std.Copy>(a: Array<T>) -> i64 fails { Error } { if a.data.is_empty() { fail Error.Empty }; arg_best(a.data, false) }
+
+pub fn Array.mean<T: Elem + std.Copy>(a: Array<T>) -> f64 fails { Error } {
+    if a.data.is_empty() { fail Error.Empty }
+    sum_float(a.data) / a.data.len().to_f64()
+}
+
+/// Mean squared distance from the mean, over `n - ddof`. As in NumPy, a divisor that is not
+/// positive counts as 0, so the answer is NaN or infinity.
+priv fn var_run<T: Elem + std.Copy>(xs: [T], ddof: u64) -> f64 {
+    let mean = sum_float(xs) / xs.len().to_f64()
+    let acc: f64 = 0.0
+    for x in xs { let d = x.to_float() - mean; acc = acc + d * d }
+    acc / (if xs.len() > ddof { (xs.len() - ddof).to_f64() } else { 0.0 })
+}
+pub fn Array.var<T: Elem + std.Copy>(a: Array<T>, ddof: u64 = 0) -> f64 { var_run(a.data, ddof) }
+pub fn Array.std<T: Elem + std.Copy>(a: Array<T>, ddof: u64 = 0) -> f64 { var_run(a.data, ddof).sqrt() }
+
+priv fn sorted_floats<T: Elem + std.Copy>(xs: [T]) -> Vec<f64> {
+    let s = [x.to_float() for x in xs]
+    std.slice.sort_unstable_by(mut s) { a, b => if Elem.before<f64>(a, b) { Ordering.Less } else if Elem.before<f64>(b, a) { Ordering.Greater } else { Ordering.Equal } }
+    move s
+}
+
+/// Linear interpolation at fraction `q` of the sorted values; NaN if any value is NaN.
+priv fn quantile_run<T: Elem + std.Copy>(xs: [T], q: f64) -> f64 {
+    if xs.is_empty() { return std.f64.NAN }
+    let s = sorted_floats(xs)
+    let last = s[s.len() - 1]
+    if last != last { return last }
+    let pos = q * (s.len() - 1).to_f64()
+    let i = pos.floor().to_u64()
+    if i + 1 >= s.len() { return last }
+    let t = pos - i.to_f64()
+    let gap = s[i + 1] - s[i]
+    if t >= 0.5 { s[i + 1] - gap * (1.0 - t) } else { s[i] + gap * t }
+}
+priv fn check_fraction(q: f64) fails { Error } { if !(q >= 0.0 && q <= 1.0) { fail Error.BadArgument { name: "q" } } }
+/// The `q` quantile, with `q` from 0 to 1.
+pub fn Array.quantile<T: Elem + std.Copy>(a: Array<T>, q: f64) -> f64 fails { Error } { check_fraction(q)?; quantile_run(a.data, q) }
+/// The `q`-th percentile, with `q` from 0 to 100.
+pub fn Array.percentile<T: Elem + std.Copy>(a: Array<T>, q: f64) -> f64 fails { Error } { a.quantile(q / 100.0)? }
+pub fn Array.median<T: Elem + std.Copy>(a: Array<T>) -> f64 { quantile_run(a.data, 0.5) }
+/// Largest minus smallest.
+pub fn Array.ptp<T: Elem + Num + std.Copy>(a: Array<T>) -> T from {} fails { Error } { a.max()?.minus(a.min()?) }
+
+/// Weighted mean.
+pub fn Array.average(a: Array<f64>, weights: Array<f64>) -> f64 fails { Error } {
+    if a.dims != weights.dims { fail Error.ShapeMismatch { left: a.dims.clone(), right: weights.dims.clone() } }
+    let w = weights.sum()
+    if w == 0.0 { fail Error.BadArgument { name: "weights" } }
+    a.mul(weights)?.sum() / w
+}
+
+pub fn Array.all(a: Array<bool>) -> bool { for x in a.data { if !x { return false } }; true }
+pub fn Array.any(a: Array<bool>) -> bool { for x in a.data { if x { return true } }; false }
+pub fn Array.count_nonzero<T: Elem + std.Copy>(a: Array<T>) -> u64 {
+    let n: u64 = 0
+    for x in a.data { if !x.same(Elem.zero<T>()) { n = n + 1 } }
+    n
+}
+
+// --- Ignoring NaN ---
+
+priv fn present<T: Elem + std.Copy>(xs: [T]) -> Vec<f64> { [x.to_float() for x in xs if !x.is_nan()] }
+pub fn Array.nansum<T: Elem + std.Copy>(a: Array<T>) -> f64 { sum_float<f64>(present(a.data)) }
+pub fn Array.nanmean<T: Elem + std.Copy>(a: Array<T>) -> f64 { let s = present(a.data); sum_float<f64>(s) / s.len().to_f64() }
+pub fn Array.nanvar<T: Elem + std.Copy>(a: Array<T>, ddof: u64 = 0) -> f64 { var_run<f64>(present(a.data), ddof) }
+pub fn Array.nanstd<T: Elem + std.Copy>(a: Array<T>, ddof: u64 = 0) -> f64 { a.nanvar(ddof).sqrt() }
+pub fn Array.nanmedian<T: Elem + std.Copy>(a: Array<T>) -> f64 { quantile_run<f64>(present(a.data), 0.5) }
+pub fn Array.nanmin<T: Elem + std.Copy>(a: Array<T>) -> f64 fails { Error } { let s = present(a.data); let n = s.len(); from_vec(move s, [n])?.min()? }
+pub fn Array.nanmax<T: Elem + std.Copy>(a: Array<T>) -> f64 fails { Error } { let s = present(a.data); let n = s.len(); from_vec(move s, [n])?.max()? }
+
+// --- Along one axis ---
+
+priv fn axis_length<T: Elem + std.Copy>(v: View<T>, axis: i64) -> u64 fails { Error } { v.dims[axis_of(axis, v.dims.len())?] }
+priv fn axis_not_empty<T: Elem + std.Copy>(v: View<T>, axis: i64) fails { Error } { if axis_length(v, axis)? == 0 { fail Error.Empty } }
+
+pub fn View.sum_axis<T: Elem + Num + std.Copy>(v: View<T>, axis: i64) -> Array<T> from {} fails { Error } { collapse(v, axis, Elem.zero<T>(), .Plus)? }
+pub fn View.prod_axis<T: Elem + Num + std.Copy>(v: View<T>, axis: i64) -> Array<T> from {} fails { Error } { collapse(v, axis, Elem.one<T>(), .Times)? }
+pub fn View.min_axis<T: Elem + Num + std.Copy>(v: View<T>, axis: i64) -> Array<T> from {} fails { Error } { axis_not_empty(v, axis)?; collapse(v, axis, Elem.highest<T>(), .Smaller)? }
+pub fn View.max_axis<T: Elem + Num + std.Copy>(v: View<T>, axis: i64) -> Array<T> from {} fails { Error } { axis_not_empty(v, axis)?; collapse(v, axis, Elem.lowest<T>(), .Larger)? }
+pub fn View.mean_axis<T: Elem + std.Copy>(v: View<T>, axis: i64) -> Array<f64> from {} fails { Error } {
+    axis_not_empty(v, axis)?
+    let n = axis_length(v, axis)?.to_f64()
+    let total = v.fold_axis(axis, 0.0) { (acc: f64, x: T) -> f64 => acc + x.to_float() }?
+    total.view().map { (x: f64) -> f64 => x / n }?
+}
+pub fn View.var_axis<T: Elem + std.Copy>(v: View<T>, axis: i64, ddof: u64 = 0) -> Array<f64> from {} fails { Error } { v.reduce_lanes(axis) { xs => var_run(xs, ddof) }? }
+pub fn View.std_axis<T: Elem + std.Copy>(v: View<T>, axis: i64, ddof: u64 = 0) -> Array<f64> from {} fails { Error } { v.reduce_lanes(axis) { xs => var_run(xs, ddof).sqrt() }? }
+pub fn View.median_axis<T: Elem + std.Copy>(v: View<T>, axis: i64) -> Array<f64> from {} fails { Error } { v.reduce_lanes(axis) { xs => quantile_run(xs, 0.5) }? }
+pub fn View.argmin_axis<T: Elem + std.Copy>(v: View<T>, axis: i64) -> Array<i64> from {} fails { Error } { axis_not_empty(v, axis)?; v.reduce_lanes(axis) { xs => arg_best(xs, true) }? }
+pub fn View.argmax_axis<T: Elem + std.Copy>(v: View<T>, axis: i64) -> Array<i64> from {} fails { Error } { axis_not_empty(v, axis)?; v.reduce_lanes(axis) { xs => arg_best(xs, false) }? }
+pub fn View.nansum_axis<T: Elem + std.Copy>(v: View<T>, axis: i64) -> Array<f64> from {} fails { Error } { v.reduce_lanes(axis) { xs => sum_float<f64>(present(xs)) }? }
+pub fn View.nanmean_axis<T: Elem + std.Copy>(v: View<T>, axis: i64) -> Array<f64> from {} fails { Error } { v.reduce_lanes(axis) { xs => { let s = present(xs); sum_float<f64>(s) / s.len().to_f64() } }? }
+pub fn View.quantile_axis<T: Elem + std.Copy>(v: View<T>, q: f64, axis: i64) -> Array<f64> from {} fails { Error } { check_fraction(q)?; v.reduce_lanes(axis) { xs => quantile_run(xs, q) }? }
+pub fn View.percentile_axis<T: Elem + std.Copy>(v: View<T>, q: f64, axis: i64) -> Array<f64> from {} fails { Error } { v.quantile_axis(q / 100.0, axis)? }
+pub fn View.all_axis(v: View<bool>, axis: i64) -> Array<bool> from {} fails { Error } { v.fold_axis(axis, true) { (x: bool, y: bool) -> bool => x && y }? }
+pub fn View.any_axis(v: View<bool>, axis: i64) -> Array<bool> from {} fails { Error } { v.fold_axis(axis, false) { (x: bool, y: bool) -> bool => x || y }? }
+pub fn Array.sum_axis<T: Elem + Num + std.Copy>(a: Array<T>, axis: i64) -> Array<T> from {} fails { Error } { a.view().sum_axis(axis)? }
+pub fn Array.prod_axis<T: Elem + Num + std.Copy>(a: Array<T>, axis: i64) -> Array<T> from {} fails { Error } { a.view().prod_axis(axis)? }
+pub fn Array.min_axis<T: Elem + Num + std.Copy>(a: Array<T>, axis: i64) -> Array<T> from {} fails { Error } { a.view().min_axis(axis)? }
+pub fn Array.max_axis<T: Elem + Num + std.Copy>(a: Array<T>, axis: i64) -> Array<T> from {} fails { Error } { a.view().max_axis(axis)? }
+pub fn Array.mean_axis<T: Elem + std.Copy>(a: Array<T>, axis: i64) -> Array<f64> from {} fails { Error } { a.view().mean_axis(axis)? }
+pub fn Array.var_axis<T: Elem + std.Copy>(a: Array<T>, axis: i64, ddof: u64 = 0) -> Array<f64> from {} fails { Error } { a.view().var_axis(axis, ddof)? }
+pub fn Array.std_axis<T: Elem + std.Copy>(a: Array<T>, axis: i64, ddof: u64 = 0) -> Array<f64> from {} fails { Error } { a.view().std_axis(axis, ddof)? }
+pub fn Array.median_axis<T: Elem + std.Copy>(a: Array<T>, axis: i64) -> Array<f64> from {} fails { Error } { a.view().median_axis(axis)? }
+pub fn Array.argmin_axis<T: Elem + std.Copy>(a: Array<T>, axis: i64) -> Array<i64> from {} fails { Error } { a.view().argmin_axis(axis)? }
+pub fn Array.argmax_axis<T: Elem + std.Copy>(a: Array<T>, axis: i64) -> Array<i64> from {} fails { Error } { a.view().argmax_axis(axis)? }
+pub fn Array.nansum_axis<T: Elem + std.Copy>(a: Array<T>, axis: i64) -> Array<f64> from {} fails { Error } { a.view().nansum_axis(axis)? }
+pub fn Array.nanmean_axis<T: Elem + std.Copy>(a: Array<T>, axis: i64) -> Array<f64> from {} fails { Error } { a.view().nanmean_axis(axis)? }
+
+// --- Running totals and differences ---
+
+pub fn View.cumsum<T: Elem + Num + std.Copy>(v: View<T>, axis: i64) -> Array<T> from {} fails { Error } {
+    v.map_lanes(axis, axis_length(v, axis)?) { (xs: [T], mut out: [T]) -> () =>
+        let acc = Elem.zero<T>()
+        for i in 0..xs.len() { acc = acc.plus(xs[i]); out[i] = acc }
+    }?
+}
+pub fn View.cumprod<T: Elem + Num + std.Copy>(v: View<T>, axis: i64) -> Array<T> from {} fails { Error } {
+    v.map_lanes(axis, axis_length(v, axis)?) { (xs: [T], mut out: [T]) -> () =>
+        let acc = Elem.one<T>()
+        for i in 0..xs.len() { acc = acc.times(xs[i]); out[i] = acc }
+    }?
+}
+/// Differences between neighbours, taken `n` times.
+pub fn View.diff<T: Elem + Num + std.Copy>(v: View<T>, n: u64 = 1, axis: i64 = -1) -> Array<T> from {} fails { Error } {
+    let out = v.to_array()?
+    for _ in 0..n {
+        let len = axis_length(out.view(), axis)?
+        if len == 0 { break }
+        out = out.view().slice(axis, 1, i64.MAX)?.sub(out.view().slice(axis, 0, len.to_i64() - 1)?)?
+    }
+    move out
+}
+/// Slope by central differences inside and one-sided differences at both ends (1-D).
+pub fn Array.gradient(a: Array<f64>, spacing: f64 = 1.0) -> Array<f64> from {} fails { Error } {
+    let n = a.data.len()
+    if a.dims.len() != 1 || n < 2 { fail Error.BadLength { expected: 2, actual: n } }
+    let y = a.data.view_of()
+    let out = [if i == 0 { (y[1] - y[0]) / spacing } else if i + 1 == n { (y[i] - y[i - 1]) / spacing } else { (y[i + 1] - y[i - 1]) / (2.0 * spacing) } for i in 0..n]
+    from_vec(move out, [n])?
+}
+/// Area under 1-D samples by the trapezoid rule.
+pub fn Array.trapezoid(a: Array<f64>, dx: f64 = 1.0) -> f64 {
+    let acc: f64 = 0.0
+    for i in 1..std.num.max(a.data.len(), 1) { acc = acc + dx * (a.data[i] + a.data[i - 1]) / 2.0 }
+    acc
+}
+
+// --- Relationships and counting ---
+
+/// Covariance matrix of variables held in rows, over `n - 1` observations.
+pub fn Array.cov(a: Array<f64>) -> Array<f64> from {} fails { Error } {
+    if a.dims.len() != 2 { fail Error.BadAxis { axis: 1, ndim: a.dims.len() } }
+    let n = a.dims[0]
+    let m = a.dims[1]
+    if m < 2 { fail Error.Empty }
+    let c = a.sub(a.mean_axis(1)?.reshape([n, 1])?)?
+    let out = zeros([n, n])?
+    for i in 0..n { for j in 0..n {
+        let acc: f64 = 0.0
+        for k in 0..m { acc = acc + c.data[i * m + k] * c.data[j * m + k] }
+        out.data[i * n + j] = acc / (m - 1).to_f64()
+    } }
+    move out
+}
+/// Pearson correlation matrix of variables held in rows.
+pub fn Array.corrcoef(a: Array<f64>) -> Array<f64> from {} fails { Error } {
+    let c = a.cov()?
+    let n = c.dims[0]
+    let sd = [c.data[i * n + i].sqrt() for i in 0..n]
+    let out = c.clone()
+    for i in 0..n { for j in 0..n { out.data[i * n + j] = std.f64.clamp(c.data[i * n + j] / sd[i] / sd[j], -1.0, 1.0) } }
+    move out
+}
+/// How often each value `0, 1, ..` occurs.
+pub fn Array.bincount(a: Array<i64>, minlength: u64 = 0) -> Array<i64> from {} fails { Error } {
+    let top: i64 = minlength.to_i64() - 1
+    for x in a.data { if x < 0 { fail Error.BadArgument { name: "a" } }; if x > top { top = x } }
+    let n = (top + 1).to_u64()
+    let out: Vec<i64> = Vec.filled(n, 0)
+    for x in a.data { out[x.to_u64()] = out[x.to_u64()] + 1 }
+    from_vec(move out, [n])?
+}
+/// Counts in `bins` equal ranges from the smallest to the largest value, and their edges.
+pub fn Array.histogram(a: Array<f64>, bins: u64 = 10) -> (Array<i64>, Array<f64>) from {} fails { Error } {
+    if bins == 0 { fail Error.BadArgument { name: "bins" } }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    if !a.data.is_empty() { lo = a.min()?; hi = a.max()? }
+    if !(lo.is_finite() && hi.is_finite()) { fail Error.BadArgument { name: "a" } }
+    if lo == hi { lo = lo - 0.5; hi = hi + 0.5 }
+    let edges = linspace(lo, hi, bins + 1)
+    let out: Vec<i64> = Vec.filled(bins, 0)
+    for x in a.data {
+        let k = std.num.min(((x - lo) / (hi - lo) * bins.to_f64()).to_u64(), bins - 1)
+        // Correct for rounding, so each count agrees with the printed edges.
+        if x < edges.data[k] && k > 0 { k = k - 1 } else if k + 1 < bins && x >= edges.data[k + 1] { k = k + 1 }
+        out[k] = out[k] + 1
+    }
+    (from_vec(move out, [bins])?, move edges)
+}

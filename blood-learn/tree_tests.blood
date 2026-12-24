@@ -74,7 +74,7 @@ test "random trees choose a best first cut and respect min_leaf" (seed: u64) {
 test "tree cuts stay between neighbouring floats" {
     let a = 1.0
     let b = std.f64.from_bits(a.to_bits() + 1)
-    let x = nd.from_vec([a, b, -1.7e308, 1.7e308], [4, 1])?
+    let x = nd.from_vec<f64>([a, b, -1.7e308, 1.7e308], [4, 1])?
     let y: Vec<u64> = [1, 2, 3, 4]
     assert fit_tree(x, y)?.predict(x)? == y
     assert (try fit_tree(x, [1])) is .Err(.BadLength { .. })
@@ -87,7 +87,7 @@ test "a midpoint that rounds up to the higher value is not used" {
     let a = std.f64.from_bits(bits + 1)
     let b = std.f64.from_bits(bits + 2)
     assert a * 0.5 + b * 0.5 == b
-    let x = nd.from_vec([a, b], [2, 1])?
+    let x = nd.from_vec<f64>([a, b], [2, 1])?
     let y: Vec<u64> = [1, 2]
     assert fit_tree(x, y)?.predict(x)? == y
 }
@@ -101,4 +101,4 @@ test "min_leaf holds on both sides when the best cut would break it" {
     }
 }
 
-fn arange_column(n: u64) -> nd.Array fails { nd.Error } { nd.arange(n).reshape([n, 1])? }
+fn arange_column(n: u64) -> nd.Array<f64> fails { nd.Error } { nd.arange(n).reshape([n, 1])? }

@@ -1,0 +1,279 @@
+/// The loops everything else is built from.
+namespace nd
+
+/// The shape two operands broadcast to.
+pub fn broadcast_shape(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let x = if i + a.len() < n { 1 } else { a[i + a.len() - n] }
+        let y = if i + b.len() < n { 1 } else { b[i + b.len() - n] }
+        if x != y && x != 1 && y != 1 {
+            fail Error.ShapeMismatch { left: a.to_vec(), right: b.to_vec() }
+        }
+        out.push(if x == 1 { y } else { x })
+    }
+    move out
+}
+
+/// Advances `index` over every axis but the last; false once all rows are visited.
+priv fn next_row(mut index: [u64], dims: [u64]) -> bool {
+    if dims.is_empty() { return false }
+    let axis = dims.len() - 1
+    while axis > 0 {
+        axis = axis - 1
+        index[axis] = index[axis] + 1
+        if index[axis] < dims[axis] { return true }
+        index[axis] = 0
+    }
+    false
+}
+
+priv fn row_start<T: Elem + std.Copy>(v: View<T>, index: [u64]) -> i64 {
+    let at = v.offset.to_i64()
+    for i in 0..index.len() { at = at + index[i].to_i64() * v.strides[i] }
+    at
+}
+
+/// Length and step of the innermost axis; a zero-dimensional view is one run of one element.
+priv fn inner<T: Elem + std.Copy>(v: View<T>) -> (u64, i64) {
+    let n = v.dims.len()
+    if n == 0 { (1, 1) } else { (v.dims[n - 1], v.strides[n - 1]) }
+}
+
+/// `len` elements from `at`, borrowed when they are adjacent and packed into `scratch` when not.
+priv fn run_at<T: Elem + std.Copy>(v: View<T>, at: i64, len: u64, step: i64, mut scratch: Vec<T>) -> [T] from { v, scratch } {
+    if step == 1 || len == 1 { return v.data[at.to_u64()..at.to_u64() + len] }
+    scratch.clear()
+    for j in 0..len { scratch.push(v.data[(at + j.to_i64() * step).to_u64()].own()) }
+    scratch.view_of()
+}
+
+/// Applies `f` to every element.
+pub fn View.map<T: Elem + std.Copy, U: Elem + std.Copy>(v: View<T>, f: T -> U from {}) -> Array<U> from {} fails { Error } {
+    let total = count(v.dims)?
+    let out: Vec<U> = Vec.filled(total, Elem.zero<U>())
+    let index: Vec<u64> = [0u64 for _ in 0..v.dims.len()]
+    let (len, step) = inner(v)
+    let scratch: Vec<T> = []
+    let done: u64 = 0
+    while done < total {
+        let a = run_at(v, row_start(v, index), len, step, mut scratch)[0..len]
+        let dst = out.slice_mut(done, done + len)
+        for j in 0..len { dst[j] = f(a[j]) }
+        done = done + len
+        if !next_row(mut index, v.dims) { break }
+    }
+    Array { data: move out, dims: v.dims.clone() }
+}
+
+pub fn Array.map<T: Elem + std.Copy, U: Elem + std.Copy>(a: Array<T>, f: T -> U from {}) -> Array<U> from {} fails { Error } { a.view().map(f)? }
+
+/// Combines two views elementwise after broadcasting them together.
+pub fn View.zip<T: Elem + std.Copy, V: Elem + std.Copy, U: Elem + std.Copy>(a: View<T>, b: View<V>, f: (T, V) -> U from {}) -> Array<U> from {} fails { Error } {
+    let shape = broadcast_shape(a.dims, b.dims)?
+    let x = a.broadcast_to(shape)?
+    let y = b.broadcast_to(shape)?
+    let total = count(shape)?
+    let out: Vec<U> = Vec.filled(total, Elem.zero<U>())
+    let index: Vec<u64> = [0u64 for _ in 0..shape.len()]
+    let (len, sx) = inner(x)
+    let (_, sy) = inner(y)
+    let scratch_x: Vec<T> = []
+    let scratch_y: Vec<V> = []
+    let done: u64 = 0
+    while done < total {
+        let p = run_at(x, row_start(x, index), len, sx, mut scratch_x)[0..len]
+        let q = run_at(y, row_start(y, index), len, sy, mut scratch_y)[0..len]
+        let dst = out.slice_mut(done, done + len)
+        for j in 0..len { dst[j] = f(p[j], q[j]) }
+        done = done + len
+        if !next_row(mut index, shape) { break }
+    }
+    Array { data: move out, dims: move shape }
+}
+
+/// Folds `axis` away, starting each output element from `init`.
+pub fn View.fold_axis<T: Elem + std.Copy, U: Elem + std.Copy>(v: View<T>, axis: i64, init: U, f: (U, T) -> U from {}) -> Array<U> from {} fails { Error } {
+    let n = v.dims.len()
+    let k = axis_of(axis, n)?
+    let rest = [v.dims[i] for i in 0..n if i != k]
+    let total = count(rest)?
+    let out: Vec<U> = Vec.filled(total, Elem.zero<U>())
+    for i in 0..total { out[i] = init.own() }
+    if total == 0 || v.dims[k] == 0 { return Array { data: move out, dims: move rest } }
+    let strides = row_major(rest)
+    let index: Vec<u64> = [0u64 for _ in 0..n]
+    let (len, step) = inner(v)
+    let scratch: Vec<T> = []
+    loop {
+        let base: i64 = 0
+        for i in 0..n - 1 {
+            if i < k { base = base + index[i].to_i64() * strides[i] }
+            if i > k { base = base + index[i].to_i64() * strides[i - 1] }
+        }
+        let at = base.to_u64()
+        let row = run_at(v, row_start(v, index), len, step, mut scratch)[0..len]
+        if k + 1 == n {
+            let acc = out[at].own()
+            for j in 0..len { acc = f(acc, row[j]) }
+            out[at] = acc.own()
+        } else {
+            let dst = out.slice_mut(at, at + len)
+            for j in 0..len { dst[j] = f(dst[j], row[j]) }
+        }
+        if !next_row(mut index, v.dims) { break }
+    }
+    Array { data: move out, dims: move rest }
+}
+
+/// Replaces each 1-D lane along `axis` by one value.
+pub fn View.reduce_lanes<T: Elem + std.Copy, U: Elem + std.Copy>(v: View<T>, axis: i64, f: [T] -> U from {}) -> Array<U> from {} fails { Error } {
+    let p = v.moveaxis(axis, -1)?
+    let rest = p.dims[0..p.dims.len() - 1].to_vec()
+    let total = count(rest)?
+    let out: Vec<U> = Vec.with_capacity<U>(total)
+    let index: Vec<u64> = [0u64 for _ in 0..p.dims.len()]
+    let (len, step) = inner(p)
+    let scratch: Vec<T> = []
+    while out.len() < total {
+        let lane = if len == 0 { scratch.view_of() } else { run_at(p, row_start(p, index), len, step, mut scratch) }
+        out.push(f(lane))
+        if !next_row(mut index, p.dims) { break }
+    }
+    Array { data: move out, dims: move rest }
+}
+
+/// Replaces each 1-D lane along `axis` by a lane of length `len`, which `f` fills in.
+pub fn View.map_lanes<T: Elem + std.Copy, U: Elem + std.Copy>(v: View<T>, axis: i64, len: u64, f: ([T], mut [U]) -> () from {}) -> Array<U> from {} fails { Error } {
+    let p = v.moveaxis(axis, -1)?
+    let dims = p.dims.clone()
+    dims[dims.len() - 1] = len
+    let total = count(dims)?
+    let out: Vec<U> = Vec.filled(total, Elem.zero<U>())
+    let index: Vec<u64> = [0u64 for _ in 0..p.dims.len()]
+    let (from_len, step) = inner(p)
+    let scratch: Vec<T> = []
+    let done: u64 = 0
+    while done < total {
+        let lane = if from_len == 0 { scratch.view_of() } else { run_at(p, row_start(p, index), from_len, step, mut scratch) }
+        f(lane, mut out.slice_mut(done, done + len))
+        done = done + len
+        if !next_row(mut index, p.dims) { break }
+    }
+    let packed = Array { data: move out, dims: move dims }
+    if axis_of(axis, packed.dims.len())? + 1 == packed.dims.len() { return move packed }
+    let whole = packed.view()
+    let back = whole.moveaxis(-1, axis)?
+    back.to_array()?
+}
+
+// --- Built-in operations ---
+//
+// Blood 0.0.21 does not inline a closure into a generic function, which costs a call for every
+// element. These loops pick the operation once per run instead, so each one vectorizes.
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Op { Plus, Minus, Times, Over, Larger, Smaller }
+
+priv fn combine_run<T: Elem + Num + std.Copy>(op: Op, p: [T], q: [T], mut out: [T]) {
+    let n = out.len()
+    let a = p[0..n]
+    let b = q[0..n]
+    match op {
+        .Plus => for j in 0..n { out[j] = a[j].plus(b[j]) },
+        .Minus => for j in 0..n { out[j] = a[j].minus(b[j]) },
+        .Times => for j in 0..n { out[j] = a[j].times(b[j]) },
+        .Over => for j in 0..n { out[j] = a[j].over(b[j]) },
+        .Larger => for j in 0..n { out[j] = a[j].larger(b[j]) },
+        .Smaller => for j in 0..n { out[j] = a[j].smaller(b[j]) },
+    }
+}
+
+/// `into[j] = into[j] op p[j]`
+priv fn merge_run<T: Elem + Num + std.Copy>(op: Op, p: [T], mut into: [T]) {
+    let n = into.len()
+    let a = p[0..n]
+    match op {
+        .Plus => for j in 0..n { into[j] = into[j].plus(a[j]) },
+        .Minus => for j in 0..n { into[j] = into[j].minus(a[j]) },
+        .Times => for j in 0..n { into[j] = into[j].times(a[j]) },
+        .Over => for j in 0..n { into[j] = into[j].over(a[j]) },
+        .Larger => for j in 0..n { into[j] = into[j].larger(a[j]) },
+        .Smaller => for j in 0..n { into[j] = into[j].smaller(a[j]) },
+    }
+}
+
+/// Folds a run, with four running values for the first `len / 4 * 4` elements. `init` must
+/// not change any value it is combined with.
+priv fn reduce_run<T: Elem + Num + std.Copy>(op: Op, xs: [T], init: T) -> T from {} {
+    let s: [T; 4] = [init.own(); 4]
+    let body = xs[0..xs.len() / 4 * 4]
+    let i: u64 = 0
+    match op {
+        .Plus => while i < body.len() { for k in 0u64..4 { s[k] = s[k].plus(body[i + k]) }; i = i + 4 },
+        .Minus => while i < body.len() { for k in 0u64..4 { s[k] = s[k].minus(body[i + k]) }; i = i + 4 },
+        .Times => while i < body.len() { for k in 0u64..4 { s[k] = s[k].times(body[i + k]) }; i = i + 4 },
+        .Over => while i < body.len() { for k in 0u64..4 { s[k] = s[k].over(body[i + k]) }; i = i + 4 },
+        .Larger => while i < body.len() { for k in 0u64..4 { s[k] = s[k].larger(body[i + k]) }; i = i + 4 },
+        .Smaller => while i < body.len() { for k in 0u64..4 { s[k] = s[k].smaller(body[i + k]) }; i = i + 4 },
+    }
+    let acc: [T; 1] = [init.own()]
+    merge_run(op, s[0..1], mut acc)
+    for k in 1u64..4 { merge_run(op, s[k..k + 1], mut acc) }
+    for j in body.len()..xs.len() { merge_run(op, xs[j..j + 1], mut acc) }
+    acc[0].own()
+}
+
+/// `zip` for a built-in operation.
+priv fn combine<T: Elem + Num + std.Copy>(a: View<T>, b: View<T>, op: Op) -> Array<T> from {} fails { Error } {
+    let shape = broadcast_shape(a.dims, b.dims)?
+    let x = a.broadcast_to(shape)?
+    let y = b.broadcast_to(shape)?
+    let total = count(shape)?
+    let out: Vec<T> = Vec.filled(total, Elem.zero<T>())
+    let index: Vec<u64> = [0u64 for _ in 0..shape.len()]
+    let (len, sx) = inner(x)
+    let (_, sy) = inner(y)
+    let scratch_x: Vec<T> = []
+    let scratch_y: Vec<T> = []
+    let done: u64 = 0
+    while done < total {
+        let p = run_at(x, row_start(x, index), len, sx, mut scratch_x)
+        let q = run_at(y, row_start(y, index), len, sy, mut scratch_y)
+        combine_run(op, p, q, mut out.slice_mut(done, done + len))
+        done = done + len
+        if !next_row(mut index, shape) { break }
+    }
+    Array { data: move out, dims: move shape }
+}
+
+/// Folds `axis` away with a built-in operation.
+priv fn collapse<T: Elem + Num + std.Copy>(v: View<T>, axis: i64, init: T, op: Op) -> Array<T> from {} fails { Error } {
+    let n = v.dims.len()
+    let k = axis_of(axis, n)?
+    if k + 1 == n {
+        let first = init.own()
+        return v.reduce_lanes(axis) { xs => reduce_run(op, xs, first) }?
+    }
+    let rest = [v.dims[i] for i in 0..n if i != k]
+    let total = count(rest)?
+    let out: Vec<T> = Vec.filled(total, Elem.zero<T>())
+    for i in 0..total { out[i] = init.own() }
+    if total == 0 || v.dims[k] == 0 { return Array { data: move out, dims: move rest } }
+    let strides = row_major(rest)
+    let index: Vec<u64> = [0u64 for _ in 0..n]
+    let (len, step) = inner(v)
+    let scratch: Vec<T> = []
+    loop {
+        let base: i64 = 0
+        for i in 0..n - 1 {
+            if i < k { base = base + index[i].to_i64() * strides[i] }
+            if i > k { base = base + index[i].to_i64() * strides[i - 1] }
+        }
+        let at = base.to_u64()
+        merge_run(op, run_at(v, row_start(v, index), len, step, mut scratch), mut out.slice_mut(at, at + len))
+        if !next_row(mut index, v.dims) { break }
+    }
+    Array { data: move out, dims: move rest }
+}

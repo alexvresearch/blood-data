@@ -1,0 +1,403 @@
+/// Products and `numpy.linalg`. Decompositions work on `f64` matrices.
+namespace nd
+
+/// Matrix product of two 2-D views through whichever `blas.Blas` is provided. Plain and
+/// transposed matrices are passed to BLAS in place; other layouts are copied first.
+pub fn View.matmul(a: View<f64>, b: View<f64>) -> Array<f64> needs { blas.Blas } fails { Error, blas.Error } {
+    check_product(a, b)?
+    let .Some((ta, lda)) = a.blas_layout() else { return a.to_array()?.view().matmul(b)? }
+    let .Some((tb, ldb)) = b.blas_layout() else { return a.matmul(b.to_array()?.view())? }
+    let m = a.dims[0]
+    let k = a.dims[1]
+    let n = b.dims[1]
+    let out = zeros([m, n])?
+    if m == 0 || k == 0 || n == 0 { return move out }
+    blas.Blas.dgemm(ta, tb, m, n, k, 1.0, a.data[a.offset..a.data.len()], lda, b.data[b.offset..b.data.len()], ldb, 0.0, mut out.data, n)?
+    move out
+}
+/// `matmul` for `f32`.
+pub fn View.matmul_f32(a: View<f32>, b: View<f32>) -> Array<f32> needs { blas.Blas } fails { Error, blas.Error } {
+    check_product(a, b)?
+    let .Some((ta, lda)) = a.blas_layout() else { return a.to_array()?.view().matmul_f32(b)? }
+    let .Some((tb, ldb)) = b.blas_layout() else { return a.matmul_f32(b.to_array()?.view())? }
+    let m = a.dims[0]
+    let k = a.dims[1]
+    let n = b.dims[1]
+    let out = zeros_of<f32>([m, n])?
+    if m == 0 || k == 0 || n == 0 { return move out }
+    blas.Blas.sgemm(ta, tb, m, n, k, 1.0, a.data[a.offset..a.data.len()], lda, b.data[b.offset..b.data.len()], ldb, 0.0, mut out.data, n)?
+    move out
+}
+pub fn Array.matmul(a: Array<f64>, b: Array<f64>) -> Array<f64> needs { blas.Blas } fails { Error, blas.Error } { a.view().matmul(b.view())? }
+
+priv fn check_product<T: Elem + std.Copy>(a: View<T>, b: View<T>) fails { Error } {
+    if a.dims.len() != 2 || b.dims.len() != 2 || a.dims[1] != b.dims[0] {
+        fail Error.ShapeMismatch { left: a.dims.clone(), right: b.dims.clone() }
+    }
+}
+/// How BLAS can read a 2-D view in place, as `(transpose, leading dimension)`.
+priv fn View.blas_layout<T: Elem + std.Copy>(v: View<T>) -> Option<(blas.Transpose, u64)> {
+    let rows = v.dims[0]
+    let cols = v.dims[1]
+    if rows == 0 || cols == 0 { return .Some((blas.Transpose.NoTrans, std.num.max(cols, 1))) }
+    if v.strides[1] == 1 && v.strides[0] >= cols.to_i64() { return .Some((blas.Transpose.NoTrans, v.strides[0].to_u64())) }
+    if v.strides[0] == 1 && v.strides[1] >= rows.to_i64() { return .Some((blas.Transpose.Trans, v.strides[1].to_u64())) }
+    .None
+}
+
+/// Sum of products over the last axis of `a` and the second-to-last (or only) axis of `b`,
+/// for 1-D and 2-D operands of any numeric type.
+pub fn View.dot<T: Elem + Num + std.Copy>(a: View<T>, b: View<T>) -> Array<T> from {} fails { Error } {
+    let bad = a.dims.is_empty() || b.dims.is_empty() || a.dims.len() > 2 || b.dims.len() > 2
+    if bad || a.dims[a.dims.len() - 1] != b.dims[0] { fail Error.ShapeMismatch { left: a.dims.clone(), right: b.dims.clone() } }
+    let x = a.to_array()?
+    let y = b.to_array()?
+    let k = b.dims[0]
+    let m = if a.dims.len() == 2 { a.dims[0] } else { 1 }
+    let n = if b.dims.len() == 2 { b.dims[1] } else { 1 }
+    let out = zeros_of<T>([m, n])?
+    for i in 0..m { for t in 0..k {
+        let s = x.data[i * k + t]
+        for j in 0..n { out.data[i * n + j] = out.data[i * n + j].plus(s.times(y.data[t * n + j])) }
+    } }
+    let dims: Vec<u64> = []
+    if a.dims.len() == 2 { dims.push(m) }
+    if b.dims.len() == 2 { dims.push(n) }
+    out.reshape(dims)?
+}
+pub fn Array.dot<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } { a.view().dot(b.view())? }
+/// Every product of an element of `a` with an element of `b`.
+pub fn Array.outer<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } {
+    a.clone().reshape([a.data.len(), 1])?.mul(b.clone().reshape([1, b.data.len()])?)?
+}
+/// Kronecker product of two matrices.
+pub fn Array.kron<T: Elem + Num + std.Copy>(a: Array<T>, b: Array<T>) -> Array<T> from {} fails { Error } {
+    if a.dims.len() != 2 || b.dims.len() != 2 { fail Error.ShapeMismatch { left: a.dims.clone(), right: b.dims.clone() } }
+    let p = a.clone().reshape([a.dims[0], 1, a.dims[1], 1])?.mul(b.clone().reshape([1, b.dims[0], 1, b.dims[1]])?)?
+    p.reshape([a.dims[0] * b.dims[0], a.dims[1] * b.dims[1]])?
+}
+
+// --- Decompositions ---
+
+priv fn matrix(a: Array<f64>) -> (u64, u64) fails { Error } {
+    if a.dims.len() != 2 { fail Error.BadAxis { axis: 1, ndim: a.dims.len() } }
+    for x in a.data { if !x.is_finite() { fail Error.BadArgument { name: "a" } } }
+    (a.dims[0], a.dims[1])
+}
+priv fn square(a: Array<f64>) -> u64 fails { Error } {
+    let (m, n) = matrix(a)?
+    if m != n { fail Error.ShapeMismatch { left: a.dims.clone(), right: a.dims.clone() } }
+    n
+}
+priv fn times_matrix(a: [f64], b: [f64], m: u64, k: u64, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(m * n, 0.0)
+    for i in 0..m { for t in 0..k { for j in 0..n { out[i * n + j] = out[i * n + j] + a[i * k + t] * b[t * n + j] } } }
+    move out
+}
+
+/// LU with row swaps, packed in place: `(factors, row order, sign of the order)`.
+priv fn lu(a: Array<f64>) -> (Vec<f64>, Vec<u64>, f64) fails { Error } {
+    let n = square(a)?
+    let f = a.data.clone()
+    let order = [i for i in 0..n]
+    let sign: f64 = 1.0
+    for k in 0..n {
+        let p = k
+        for i in k + 1..n { if f[i * n + k].abs() > f[p * n + k].abs() { p = i } }
+        if p != k {
+            for j in 0..n { let t = f[k * n + j]; f[k * n + j] = f[p * n + j]; f[p * n + j] = t }
+            let t = order[k]
+            order[k] = order[p]
+            order[p] = t
+            sign = -sign
+        }
+        let pivot = f[k * n + k]
+        if pivot == 0.0 { continue }
+        for i in k + 1..n {
+            let r = f[i * n + k] / pivot
+            f[i * n + k] = r
+            for j in k + 1..n { f[i * n + j] = f[i * n + j] - r * f[k * n + j] }
+        }
+    }
+    (move f, move order, sign)
+}
+
+/// Solves `a x = b` for a vector or a matrix of right-hand sides.
+pub fn solve(a: Array<f64>, b: Array<f64>) -> Array<f64> from {} fails { Error } {
+    let n = square(a)?
+    if b.dims.is_empty() || b.dims.len() > 2 || b.dims[0] != n { fail Error.ShapeMismatch { left: a.dims.clone(), right: b.dims.clone() } }
+    let (f, order, _) = lu(a)?
+    for i in 0..n { if f[i * n + i] == 0.0 { fail Error.Singular } }
+    let c = if b.dims.len() == 2 { b.dims[1] } else { 1 }
+    let x: Vec<f64> = []
+    for i in 0..n { for j in 0..c { x.push(b.data[order[i] * c + j]) } }
+    for i in 0..n { for k in 0..i { for j in 0..c { x[i * c + j] = x[i * c + j] - f[i * n + k] * x[k * c + j] } } }
+    for back in 0..n {
+        let i = n - 1 - back
+        for k in i + 1..n { for j in 0..c { x[i * c + j] = x[i * c + j] - f[i * n + k] * x[k * c + j] } }
+        for j in 0..c { x[i * c + j] = x[i * c + j] / f[i * n + i] }
+    }
+    from_vec(move x, b.dims)?
+}
+pub fn inv(a: Array<f64>) -> Array<f64> from {} fails { Error } { solve(a, eye(square(a)?)?)? }
+pub fn det(a: Array<f64>) -> f64 fails { Error } {
+    let n = square(a)?
+    let (f, _, sign) = lu(a)?
+    let acc = sign
+    for i in 0..n { acc = acc * f[i * n + i] }
+    acc
+}
+/// Sign and natural log of the absolute determinant.
+pub fn slogdet(a: Array<f64>) -> (f64, f64) fails { Error } {
+    let n = square(a)?
+    let (f, _, sign) = lu(a)?
+    let log: f64 = 0.0
+    for i in 0..n {
+        let d = f[i * n + i]
+        if d == 0.0 { return (0.0, -std.f64.INFINITY) }
+        if d < 0.0 { sign = -sign }
+        log = log + d.abs().ln()
+    }
+    (sign, log)
+}
+/// Lower-triangular `L` with `L L^T = a`. Only the lower half of `a` is read.
+pub fn cholesky(a: Array<f64>) -> Array<f64> from {} fails { Error } {
+    let n = square(a)?
+    let l = zeros([n, n])?
+    for j in 0..n { for i in j..n {
+        let acc = a.data[i * n + j]
+        for k in 0..j { acc = acc - l.data[i * n + k] * l.data[j * n + k] }
+        if i == j {
+            if !(acc > 0.0) { fail Error.Singular }
+            l.data[i * n + j] = acc.sqrt()
+        } else {
+            l.data[i * n + j] = acc / l.data[j * n + j]
+        }
+    } }
+    move l
+}
+/// Reduced QR: `q` has orthonormal columns and `r` is upper triangular, with LAPACK's signs.
+pub fn qr(a: Array<f64>) -> (Array<f64>, Array<f64>) from {} fails { Error } {
+    let (m, n) = matrix(a)?
+    let k = std.num.min(m, n)
+    let r = a.data.clone()
+    let q: Vec<f64> = [if i / std.num.max(k, 1) == i % std.num.max(k, 1) { 1.0 } else { 0.0 } for i in 0..m * k]
+    let vs: Vec<Vec<f64>> = []
+    for c in 0..k {
+        let v = [r[i * n + c] for i in 0..m]
+        let below: f64 = 0.0
+        for i in c + 1..m { below = below.hypot(v[i]) }
+        if below == 0.0 { vs.push([]); continue }
+        let norm = v[c].hypot(below)
+        let pivot = if v[c] >= 0.0 { -norm } else { norm }
+        v[c] = v[c] - pivot
+        reflect(mut r, v, c, m, n, c)
+        for i in c + 1..m { r[i * n + c] = 0.0 }
+        vs.push(move v)
+    }
+    for back in 0..k { let c = k - 1 - back; if !vs[c].is_empty() { reflect(mut q, vs[c], c, m, k, 0) } }
+    (from_vec(move q, [m, k])?, from_vec(r[0..k * n].to_vec(), [k, n])?)
+}
+/// Applies the reflector `v`, which starts at row `top`, to columns `left..` of `a`.
+priv fn reflect(mut a: Vec<f64>, v: [f64], top: u64, rows: u64, cols: u64, left: u64) {
+    let size: f64 = 0.0
+    for i in top..rows { size = size + v[i] * v[i] }
+    for j in left..cols {
+        let dot: f64 = 0.0
+        for i in top..rows { dot = dot + v[i] * a[i * cols + j] }
+        let t = 2.0 * dot / size
+        for i in top..rows { a[i * cols + j] = a[i * cols + j] - t * v[i] }
+    }
+}
+/// Eigenvalues in ascending order and matching unit eigenvectors, as columns, of a symmetric
+/// matrix. Only the lower half is read. Each vector's sign is arbitrary, as in NumPy.
+pub fn eigh(s: Array<f64>) -> (Array<f64>, Array<f64>) from {} fails { Error } {
+    let n = square(s)?
+    let a = [if i % std.num.max(n, 1) <= i / std.num.max(n, 1) { s.data[i] } else { s.data[(i % n) * n + i / n] } for i in 0..n * n]
+    let v = eye(n)?.into_values()
+    let total: f64 = 0.0
+    for x in a { total = total.hypot(x) }
+    let done = false
+    for _ in 0u64..100 {
+        let off: f64 = 0.0
+        for p in 0..n { for q in 0..p { off = off.hypot(a[p * n + q]) } }
+        if off <= 1e-17 * total { done = true; break }
+        for p in 0..n { for q in p + 1..n {
+            let apq = a[p * n + q]
+            if apq == 0.0 { continue }
+            let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq)
+            let t = (1.0f64).copysign(theta) / (theta.abs() + theta.hypot(1.0))
+            let c = 1.0 / t.hypot(1.0)
+            let z = t * c
+            for k in 0..n { let x = a[k * n + p]; let y = a[k * n + q]; a[k * n + p] = c * x - z * y; a[k * n + q] = z * x + c * y }
+            for k in 0..n { let x = a[p * n + k]; let y = a[q * n + k]; a[p * n + k] = c * x - z * y; a[q * n + k] = z * x + c * y }
+            a[p * n + q] = 0.0
+            a[q * n + p] = 0.0
+            for k in 0..n { let x = v[k * n + p]; let y = v[k * n + q]; v[k * n + p] = c * x - z * y; v[k * n + q] = z * x + c * y }
+        } }
+    }
+    if !done { fail Error.NotConverged }
+    let w = from_vec([a[i * n + i] for i in 0..n], [n])?
+    let order = w.argsort()?
+    (w.view().take(order.data, 0)?, from_vec(move v, [n, n])?.view().take(order.data, 1)?)
+}
+
+priv fn flipped(a: Array<f64>) -> Array<f64> from {} fails { Error } {
+    let v = a.view()
+    let t = v.transpose()
+    t.to_array()?
+}
+
+pub struct Svd { pub u: Array<f64>, pub s: Array<f64>, pub vt: Array<f64> }
+/// Reduced singular value decomposition `a = u * diag(s) * vt`, largest value first. Signs of
+/// matching columns of `u` and rows of `vt` are arbitrary, as in NumPy.
+pub fn svd(a: Array<f64>) -> Svd fails { Error } {
+    let (m, n) = matrix(a)?
+    if m < n {
+        let t = svd(flipped(a)?)?
+        return Svd { u: flipped(t.vt)?, s: t.s.clone(), vt: flipped(t.u)? }
+    }
+    // One-sided Jacobi: rotate columns of `u` until they are orthogonal. Columns are kept as rows.
+    let u = flipped(a)?.into_values()
+    let v = eye(n)?.into_values()
+    // Columns this small are rounding error, and dot products are no more exact than `near`.
+    let nothing = (norm(a) * 1e-16).pow(2.0)
+    let near = 2.220446049250313e-16 * std.num.max(m, 16).to_f64().sqrt()
+    let done = false
+    for _ in 0u64..100 {
+        let turned = false
+        for p in 0..n { for q in p + 1..n {
+            let x: f64 = 0.0
+            let y: f64 = 0.0
+            let z: f64 = 0.0
+            for k in 0..m { x = x + u[p * m + k] * u[p * m + k]; y = y + u[q * m + k] * u[q * m + k]; z = z + u[p * m + k] * u[q * m + k] }
+            if x <= nothing || y <= nothing || z.abs() <= near * x.sqrt() * y.sqrt() { continue }
+            turned = true
+            let theta = (y - x) / (2.0 * z)
+            let t = (1.0f64).copysign(theta) / (theta.abs() + theta.hypot(1.0))
+            let c = 1.0 / t.hypot(1.0)
+            let s = t * c
+            for k in 0..m { let g = u[p * m + k]; let h = u[q * m + k]; u[p * m + k] = c * g - s * h; u[q * m + k] = s * g + c * h }
+            for k in 0..n { let g = v[p * n + k]; let h = v[q * n + k]; v[p * n + k] = c * g - s * h; v[q * n + k] = s * g + c * h }
+        } }
+        if !turned { done = true; break }
+    }
+    if !done { fail Error.NotConverged }
+    let size: Vec<f64> = []
+    for p in 0..n { let r: f64 = 0.0; for k in 0..m { r = r.hypot(u[p * m + k]) }; size.push(r) }
+    let order = [i for i in 0..n]
+    std.slice.sort_by(mut order) { i, j => if size[i] > size[j] { Ordering.Less } else if size[i] < size[j] { Ordering.Greater } else { Ordering.Equal } }
+    let tiny = if n == 0 { 0.0 } else { size[order[0]] * 1e-15 }
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    for i in 0..n {
+        let p = order[i]
+        for k in 0..n { right.push(v[p * n + k]) }
+        if size[p] > tiny {
+            for k in 0..m { left.push(u[p * m + k] / size[p]) }
+        } else {
+            // A zero singular value leaves its column free: use any direction orthogonal to the rest.
+            let extra = spare_direction(left, i, m)
+            for x in extra { left.push(x) }
+        }
+    }
+    Svd {
+        u: flipped(from_vec(move left, [n, m])?)?,
+        s: from_vec([size[i] for i in order], [n])?,
+        vt: from_vec(move right, [n, n])?,
+    }
+}
+/// A unit vector orthogonal to the first `have` rows of `rows`.
+priv fn spare_direction(rows: [f64], have: u64, m: u64) -> Vec<f64> {
+    let best: Vec<f64> = Vec.filled(m, 0.0)
+    let best_size: f64 = 0.0
+    for axis in 0..m {
+        let e: Vec<f64> = [if k == axis { 1.0 } else { 0.0 } for k in 0..m]
+        for _ in 0u64..2 { for r in 0..have {
+            let dot: f64 = 0.0
+            for k in 0..m { dot = dot + e[k] * rows[r * m + k] }
+            for k in 0..m { e[k] = e[k] - dot * rows[r * m + k] }
+        } }
+        let size: f64 = 0.0
+        for x in e { size = size.hypot(x) }
+        if size > best_size { best = [x / size for x in e]; best_size = size }
+        if best_size > 0.5 { break }
+    }
+    move best
+}
+
+/// Moore-Penrose inverse, ignoring singular values below `rcond` times the largest.
+pub fn pinv(a: Array<f64>, rcond: f64 = 1e-15) -> Array<f64> from {} fails { Error } {
+    let (m, n) = matrix(a)?
+    let d = svd(a)?
+    let k = d.s.data.len()
+    let cut = if k == 0 { 0.0 } else { rcond * d.s.data[0] }
+    let out = zeros([n, m])?
+    for t in 0..k {
+        if !(d.s.data[t] > cut) { continue }
+        for i in 0..n { for j in 0..m { out.data[i * m + j] = out.data[i * m + j] + d.vt.data[t * n + i] * d.u.data[j * k + t] / d.s.data[t] } }
+    }
+    move out
+}
+pub fn matrix_rank(a: Array<f64>) -> u64 fails { Error } {
+    let (m, n) = matrix(a)?
+    let s = svd(a)?.s
+    if s.data.is_empty() { return 0 }
+    let cut = s.data[0] * std.num.max(m, n).to_f64() * 2.220446049250313e-16
+    let r: u64 = 0
+    for x in s.data { if x > cut { r = r + 1 } }
+    r
+}
+
+pub struct Lstsq { pub x: Array<f64>, pub residuals: Array<f64>, pub rank: u64, pub s: Array<f64> }
+/// Shortest `x` minimizing `|a x - b|`. As in NumPy, `residuals` is empty unless `a` has full
+/// column rank and more rows than columns.
+pub fn lstsq(a: Array<f64>, b: Array<f64>) -> Lstsq fails { Error } {
+    let (m, n) = matrix(a)?
+    if b.dims.is_empty() || b.dims.len() > 2 || b.dims[0] != m { fail Error.ShapeMismatch { left: a.dims.clone(), right: b.dims.clone() } }
+    let cut = 2.220446049250313e-16 * std.num.max(m, n).to_f64()
+    let c = if b.dims.len() == 2 { b.dims[1] } else { 1 }
+    let x = times_matrix(pinv(a, cut)?.data, b.data, n, m, c)
+    let rank = matrix_rank(a)?
+    let left: Vec<f64> = []
+    if rank == n && m > n {
+        let fit = times_matrix(a.data, x, m, n, c)
+        for j in 0..c { let acc: f64 = 0.0; for i in 0..m { let d = fit[i * c + j] - b.data[i * c + j]; acc = acc + d * d }; left.push(acc) }
+    }
+    let k = left.len()
+    let dims = b.dims.clone()
+    dims[0] = n
+    Lstsq { x: from_vec(move x, dims)?, residuals: from_vec(move left, [k])?, rank, s: svd(a)?.s }
+}
+/// `a` multiplied by itself `n` times; negative powers use the inverse.
+pub fn matrix_power(a: Array<f64>, n: i64) -> Array<f64> from {} fails { Error } {
+    let size = square(a)?
+    let base = if n < 0 { inv(a)? } else { a.clone() }
+    let out = eye(size)?
+    let left = if n < 0 { (-n).to_u64() } else { n.to_u64() }
+    while left > 0 {
+        if left % 2 == 1 { out = out.dot(base)? }
+        left = left / 2
+        if left > 0 { base = base.dot(base)? }
+    }
+    move out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Norm { Fro, Nuc, One, Two, Inf }
+/// Euclidean length of all the elements.
+pub fn norm(a: Array<f64>) -> f64 { let r: f64 = 0.0; for x in a.data { r = r.hypot(x) }; r }
+/// Matrix norms: `One` is the largest column sum, `Inf` the largest row sum, `Two` the largest
+/// singular value and `Nuc` the sum of singular values.
+pub fn matrix_norm(a: Array<f64>, ord: Norm) -> f64 fails { Error } {
+    let _ = matrix(a)?
+    match ord {
+        .Fro => norm(a),
+        .One => a.absolute()?.sum_axis(0)?.max()?,
+        .Inf => a.absolute()?.sum_axis(1)?.max()?,
+        .Two => svd(a)?.s.max()?,
+        .Nuc => svd(a)?.s.sum(),
+    }
+}
+/// Ratio of the largest to the smallest singular value.
+pub fn cond(a: Array<f64>) -> f64 fails { Error } { let s = svd(a)?.s; s.max()? / s.min()? }

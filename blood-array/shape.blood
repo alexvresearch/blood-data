@@ -1,0 +1,249 @@
+/// Joining, rearranging, sorting and searching, named as in NumPy.
+namespace nd
+
+/// Joins views along an existing axis.
+pub fn concatenate<T: Elem + std.Copy>(parts: [View<T>], axis: i64 = 0) -> Array<T> from {} fails { Error } {
+    if parts.is_empty() { fail Error.Empty }
+    let own: Vec<Array<T>> = []
+    for p in parts { own.push(p.to_array()?) }
+    join(own, axis_of(axis, parts[0].dims.len())?)?
+}
+/// Joins equal-shaped views along a new axis.
+pub fn stack<T: Elem + std.Copy>(parts: [View<T>], axis: i64 = 0) -> Array<T> from {} fails { Error } {
+    if parts.is_empty() { fail Error.Empty }
+    let k = axis_of(axis, parts[0].dims.len() + 1)?
+    let own: Vec<Array<T>> = []
+    for p in parts {
+        if p.dims != parts[0].dims { fail Error.ShapeMismatch { left: parts[0].dims.clone(), right: p.dims.clone() } }
+        own.push(p.expand_dims(k.to_i64())?.to_array()?)
+    }
+    join(own, k)?
+}
+priv fn join<T: Elem + std.Copy>(parts: [Array<T>], k: u64) -> Array<T> from {} fails { Error } {
+    let dims = parts[0].dims.clone()
+    dims[k] = 0
+    for p in parts {
+        let same = p.dims.len() == dims.len()
+        if same { for i in 0..dims.len() { if i != k && p.dims[i] != dims[i] { same = false } } }
+        if !same { fail Error.ShapeMismatch { left: parts[0].dims.clone(), right: p.dims.clone() } }
+        dims[k] = dims[k] + p.dims[k]
+    }
+    let total = count(dims)?
+    let before: u64 = 1
+    for i in 0..k { before = before * dims[i] }
+    let out: Vec<T> = Vec.with_capacity<T>(total)
+    if total > 0 { for b in 0..before { for p in parts {
+        let run = p.data.len() / before
+        for j in 0..run { out.push(p.data[b * run + j].own()) }
+    } } }
+    Array { data: move out, dims: move dims }
+}
+/// Splits into `sections` nearly equal pieces, with longer pieces first.
+pub fn View.array_split<T: Elem + std.Copy>(v: View<T>, sections: u64, axis: i64 = 0) -> Vec<Array<T>> from {} fails { Error } {
+    let len = axis_length(v, axis)?
+    if sections == 0 { fail Error.BadArgument { name: "sections" } }
+    let out: Vec<Array<T>> = []
+    let at: u64 = 0
+    for i in 0..sections {
+        let size = len / sections + (if i < len % sections { 1 } else { 0 })
+        out.push(v.slice(axis, at.to_i64(), (at + size).to_i64())?.to_array()?)
+        at = at + size
+    }
+    move out
+}
+/// Elements at `index` along `axis`; negative positions count from the end.
+pub fn View.take<T: Elem + std.Copy>(v: View<T>, index: [i64], axis: i64) -> Array<T> from {} fails { Error } {
+    let n = axis_length(v, axis)?.to_i64()
+    for i in index { if i >= n || i < -n { fail Error.OutOfBounds { index: i, len: n.to_u64() } } }
+    v.map_lanes(axis, index.len()) { (xs: [T], mut out: [T]) -> () =>
+        for j in 0..index.len() { out[j] = xs[(if index[j] < 0 { index[j] + n } else { index[j] }).to_u64()] }
+    }?
+}
+/// Moves elements `by` places along `axis`, wrapping around.
+pub fn View.roll<T: Elem + std.Copy>(v: View<T>, by: i64, axis: i64) -> Array<T> from {} fails { Error } {
+    let n = axis_length(v, axis)?
+    if n == 0 { return v.to_array()? }
+    let len = n.to_i64()
+    let start = ((by % len + len) % len).to_u64()
+    v.map_lanes(axis, n) { (xs: [T], mut out: [T]) -> () => for i in 0..n { out[(i + start) % n] = xs[i] } }?
+}
+/// Repeats each element `times` times along `axis`.
+pub fn View.repeat<T: Elem + std.Copy>(v: View<T>, times: u64, axis: i64) -> Array<T> from {} fails { Error } {
+    let n = axis_length(v, axis)?
+    v.map_lanes(axis, n * times) { (xs: [T], mut out: [T]) -> () => for i in 0..out.len() { out[i] = xs[i / times] } }?
+}
+/// Lays out copies of the whole view, `reps[i]` along axis `i`.
+pub fn View.tile<T: Elem + std.Copy>(v: View<T>, reps: [u64]) -> Array<T> from {} fails { Error } {
+    let n = std.num.max(reps.len(), v.dims.len())
+    let dims = [if i + v.dims.len() < n { 1 } else { v.dims[i + v.dims.len() - n] } for i in 0..n]
+    let out = v.to_array()?.reshape(dims)?
+    for i in 0..n {
+        let r = if i + reps.len() < n { 1 } else { reps[i + reps.len() - n] }
+        let len = dims[i]
+        if r != 1 { out = out.view().map_lanes(i.to_i64(), len * r) { (xs: [T], mut dst: [T]) -> () => for j in 0..dst.len() { dst[j] = xs[j % len] } }? }
+    }
+    move out
+}
+/// Surrounds the view with `value`; `widths[i]` is `(before, after)` for axis `i`.
+pub fn View.pad<T: Elem + std.Copy>(v: View<T>, widths: [(u64, u64)], value: T) -> Array<T> from {} fails { Error } {
+    if widths.len() != v.dims.len() { fail Error.BadLength { expected: v.dims.len(), actual: widths.len() } }
+    let out = v.to_array()?
+    for k in 0..widths.len() {
+        let lead = widths[k].0
+        let len = out.dims[k]
+        out = out.view().map_lanes(k.to_i64(), lead + len + widths[k].1) { (xs: [T], mut dst: [T]) -> () =>
+            for j in 0..dst.len() { dst[j] = if j >= lead && j < lead + len { xs[j - lead] } else { value } }
+        }?
+    }
+    move out
+}
+/// Zeroes everything above diagonal `k`.
+pub fn View.tril<T: Elem + std.Copy>(v: View<T>, k: i64 = 0) -> Array<T> from {} fails { Error } { v.triangle(k, true)? }
+/// Zeroes everything below diagonal `k`.
+pub fn View.triu<T: Elem + std.Copy>(v: View<T>, k: i64 = 0) -> Array<T> from {} fails { Error } { v.triangle(k, false)? }
+priv fn View.triangle<T: Elem + std.Copy>(v: View<T>, k: i64, lower: bool) -> Array<T> from {} fails { Error } {
+    if v.dims.len() != 2 { fail Error.BadAxis { axis: 1, ndim: v.dims.len() } }
+    let out = v.to_array()?
+    let cols = v.dims[1]
+    for i in 0..v.dims[0] { for j in 0..cols {
+        let d = j.to_i64() - i.to_i64()
+        if if lower { d > k } else { d < k } { out.data[i * cols + j] = Elem.zero<T>() }
+    } }
+    move out
+}
+/// A square matrix with these values on diagonal `k`.
+pub fn Array.diag<T: Elem + std.Copy>(a: Array<T>, k: i64 = 0) -> Array<T> from {} fails { Error } {
+    if a.dims.len() != 1 { fail Error.BadAxis { axis: 0, ndim: a.dims.len() } }
+    let lead = std.num.max(k, 0).to_u64()
+    let down = std.num.max(-k, 0).to_u64()
+    let n = a.data.len() + lead + down
+    let out = zeros_of<T>([n, n])?
+    for i in 0..a.data.len() { out.data[(i + down) * n + i + lead] = a.data[i].own() }
+    move out
+}
+pub fn View.trace<T: Elem + Num + std.Copy>(v: View<T>) -> T from {} fails { Error } { v.diagonal(0)?.to_array()?.sum() }
+/// Quarter turns counterclockwise of a 2-D view.
+pub fn View.rot90<T: Elem + std.Copy>(v: View<T>, k: i64 = 1) -> Array<T> from {} fails { Error } {
+    let turns = (k % 4 + 4) % 4
+    if turns == 0 { return v.to_array()? }
+    let once = v.flip(if turns == 1 { 1 } else { 0 })?
+    if turns == 2 {
+        let twice = once.flip(1)?
+        return twice.to_array()?
+    }
+    let turned = once.swapaxes(0, 1)?
+    turned.to_array()?
+}
+/// Coordinate grids for 1-D `x` and `y`: both results are `y.size() x x.size()`.
+pub fn meshgrid<T: Elem + std.Copy>(x: Array<T>, y: Array<T>) -> (Array<T>, Array<T>) from {} fails { Error } {
+    let shape: Vec<u64> = [y.data.len(), x.data.len()]
+    let across = x.view()
+    let wide = across.broadcast_to(shape)?
+    let down = y.view()
+    let column = down.expand_dims(-1)?
+    let tall = column.broadcast_to(shape)?
+    (wide.to_array()?, tall.to_array()?)
+}
+
+// --- Selecting ---
+
+/// Elements where `mask`, which has the same shape, is true.
+pub fn Array.compress<T: Elem + std.Copy>(a: Array<T>, mask: Array<bool>) -> Array<T> from {} fails { Error } {
+    if a.dims != mask.dims { fail Error.ShapeMismatch { left: a.dims.clone(), right: mask.dims.clone() } }
+    let out: Vec<T> = []
+    for i in 0..a.data.len() { if mask.data[i] { out.push(a.data[i].own()) } }
+    let n = out.len()
+    from_vec(move out, [n])?
+}
+/// Index of each nonzero element, one row per element.
+pub fn Array.argwhere<T: Elem + std.Copy>(a: Array<T>) -> Array<i64> from {} fails { Error } {
+    let out: Vec<i64> = []
+    let hits: u64 = 0
+    for flat in 0..a.data.len() {
+        if a.data[flat].same(Elem.zero<T>()) { continue }
+        hits = hits + 1
+        let at = [0i64 for _ in 0..a.dims.len()]
+        let left = flat
+        for k in 0..a.dims.len() { let i = a.dims.len() - 1 - k; at[i] = (left % a.dims[i]).to_i64(); left = left / a.dims[i] }
+        for x in at { out.push(x) }
+    }
+    from_vec(move out, [hits, a.dims.len()])?
+}
+pub fn Array.flatnonzero<T: Elem + std.Copy>(a: Array<T>) -> Array<i64> from {} fails { Error } {
+    let out = [i.to_i64() for i in 0..a.data.len() if !a.data[i].same(Elem.zero<T>())]
+    let n = out.len()
+    from_vec(move out, [n])?
+}
+
+// --- Sorting and searching. NaN sorts last. ---
+
+priv fn order_of<T: Elem + std.Copy>(a: T, b: T) -> Ordering { if a.before(b) { .Less } else if b.before(a) { .Greater } else { .Equal } }
+pub fn View.sort<T: Elem + std.Copy>(v: View<T>, axis: i64 = -1) -> Array<T> from {} fails { Error } {
+    v.map_lanes(axis, axis_length(v, axis)?) { (xs: [T], mut out: [T]) -> () =>
+        for i in 0..xs.len() { out[i] = xs[i] }
+        std.slice.sort_unstable_by(mut out) { a, b => order_of(a, b) }
+    }?
+}
+/// Positions that would sort each lane; equal elements keep their order.
+pub fn View.argsort<T: Elem + std.Copy>(v: View<T>, axis: i64 = -1) -> Array<i64> from {} fails { Error } {
+    v.map_lanes(axis, axis_length(v, axis)?) { (xs: [T], mut out: [i64]) -> () =>
+        for i in 0..xs.len() { out[i] = i.to_i64() }
+        std.slice.sort_by(mut out) { a, b => order_of(xs[a.to_u64()], xs[b.to_u64()]) }
+    }?
+}
+pub fn Array.sort<T: Elem + std.Copy>(a: Array<T>, axis: i64 = -1) -> Array<T> from {} fails { Error } { a.view().sort(axis)? }
+pub fn Array.argsort<T: Elem + std.Copy>(a: Array<T>, axis: i64 = -1) -> Array<i64> from {} fails { Error } { a.view().argsort(axis)? }
+
+pub struct Unique<T> { pub values: Array<T>, pub index: Array<i64>, pub inverse: Array<i64>, pub counts: Array<i64> }
+/// Sorted distinct elements, with the first position, the count, and which value each element is.
+pub fn Array.unique_all<T: Elem + std.Copy>(a: Array<T>) -> Unique<T> from {} fails { Error } {
+    let n = a.data.len()
+    let flat = a.clone().reshape([n])?
+    let order = flat.argsort()?
+    let values: Vec<T> = []
+    let index: Vec<i64> = []
+    let counts: Vec<i64> = []
+    let inverse: Vec<i64> = Vec.filled(n, 0)
+    for i in 0..n {
+        let at = order.data[i].to_u64()
+        let last = values.len()
+        // Every NaN counts as the same value.
+        let new = last == 0 || order_of(values[last - 1], a.data[at]) != Ordering.Equal
+        if new { values.push(a.data[at].own()); index.push(at.to_i64()); counts.push(0) }
+        let k = values.len() - 1
+        counts[k] = counts[k] + 1
+        inverse[at] = k.to_i64()
+    }
+    let k = values.len()
+    Unique { values: from_vec(move values, [k])?, index: from_vec(move index, [k])?, inverse: from_vec(move inverse, a.dims)?, counts: from_vec(move counts, [k])? }
+}
+pub fn Array.unique<T: Elem + std.Copy>(a: Array<T>) -> Array<T> from {} fails { Error } { let u = a.unique_all()?; let Unique { values, .. } = move u; move values }
+
+/// Where each of `v` would go in the sorted 1-D `a`: before equal elements, or after if `right`.
+pub fn Array.searchsorted<T: Elem + std.Copy>(a: Array<T>, v: Array<T>, right: bool = false) -> Array<i64> from {} fails { Error } {
+    v.view().map { x =>
+        let lo: u64 = 0
+        let hi = a.data.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if if right { !x.before(a.data[mid]) } else { a.data[mid].before(x) } { lo = mid + 1 } else { hi = mid }
+        }
+        lo.to_i64()
+    }?
+}
+/// Straight-line interpolation of the points `(xp, fp)`; `xp` must increase.
+pub fn Array.interp(x: Array<f64>, xp: Array<f64>, fp: Array<f64>) -> Array<f64> from {} fails { Error } {
+    let n = xp.data.len()
+    if n == 0 || n != fp.data.len() { fail Error.BadLength { expected: n, actual: fp.data.len() } }
+    let at = xp.searchsorted(x, true)?
+    let out: Vec<f64> = []
+    for i in 0..x.data.len() {
+        let t = x.data[i]
+        let k = at.data[i].to_u64()
+        if t != t && n > 1 { out.push(t); continue }
+        if k == 0 || n == 1 { out.push(fp.data[0]); continue }
+        if k == n { out.push(fp.data[n - 1]); continue }
+        out.push(fp.data[k - 1] + (fp.data[k] - fp.data[k - 1]) / (xp.data[k] - xp.data[k - 1]) * (t - xp.data[k - 1]))
+    }
+    from_vec(move out, x.dims)?
+}

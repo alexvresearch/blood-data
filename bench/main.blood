@@ -2,26 +2,26 @@
 namespace bench
 
 struct Data {
-    square: nd.Array,
-    other: nd.Array,
-    row: nd.Array,
-    small: nd.Array,
-    wide: nd.Array,
+    square: nd.Array<f64>,
+    other: nd.Array<f64>,
+    row: nd.Array<f64>,
+    small: nd.Array<f64>,
+    wide: nd.Array<f64>,
     target: Vec<f64>,
     labels: Vec<bool>,
-    queries: nd.Array,
-    known: nd.Array,
+    queries: nd.Array<f64>,
+    known: nd.Array<f64>,
     classes: Vec<u64>,
     table: df.Frame,
     lookup: df.Frame,
     csv_text: std.bytes.Bytes,
-    weights: nd.Array,
-    batch: nd.Array,
+    weights: nd.Array<f64>,
+    batch: nd.Array<f64>,
 }
 
-fn noise(mut rng: std.rand.Rng, shape: [u64]) -> nd.Array fails { nd.Error } {
+fn noise(mut rng: std.rand.Rng, shape: [u64]) -> nd.Array<f64> fails { nd.Error } {
     let n = nd.count(shape)?
-    nd.from_vec([rng.range_f64(-1.0, 1.0) for _ in 0..n], shape)?
+    nd.from_vec<f64>([rng.range_f64(-1.0, 1.0) for _ in 0..n], shape)?
 }
 
 fn setup() -> Data fails { nd.Error, df.Error } {

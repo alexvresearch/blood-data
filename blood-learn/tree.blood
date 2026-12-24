@@ -12,7 +12,7 @@ pub struct Tree { priv nodes: Vec<Node>, priv cols: u64 }
 /// Fits a tree by choosing, at each node, the split with the lowest Gini impurity. Ties go to
 /// the earlier column, then the lower cut. Growth stops when a node holds one class, reaches
 /// `max_depth`, or cannot be split with `min_leaf` rows on both sides.
-pub fn fit_tree(x: nd.Array, labels: [u64], max_depth: u64 = 16, min_leaf: u64 = 1) -> Tree
+pub fn fit_tree(x: nd.Array<f64>, labels: [u64], max_depth: u64 = 16, min_leaf: u64 = 1) -> Tree
     fails { Error }
 {
     let (rows, cols) = table(x)?
@@ -91,7 +91,7 @@ priv fn best_cut(v: [f64], cols: u64, class: [u64], here: [u64], tally: [u64], m
     best
 }
 
-pub fn Tree.predict(t: Tree, x: nd.Array) -> Vec<u64> fails { Error } {
+pub fn Tree.predict(t: Tree, x: nd.Array<f64>) -> Vec<u64> fails { Error } {
     let (rows, cols) = table(x)?
     if cols != t.cols { fail Error.BadLength { expected: t.cols, actual: cols } }
     let v = x.values()

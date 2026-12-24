@@ -1,6 +1,6 @@
-/// `nd`: n-dimensional `f64` arrays with zero-copy views, broadcasting, reductions and matmul.
+/// `nd`: n-dimensional arrays that follow NumPy: views, broadcasting, statistics and linear algebra.
 Package {
     name: "nd"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [Dep { name: "blas", source: .Blood }]
 }

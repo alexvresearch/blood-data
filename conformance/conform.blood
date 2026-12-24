@@ -1,0 +1,352 @@
+/// Replays results recorded from the original Python libraries and compares them.
+namespace conform
+
+/// An element type that can be read from the case file.
+pub trait Cell {
+    fn read(s: str) -> Self fails { std.Malformed }
+    fn whole(a: Self) -> i64
+}
+impl Cell for f64 { fn read(s: str) -> f64 fails { std.Malformed } { std.num.parse_f64(s)? } fn whole(a: f64) -> i64 { 0 } }
+impl Cell for f32 { fn read(s: str) -> f32 fails { std.Malformed } { std.num.parse_f64(s)?.to_f32() } fn whole(a: f32) -> i64 { 0 } }
+impl Cell for i64 { fn read(s: str) -> i64 fails { std.Malformed } { try { std.num.parse_i64(s)? } catch { std.Overflow {} => 0, _ => ? } } fn whole(a: i64) -> i64 { a } }
+impl Cell for bool { fn read(s: str) -> bool fails { std.Malformed } { s == "1" } fn whole(a: bool) -> i64 { 0 } }
+
+/// One result, kept both as `f64` and as `i64` so that large integers compare exactly.
+struct Out { dims: Vec<u64>, reals: Vec<f64>, ints: Vec<i64>, exact: bool }
+
+fn out<T: nd.Elem + std.Copy>(a: nd.Array<T>) -> Out {
+    Out { dims: a.shape().to_vec(), reals: [x.to_float() for x in a.values()], ints: [], exact: false }
+}
+fn outi(a: nd.Array<i64>) -> Out {
+    Out { dims: a.shape().to_vec(), reals: [], ints: a.values().to_vec(), exact: true }
+}
+fn one(x: f64) -> Vec<Out> { [Out { dims: [], reals: [x], ints: [], exact: false }] }
+fn onei(x: i64) -> Vec<Out> { [Out { dims: [], reals: [], ints: [x], exact: true }] }
+/// Keeps `i64` results exact and turns everything else into `f64`.
+fn same<T: nd.Elem + Cell + std.Copy>(a: nd.Array<T>, kind: str) -> Vec<Out> {
+    let r = out(a)
+    if kind == "i64" { r.ints = [x.whole() for x in a.values()]; r.exact = true }
+    [move r]
+}
+fn scalar<T: nd.Elem + Cell + std.Copy>(x: T, kind: str) -> Vec<Out> {
+    if kind == "i64" { onei(x.whole()) } else { one(x.to_float()) }
+}
+
+fn shape_of(s: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let dims: Vec<u64> = []
+    if s.is_empty() { return move dims }
+    for d in std.text.split(s, "x") { dims.push(std.num.parse_u64(d)?) }
+    move dims
+}
+fn read<T: nd.Elem + Cell + std.Copy>(s: str) -> nd.Array<T> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound } {
+    let p = std.text.split_once(s, ":")?
+    let data: Vec<T> = []
+    if !p.after.is_empty() { for w in std.text.split(p.after, " ") { data.push(Cell.read<T>(w)?) } }
+    nd.from_vec(move data, shape_of(p.before)?)?
+}
+
+fn on_any<T: nd.Elem + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+    let a: nd.Array<T> = read(src[0])?
+    let v = a.view()
+    let k = if p.is_empty() { 0 } else { p[0].to_i64() }
+    let k2 = if p.len() < 2 { 0 } else { p[1].to_i64() }
+    match op {
+        "equal" => [out(a.equal(read<T>(src[1])?)?)],
+        "not_equal" => [out(a.not_equal(read<T>(src[1])?)?)],
+        "less" => [out(a.less(read<T>(src[1])?)?)],
+        "greater" => [out(a.greater(read<T>(src[1])?)?)],
+        "less_equal" => [out(a.less_equal(read<T>(src[1])?)?)],
+        "greater_equal" => [out(a.greater_equal(read<T>(src[1])?)?)],
+        "isclose" => [out(a.isclose(read<T>(src[1])?)?)],
+        "isnan" => [out(a.isnan()?)],
+        "isfinite" => [out(a.isfinite()?)],
+        "isinf" => [out(a.isinf()?)],
+        "argmin" => onei(a.argmin()?),
+        "argmax" => onei(a.argmax()?),
+        "mean" => one(a.mean()?),
+        "var" => one(a.var()),
+        "std" => one(a.std()),
+        "median" => one(a.median()),
+        "count_nonzero" => onei(a.count_nonzero().to_i64()),
+        "nansum" => one(a.nansum()),
+        "nanmean" => one(a.nanmean()),
+        "nanvar" => one(a.nanvar()),
+        "nanmedian" => one(a.nanmedian()),
+        "nanmin" => one(a.nanmin()?),
+        "nanmax" => one(a.nanmax()?),
+        "quantile" => one(a.quantile(p[0])?),
+        "percentile_axis" => [out(v.percentile_axis(p[0], k2)?)],
+        "var_ddof" => [out(a.var_axis(k, k2.to_u64())?)],
+        "mean_axis" => [out(a.mean_axis(k)?)],
+        "var_axis" => [out(a.var_axis(k)?)],
+        "std_axis" => [out(a.std_axis(k)?)],
+        "median_axis" => [out(a.median_axis(k)?)],
+        "nansum_axis" => [out(a.nansum_axis(k)?)],
+        "nanmean_axis" => [out(a.nanmean_axis(k)?)],
+        "argmin_axis" => [outi(a.argmin_axis(k)?)],
+        "argmax_axis" => [outi(a.argmax_axis(k)?)],
+        "sort" => same(a.sort(k)?, kind),
+        "argsort" => [outi(a.argsort(k)?)],
+        "roll" => same(v.roll(k, k2)?, kind),
+        "repeat" => same(v.repeat(k.to_u64(), k2)?, kind),
+        "take" => same(v.take(read<i64>(src[1])?.values(), k)?, kind),
+        "array_split" => [same(x, kind)[0].clone() for x in v.array_split(k.to_u64(), k2)?],
+        "flip" => same(v.flip(k)?.to_array()?, kind),
+        "moveaxis" => same(v.moveaxis(k, k2)?.to_array()?, kind),
+        "swapaxes" => same(v.swapaxes(k, k2)?.to_array()?, kind),
+        "slice" => same(v.slice(k, k2, p[2].to_i64(), p[3].to_i64())?.to_array()?, kind),
+        "expand_dims" => same(v.expand_dims(k)?.to_array()?, kind),
+        "squeeze" => same(v.squeeze().to_array()?, kind),
+        "argwhere" => [outi(a.argwhere()?)],
+        "flatnonzero" => [outi(a.flatnonzero()?)],
+        "tile" => {
+            let reps = [x.to_u64() for x in p]
+            same(v.tile(reps)?, kind)
+        },
+        "compress" => same(a.compress(read<bool>(src[1])?)?, kind),
+        "pad" => {
+            let w = [(p[2 * i].to_u64(), p[2 * i + 1].to_u64()) for i in 0..p.len() / 2]
+            same(v.pad(w, nd.Elem.of_float<T>(7.0))?, kind)
+        },
+        "astype_f64" => [out(a.astype<f64, T>())],
+        "astype_f32" => [out(a.astype<f32, T>())],
+        "astype_i64" => [outi(a.astype<i64, T>())],
+        "astype_bool" => [out(a.astype<bool, T>())],
+        "diagonal" => same(v.diagonal(k)?.to_array()?, kind),
+        "tril" => same(v.tril(k)?, kind),
+        "triu" => same(v.triu(k)?, kind),
+        "rot90" => same(v.rot90(k)?, kind),
+        "diag" => same(a.diag(k)?, kind),
+        "searchsorted" => [outi(a.searchsorted(read<T>(src[1])?, k == 1)?)],
+        "array_equal" => one(if a.array_equal(read<T>(src[1])?) { 1.0 } else { 0.0 }),
+        "meshgrid" => {
+            let (g, h) = nd.meshgrid(a, read<T>(src[1])?)?
+            [same(g, kind)[0].clone(), same(h, kind)[0].clone()]
+        },
+        "concatenate" => {
+            let b = read<T>(src[1])?
+            same(nd.concatenate([a.view(), b.view(), a.view()], k)?, kind)
+        },
+        "stack" => {
+            let b = read<T>(src[1])?
+            same(nd.stack([a.view(), b.view()], k)?, kind)
+        },
+        "unique" => {
+            let u = a.unique_all()?
+            [same(u.values, kind)[0].clone(), outi(u.index), outi(u.inverse), outi(u.counts)]
+        },
+        _ => fail UnknownOp { name: op.clone() },
+    }
+}
+
+fn on_number<T: nd.Elem + nd.Num + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+    let a: nd.Array<T> = read(src[0])?
+    let v = a.view()
+    let k = if p.is_empty() { 0 } else { p[0].to_i64() }
+    let k2 = if p.len() < 2 { 0 } else { p[1].to_i64() }
+    match op {
+        "negative" => same(a.negative()?, kind),
+        "absolute" => same(a.absolute()?, kind),
+        "square" => same(a.square()?, kind),
+        "sign" => same(a.sign()?, kind),
+        "add" => same(a.add(read<T>(src[1])?)?, kind),
+        "sub" => same(a.sub(read<T>(src[1])?)?, kind),
+        "mul" => same(a.mul(read<T>(src[1])?)?, kind),
+        "maximum" => same(a.maximum(read<T>(src[1])?)?, kind),
+        "minimum" => same(a.minimum(read<T>(src[1])?)?, kind),
+        "dot" => same(a.dot(read<T>(src[1])?)?, kind),
+        "kron" => same(a.kron(read<T>(src[1])?)?, kind),
+        "outer" => same(a.outer(read<T>(src[1])?)?, kind),
+        "clip" => same(a.clip(nd.Elem.of_float<T>(p[0]), nd.Elem.of_float<T>(p[1]))?, kind),
+        "sum" => scalar(a.sum(), kind),
+        "prod" => scalar(a.prod(), kind),
+        "min" => scalar(a.min()?, kind),
+        "max" => scalar(a.max()?, kind),
+        "ptp" => scalar(a.ptp()?, kind),
+        "trace" => scalar(v.trace()?, kind),
+        "sum_axis" => same(a.sum_axis(k)?, kind),
+        "prod_axis" => same(a.prod_axis(k)?, kind),
+        "min_axis" => same(a.min_axis(k)?, kind),
+        "max_axis" => same(a.max_axis(k)?, kind),
+        "cumsum" => same(v.cumsum(k)?, kind),
+        "cumprod" => same(v.cumprod(k)?, kind),
+        "diff" => same(v.diff(k.to_u64(), k2)?, kind),
+        _ => on_any<T>(op, kind, p, src)?,
+    }
+}
+
+fn on_real<T: nd.Elem + nd.Num + nd.Real + Cell + std.Copy>(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+    let a: nd.Array<T> = read(src[0])?
+    let v = a.view()
+    let k = if p.is_empty() { 0 } else { p[0].to_i64() }
+    let k2 = if p.len() < 2 { 0 } else { p[1].to_i64() }
+    match op {
+        "sqrt" => same(a.sqrt()?, kind),
+        "cbrt" => same(a.cbrt()?, kind),
+        "exp" => same(a.exp()?, kind),
+        "exp2" => same(a.exp2()?, kind),
+        "expm1" => same(a.expm1()?, kind),
+        "log" => same(a.log()?, kind),
+        "log2" => same(a.log2()?, kind),
+        "log10" => same(a.log10()?, kind),
+        "log1p" => same(a.log1p()?, kind),
+        "sin" => same(a.sin()?, kind),
+        "cos" => same(a.cos()?, kind),
+        "tan" => same(a.tan()?, kind),
+        "arcsin" => same(a.arcsin()?, kind),
+        "arccos" => same(a.arccos()?, kind),
+        "arctan" => same(a.arctan()?, kind),
+        "sinh" => same(a.sinh()?, kind),
+        "cosh" => same(a.cosh()?, kind),
+        "tanh" => same(a.tanh()?, kind),
+        "arcsinh" => same(a.arcsinh()?, kind),
+        "arccosh" => same(a.arccosh()?, kind),
+        "arctanh" => same(a.arctanh()?, kind),
+        "floor" => same(a.floor()?, kind),
+        "ceil" => same(a.ceil()?, kind),
+        "trunc" => same(a.trunc()?, kind),
+        "rint" => same(a.rint()?, kind),
+        "reciprocal" => same(a.reciprocal()?, kind),
+        "degrees" => same(a.degrees()?, kind),
+        "radians" => same(a.radians()?, kind),
+        "round" => same(v.round(k.to_u64())?, kind),
+        "div" => same(a.div(read<T>(src[1])?)?, kind),
+        "power" => same(a.power(read<T>(src[1])?)?, kind),
+        "floor_divide" => same(a.floor_divide(read<T>(src[1])?)?, kind),
+        "remainder" => same(a.remainder(read<T>(src[1])?)?, kind),
+        "hypot" => same(a.hypot(read<T>(src[1])?)?, kind),
+        "arctan2" => same(a.arctan2(read<T>(src[1])?)?, kind),
+        _ => on_number<T>(op, kind, p, src)?,
+    }
+}
+
+fn on_bool(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+    let a: nd.Array<bool> = read(src[0])?
+    let k = if p.is_empty() { 0 } else { p[0].to_i64() }
+    match op {
+        "logical_and" => [out(a.logical_and(read<bool>(src[1])?)?)],
+        "logical_or" => [out(a.logical_or(read<bool>(src[1])?)?)],
+        "logical_xor" => [out(a.logical_xor(read<bool>(src[1])?)?)],
+        "all" => one(if a.all() { 1.0 } else { 0.0 }),
+        "any" => one(if a.any() { 1.0 } else { 0.0 }),
+        "all_axis" => [out(a.view().all_axis(k)?)],
+        "any_axis" => [out(a.view().any_axis(k)?)],
+        _ => on_any<bool>(op, "bool", p, src)?,
+    }
+}
+
+fn on_int(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+    match op {
+        "int_power" => [outi(read<i64>(src[0])?.int_power(p[0].to_u64())?)],
+        "bincount" => [outi(read<i64>(src[0])?.bincount(p[0].to_u64())?)],
+        _ => on_number<i64>(op, "i64", p, src)?,
+    }
+}
+
+/// Functions that take or return `f64` only.
+fn on_f64(op: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+    match op {
+        "linspace" => return [out(nd.linspace(p[0], p[1], p[2].to_u64(), p[3] == 1.0))],
+        "arange_step" => return [out(nd.arange_step(p[0], p[1], p[2])?)],
+        "logspace" => return [out(nd.logspace(p[0], p[1], p[2].to_u64()))],
+        "geomspace" => return [out(nd.geomspace(p[0], p[1], p[2].to_u64())?)],
+        "eye_at" => return [out(nd.eye_at(p[0].to_u64(), p[1].to_u64(), p[2].to_i64())?)],
+        _ => {},
+    }
+    let a: nd.Array<f64> = read(src[0])?
+    match op {
+        "interp" => [out(a.interp(read<f64>(src[1])?, read<f64>(src[2])?)?)],
+        "gradient" => [out(a.gradient(p[0])?)],
+        "trapezoid" => one(a.trapezoid(p[0])),
+        "average" => one(a.average(read<f64>(src[1])?)?),
+        "histogram" => { let (n, e) = a.histogram(p[0].to_u64())?; [outi(n), out(e)] },
+        "cov" => [out(a.cov()?)],
+        "corrcoef" => [out(a.corrcoef()?)],
+        "det" => one(nd.det(a)?),
+        "solve" => [out(nd.solve(a, read<f64>(src[1])?)?)],
+        "inv" => [out(nd.inv(a)?)],
+        "slogdet" => { let (s, l) = nd.slogdet(a)?; [one(s)[0].clone(), one(l)[0].clone()] },
+        "cond" => one(nd.cond(a)?),
+        "matrix_power" => [out(nd.matrix_power(a, p[0].to_i64())?)],
+        "matrix_rank" => onei(nd.matrix_rank(a)?.to_i64()),
+        "eigvalsh" => { let (w, _) = nd.eigh(a)?; [out(w)] },
+        "cholesky" => [out(nd.cholesky(a)?)],
+        "matrix_norm" => {
+            let ord = match p[0].to_i64() { 0 => nd.Norm.Fro, 1 => nd.Norm.Nuc, 2 => nd.Norm.One, 3 => nd.Norm.Two, _ => nd.Norm.Inf }
+            one(nd.matrix_norm(a, ord)?)
+        },
+        "svdvals" => [out(nd.svd(a)?.s)],
+        "pinv" => [out(nd.pinv(a, 1e-10)?)],
+        "qr" => { let (q, r) = nd.qr(a)?; [out(q), out(r)] },
+        "lstsq" => { let l = nd.lstsq(a, read<f64>(src[1])?)?; [out(l.x), out(l.residuals), onei(l.rank.to_i64())[0].clone(), out(l.s)] },
+        _ => on_real<f64>(op, "f64", p, src)?,
+    }
+}
+
+fn where_case<T: nd.Elem + Cell + std.Copy>(kind: str, src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+    let c = read<bool>(src[0])?
+    let a = read<T>(src[1])?
+    let b = read<T>(src[2])?
+    same(nd.where_(c.view(), a.view(), b.view())?, kind)
+}
+
+fn run(op: str, kind: str, p: [f64], src: [str]) -> Vec<Out> fails { std.Malformed, std.Overflow, nd.Error, std.NotFound, UnknownOp } {
+    match kind {
+        "f64" => if op == "where" { where_case<f64>(kind, src)? } else { on_f64(op, p, src)? },
+        "f32" => if op == "where" { where_case<f32>(kind, src)? } else { on_real<f32>(op, kind, p, src)? },
+        "i64" => if op == "where" { where_case<i64>(kind, src)? } else { on_int(op, p, src)? },
+        _ => on_bool(op, p, src)?,
+    }
+}
+
+/// True when `got` is the recorded array: equal including the sign of zero when both
+/// tolerances are zero, and within `rtol * |expected| + atol` otherwise.
+fn matches(got: Out, want: str, rtol: f64, atol: f64) -> bool fails { std.Malformed, std.Overflow, std.NotFound } {
+    let p = std.text.split_once(want, ":")?
+    if got.dims != shape_of(p.before)? { return false }
+    let words: Vec<str> = if p.after.is_empty() { [] } else { std.text.split(p.after, " ") }
+    if words.len() != (if got.exact { got.ints.len() } else { got.reals.len() }) { return false }
+    for i in 0..words.len() {
+        if got.exact {
+            if got.ints[i] != std.num.parse_i64(words[i])? { return false }
+            continue
+        }
+        let x = got.reals[i]
+        let y = std.num.parse_f64(words[i])?
+        if x != x && y != y { continue }
+        if x == y {
+            if rtol == 0.0 && x.to_bits() != y.to_bits() { return false }
+            continue
+        }
+        if !(y.is_finite() && (x - y).abs() <= rtol * y.abs() + atol) { return false }
+    }
+    true
+}
+
+@derive(std.Eq, std.Show)
+pub enum Verdict { Same, Different, Unknown }
+
+/// Runs one line of the case file.
+pub fn check(line: str) -> Verdict fails { std.Malformed, std.Overflow, std.NotFound } {
+    let f = std.text.split(line, "\t")
+    let p: Vec<f64> = []
+    if !f[2].is_empty() { for w in std.text.split(f[2], " ") { p.push(std.num.parse_f64(w)?) } }
+    let src = std.text.split(f[3], ";")
+    let got = try { run(f[0], f[1], p, src)? } catch {
+        UnknownOp { .. } => return .Unknown,
+        std.Malformed { .. } => return .Unknown,
+        std.NotFound { .. } => return .Unknown,
+        std.Overflow {} => return .Unknown,
+        _ => return if f[4] == "!" { Verdict.Same } else { Verdict.Different },
+    }
+    if f[4] == "!" { return .Different }
+    let want = std.text.split(f[4], ";")
+    if want.len() != got.len() { return .Different }
+    let rtol = std.num.parse_f64(f[5])?
+    let atol = std.num.parse_f64(f[6])?
+    for i in 0..got.len() { if !matches(got[i], want[i], rtol, atol)? { return .Different } }
+    .Same
+}
+
+@derive(std.Eq, std.Show)
+pub struct UnknownOp { pub name: str }

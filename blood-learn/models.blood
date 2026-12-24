@@ -6,7 +6,7 @@ namespace learn
 pub struct Scaler { pub means: Vec<f64>, pub scales: Vec<f64> }
 
 /// Learns the means and population standard deviations. Constant columns are only shifted.
-pub fn fit_scaler(x: nd.Array) -> Scaler fails { Error } {
+pub fn fit_scaler(x: nd.Array<f64>) -> Scaler fails { Error } {
     let (rows, cols) = table(x)?
     let v = x.values()
     let means = column_means(v, rows, cols)
@@ -25,7 +25,7 @@ pub fn fit_scaler(x: nd.Array) -> Scaler fails { Error } {
     Scaler { means: move means, scales: move scales }
 }
 
-pub fn Scaler.transform(s: Scaler, x: nd.Array) -> nd.Array fails { Error, nd.Error } {
+pub fn Scaler.transform(s: Scaler, x: nd.Array<f64>) -> nd.Array<f64> fails { Error, nd.Error } {
     let (rows, cols) = table(x)?
     if cols != s.means.len() { fail Error.BadLength { expected: s.means.len(), actual: cols } }
     let v = x.values()
@@ -37,14 +37,14 @@ pub fn Scaler.transform(s: Scaler, x: nd.Array) -> nd.Array fails { Error, nd.Er
 pub struct Pca {
     pub means: Vec<f64>,
     /// `k x columns`; each row is a unit direction, largest variance first.
-    pub components: nd.Array,
+    pub components: nd.Array<f64>,
     /// Sample variance along each component.
     pub variances: Vec<f64>,
 }
 
 /// Principal component analysis keeping `k` components. Each component's sign makes its largest
 /// entry positive.
-pub fn fit_pca(x: nd.Array, k: u64) -> Pca fails { Error, nd.Error } {
+pub fn fit_pca(x: nd.Array<f64>, k: u64) -> Pca fails { Error, nd.Error } {
     let (rows, cols) = table(x)?
     if rows < 2 { fail Error.BadShape }
     if k == 0 || k > cols { fail Error.BadOption { name: "k" } }
@@ -73,7 +73,7 @@ pub fn fit_pca(x: nd.Array, k: u64) -> Pca fails { Error, nd.Error } {
     }
 }
 
-pub fn Pca.transform(p: Pca, x: nd.Array) -> nd.Array fails { Error, nd.Error } {
+pub fn Pca.transform(p: Pca, x: nd.Array<f64>) -> nd.Array<f64> fails { Error, nd.Error } {
     let (rows, cols) = table(x)?
     if cols != p.means.len() { fail Error.BadLength { expected: p.means.len(), actual: cols } }
     let k = p.variances.len()
@@ -91,9 +91,9 @@ pub fn Pca.transform(p: Pca, x: nd.Array) -> nd.Array fails { Error, nd.Error } 
 }
 
 /// Nearest-neighbour classifier. It keeps a copy of the training data.
-pub struct Knn { priv x: nd.Array, priv labels: Vec<u64>, priv k: u64 }
+pub struct Knn { priv x: nd.Array<f64>, priv labels: Vec<u64>, priv k: u64 }
 
-pub fn fit_knn(x: nd.Array, labels: [u64], k: u64) -> Knn fails { Error } {
+pub fn fit_knn(x: nd.Array<f64>, labels: [u64], k: u64) -> Knn fails { Error } {
     let (rows, _) = table(x)?
     if labels.len() != rows { fail Error.BadLength { expected: rows, actual: labels.len() } }
     if k == 0 || k > rows { fail Error.BadOption { name: "k" } }
@@ -102,7 +102,7 @@ pub fn fit_knn(x: nd.Array, labels: [u64], k: u64) -> Knn fails { Error } {
 
 /// The most common label among the `k` closest rows. Equal distances prefer the earlier
 /// training row, and tied votes the smaller label.
-pub fn Knn.predict(m: Knn, x: nd.Array) -> Vec<u64> fails { Error } {
+pub fn Knn.predict(m: Knn, x: nd.Array<f64>) -> Vec<u64> fails { Error } {
     let (rows, cols) = table(x)?
     let (known, width) = table(m.x)?
     if cols != width { fail Error.BadLength { expected: width, actual: cols } }
@@ -162,7 +162,7 @@ pub fn split_rows(rows: u64, test_share: f64, seed: u64) -> (Vec<u64>, Vec<u64>)
 }
 
 /// The chosen rows of a 2-D array.
-pub fn take_rows(x: nd.Array, rows: [u64]) -> nd.Array fails { Error, nd.Error } {
+pub fn take_rows(x: nd.Array<f64>, rows: [u64]) -> nd.Array<f64> fails { Error, nd.Error } {
     let (n, cols) = table(x)?
     let v = x.values()
     let out: Vec<f64> = []

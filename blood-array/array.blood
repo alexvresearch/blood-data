@@ -1,41 +1,49 @@
-/// N-dimensional `f64` arrays. `Array` owns row-major data; `View` borrows it with its own
-/// shape and strides, so transposing, slicing and broadcasting never copy elements.
+/// N-dimensional arrays. `Array` owns row-major data; `View` borrows it with its own shape and
+/// strides, so transposing, slicing, reversing and broadcasting never copy elements.
 namespace nd
 
 @derive(std.Eq, std.Show)
 pub enum Error {
     /// The element count does not match the shape.
     BadLength { expected: u64, actual: u64 },
-    /// Two shapes cannot be broadcast or multiplied together.
+    /// Two shapes cannot be combined.
     ShapeMismatch { left: Vec<u64>, right: Vec<u64> },
-    /// An axis was outside `0..ndim`.
-    BadAxis { axis: u64, ndim: u64 },
-    /// An index or slice bound was outside its axis, or the index had the wrong rank.
-    OutOfBounds { index: u64, len: u64 },
+    /// An axis was outside `-ndim..ndim`.
+    BadAxis { axis: i64, ndim: u64 },
+    /// An index was outside its axis, or had the wrong rank.
+    OutOfBounds { index: i64, len: u64 },
     /// A slice step was zero.
     ZeroStep,
     /// `permute` was not given each axis exactly once.
     BadPermutation,
-    /// The reduction has no value for zero elements.
+    /// The operation has no value for zero elements.
     Empty,
     /// The element count does not fit in `u64`.
     TooLarge,
+    BadArgument { name: str },
+    /// The matrix has no inverse, or is not positive definite for `cholesky`.
+    Singular,
+    NotConverged,
 }
 
 /// An owned, contiguous, row-major array.
 @derive(std.Eq, std.Show)
-pub struct Array {
-    priv data: Vec<f64>,
+pub struct Array<T> {
+    priv data: Vec<T>,
     priv dims: Vec<u64>,
 }
 
 /// A borrowed window onto an `Array`.
-pub struct View {
-    priv data: [f64],
+pub struct View<T> {
+    priv data: [T],
     priv dims: Vec<u64>,
-    priv strides: Vec<u64>,
+    priv strides: Vec<i64>,
     priv offset: u64,
 }
+
+/// Python's `start:stop:step`, where `None` means the end that `step` starts or finishes at.
+@derive(Copy, std.Eq, std.Show)
+pub struct Slice { pub start: Option<i64> = .None, pub stop: Option<i64> = .None, pub step: i64 = 1 }
 
 /// Number of elements in `shape` (1 for a zero-dimensional shape).
 pub fn count(shape: [u64]) -> u64 fails { Error } {
@@ -44,115 +52,173 @@ pub fn count(shape: [u64]) -> u64 fails { Error } {
     for d in shape {
         n = try { n.checked_mul(d)? } catch { std.Overflow {} => fail Error.TooLarge }
     }
+    // Strides are signed.
+    if n > i64.MAX.to_u64() { fail Error.TooLarge }
     n
 }
 
-priv fn row_major(shape: [u64]) -> Vec<u64> {
-    let out: Vec<u64> = [1u64 for _ in 0..shape.len()]
+priv fn row_major(shape: [u64]) -> Vec<i64> {
+    let out: Vec<i64> = [1i64 for _ in 0..shape.len()]
     // Strides of an array with a zero-length axis are never followed.
     for d in shape { if d == 0 { return move out } }
-    let step: u64 = 1
+    let step: i64 = 1
     for k in 0..shape.len() {
         let i = shape.len() - 1 - k
         out[i] = step
-        step = step * shape[i]
+        step = step * shape[i].to_i64()
     }
     move out
 }
 
+/// Turns an axis counted from either end into one counted from the front.
+priv fn axis_of(axis: i64, ndim: u64) -> u64 fails { Error } {
+    let n = ndim.to_i64()
+    if axis >= n || axis < -n { fail Error.BadAxis { axis, ndim } }
+    if axis < 0 { (axis + n).to_u64() } else { axis.to_u64() }
+}
+
 // --- Construction ---
 
-pub fn from_vec(move data: Vec<f64>, shape: [u64]) -> Array fails { Error } {
+pub fn from_vec<T: Elem + std.Copy>(move data: Vec<T>, shape: [u64]) -> Array<T> fails { Error } {
     let expected = count(shape)?
     if data.len() != expected { fail Error.BadLength { expected, actual: data.len() } }
     Array { data: move data, dims: shape.to_vec() }
 }
 
-pub fn full(shape: [u64], value: f64) -> Array fails { Error } {
+pub fn full<T: Elem + std.Copy>(shape: [u64], value: T) -> Array<T> from {} fails { Error } {
     let n = count(shape)?
-    Array { data: Vec.filled(n, value), dims: shape.to_vec() }
+    let data: Vec<T> = Vec.filled(n, Elem.zero<T>())
+    for i in 0..n { data[i] = value.own() }
+    Array { data: move data, dims: shape.to_vec() }
 }
 
-pub fn zeros(shape: [u64]) -> Array fails { Error } { full(shape, 0.0)? }
-
-pub fn ones(shape: [u64]) -> Array fails { Error } { full(shape, 1.0)? }
+pub fn zeros(shape: [u64]) -> Array<f64> from {} fails { Error } { zeros_of<f64>(shape)? }
+pub fn ones(shape: [u64]) -> Array<f64> from {} fails { Error } { full(shape, 1.0)? }
+/// Zeros of any element type: `nd.zeros_of<f32>(shape)`.
+pub fn zeros_of<T: Elem + std.Copy>(shape: [u64]) -> Array<T> from {} fails { Error } {
+    let n = count(shape)?
+    Array { data: Vec.filled(n, Elem.zero<T>()), dims: shape.to_vec() }
+}
+pub fn Array.zeros_like<T: Elem + std.Copy>(a: Array<T>) -> Array<T> from {} { Array { data: Vec.filled(a.data.len(), Elem.zero<T>()), dims: a.dims.clone() } }
+pub fn Array.ones_like<T: Elem + std.Copy>(a: Array<T>) -> Array<T> from {} { Array { data: Vec.filled(a.data.len(), Elem.one<T>()), dims: a.dims.clone() } }
 
 /// `[0, 1, .., n - 1]`.
-pub fn arange(n: u64) -> Array {
-    Array { data: [i.to_f64() for i in 0..n], dims: [n] }
+pub fn arange(n: u64) -> Array<f64> from {} { Array { data: [i.to_f64() for i in 0..n], dims: [n] } }
+
+/// `start, start + step, ..` up to but not including `stop`.
+pub fn arange_step(start: f64, stop: f64, step: f64) -> Array<f64> from {} fails { Error } {
+    let n = ((stop - start) / step).ceil()
+    if step == 0.0 || n != n || n > 1e15 { fail Error.BadArgument { name: "step" } }
+    let len = if n > 0.0 { n.to_u64() } else { 0 }
+    Array { data: [start + i.to_f64() * step for i in 0..len], dims: [len] }
+}
+
+/// `num` evenly spaced values from `start` to `stop`, including `stop` unless `endpoint` is off.
+pub fn linspace(start: f64, stop: f64, num: u64 = 50, endpoint: bool = true) -> Array<f64> from {} {
+    let parts = if endpoint && num > 0 { num - 1 } else { num }
+    let step = if parts > 0 { (stop - start) / parts.to_f64() } else { 0.0 }
+    let data = [start + i.to_f64() * step for i in 0..num]
+    if endpoint && num > 1 { data[num - 1] = stop }
+    Array { data: move data, dims: [num] }
+}
+
+pub fn logspace(start: f64, stop: f64, num: u64 = 50, base: f64 = 10.0) -> Array<f64> from {} {
+    let p = linspace(start, stop, num)
+    Array { data: [base.pow(x) for x in p.data], dims: [num] }
+}
+
+pub fn geomspace(start: f64, stop: f64, num: u64 = 50) -> Array<f64> from {} fails { Error } {
+    if !(start * stop > 0.0) { fail Error.BadArgument { name: "start" } }
+    let sign = if start < 0.0 { -1.0 } else { 1.0 }
+    let p = linspace((start * sign).log10(), (stop * sign).log10(), num)
+    let data = [sign * (10.0f64).pow(x) for x in p.data]
+    if num > 0 { data[0] = start }
+    if num > 1 { data[num - 1] = stop }
+    Array { data: move data, dims: [num] }
 }
 
 /// The `n x n` identity matrix.
-pub fn eye(n: u64) -> Array fails { Error } {
-    let out = zeros([n, n])?
-    for i in 0..n { out.data[i * n + i] = 1.0 }
+pub fn eye(n: u64) -> Array<f64> from {} fails { Error } { eye_at(n, n, 0)? }
+
+/// Ones on diagonal `k` of an `n x m` matrix; positive `k` is above the main diagonal.
+pub fn eye_at(n: u64, m: u64, k: i64) -> Array<f64> from {} fails { Error } {
+    let out = zeros([n, m])?
+    for i in 0..n {
+        let j = i.to_i64() + k
+        if j >= 0 && j < m.to_i64() { out.data[i * m + j.to_u64()] = 1.0 }
+    }
     move out
 }
 
 // --- Array ---
 
-pub fn Array.shape(a: Array) -> [u64] { a.dims.view_of() }
-pub fn Array.ndim(a: Array) -> u64 { a.dims.len() }
-pub fn Array.size(a: Array) -> u64 { a.data.len() }
+pub fn Array.shape<T: Elem + std.Copy>(a: Array<T>) -> [u64] { a.dims.view_of() }
+pub fn Array.ndim<T: Elem + std.Copy>(a: Array<T>) -> u64 { a.dims.len() }
+pub fn Array.size<T: Elem + std.Copy>(a: Array<T>) -> u64 { a.data.len() }
 /// The elements in row-major order.
-pub fn Array.values(a: Array) -> [f64] { a.data.view_of() }
+pub fn Array.values<T: Elem + std.Copy>(a: Array<T>) -> [T] { a.data.view_of() }
+pub fn Array.into_values<T: Elem + std.Copy>(move a: Array<T>) -> Vec<T> { move a.data }
 
-pub fn Array.view(a: Array) -> View {
-    View {
-        data: a.data.view_of(),
-        dims: a.dims.clone(),
-        strides: row_major(a.dims),
-        offset: 0,
-    }
+pub fn Array.view<T: Elem + std.Copy>(a: Array<T>) -> View<T> {
+    View { data: a.data.view_of(), dims: a.dims.clone(), strides: row_major(a.dims), offset: 0 }
 }
 
-pub fn Array.get(a: Array, index: [u64]) -> f64 fails { Error } {
-    let v = a.view()
-    v.get(index)?
+pub fn Array.get<T: Elem + std.Copy>(a: Array<T>, index: [u64]) -> T from {} fails { Error } {
+    let at = locate(a.dims, row_major(a.dims), index)?
+    a.data[at.to_u64()].own()
 }
 
-pub fn Array.set(mut a: Array, index: [u64], value: f64) fails { Error } {
-    let strides = row_major(a.dims)
-    let at = locate(a.dims, strides, index)?
-    a.data[at] = value
+pub fn Array.set<T: Elem + std.Copy>(mut a: Array<T>, index: [u64], value: T) fails { Error } {
+    let at = locate(a.dims, row_major(a.dims), index)?
+    a.data[at.to_u64()] = value
 }
 
 /// Reinterprets the same elements under a new shape, without copying.
-pub fn Array.reshape(move a: Array, shape: [u64]) -> Array fails { Error } {
+pub fn Array.reshape<T: Elem + std.Copy>(move a: Array<T>, shape: [u64]) -> Array<T> fails { Error } {
     let expected = count(shape)?
     if a.data.len() != expected { fail Error.BadLength { expected, actual: a.data.len() } }
     a.dims = shape.to_vec()
     move a
 }
 
+/// Converts every element to another type: `let b: nd.Array<f32> = a.astype()`.
+pub fn Array.astype<U: Elem + std.Copy, T: Elem + std.Copy>(a: Array<T>) -> Array<U> from {} {
+    let out: Vec<U> = Vec.filled(a.data.len(), Elem.zero<U>())
+    let src = a.data[0..out.len()]
+    for i in 0..src.len() { out[i] = Elem.of_float<U>(src[i].to_float()) }
+    Array { data: move out, dims: a.dims.clone() }
+}
+
 // --- View ---
 
-priv fn locate(dims: [u64], strides: [u64], index: [u64]) -> u64 fails { Error } {
+priv fn locate(dims: [u64], strides: [i64], index: [u64]) -> i64 fails { Error } {
     if index.len() != dims.len() {
-        fail Error.OutOfBounds { index: index.len(), len: dims.len() }
+        fail Error.OutOfBounds { index: index.len().to_i64(), len: dims.len() }
     }
-    let at: u64 = 0
+    let at: i64 = 0
     for i in 0..dims.len() {
-        if index[i] >= dims[i] { fail Error.OutOfBounds { index: index[i], len: dims[i] } }
-        at = at + index[i] * strides[i]
+        if index[i] >= dims[i] { fail Error.OutOfBounds { index: index[i].to_i64(), len: dims[i] } }
+        at = at + index[i].to_i64() * strides[i]
     }
     at
 }
 
-priv fn check_axis(axis: u64, ndim: u64) fails { Error } {
-    if axis >= ndim { fail Error.BadAxis { axis, ndim } }
+pub fn View.shape<T: Elem + std.Copy>(v: View<T>) -> [u64] { v.dims.view_of() }
+pub fn View.ndim<T: Elem + std.Copy>(v: View<T>) -> u64 { v.dims.len() }
+pub fn View.size<T: Elem + std.Copy>(v: View<T>) -> u64 {
+    let n: u64 = 1
+    for d in v.dims { if d == 0 { return 0 } }
+    for d in v.dims { n = n * d }
+    n
 }
 
-pub fn View.shape(v: View) -> [u64] { v.dims.view_of() }
-pub fn View.ndim(v: View) -> u64 { v.dims.len() }
-
-pub fn View.get(v: View, index: [u64]) -> f64 fails { Error } {
+pub fn View.get<T: Elem + std.Copy>(v: View<T>, index: [u64]) -> T from {} fails { Error } {
     let at = locate(v.dims, v.strides, index)?
-    v.data[v.offset + at]
+    v.data[(v.offset.to_i64() + at).to_u64()].own()
 }
 
 /// Reorders the axes: `axes[i]` is the old axis that becomes axis `i`.
-pub fn View.permute(v: View, axes: [u64]) -> View fails { Error } {
+pub fn View.permute<T: Elem + std.Copy>(v: View<T>, axes: [u64]) -> View<T> fails { Error } {
     let n = v.dims.len()
     if axes.len() != n { fail Error.BadPermutation }
     let seen = [false for _ in 0..n]
@@ -160,16 +226,11 @@ pub fn View.permute(v: View, axes: [u64]) -> View fails { Error } {
         if a >= n || seen[a] { fail Error.BadPermutation }
         seen[a] = true
     }
-    View {
-        data: v.data,
-        dims: [v.dims[a] for a in axes],
-        strides: [v.strides[a] for a in axes],
-        offset: v.offset,
-    }
+    View { data: v.data, dims: [v.dims[a] for a in axes], strides: [v.strides[a] for a in axes], offset: v.offset }
 }
 
-/// Reverses the axes (the matrix transpose for two dimensions).
-pub fn View.transpose(v: View) -> View {
+/// Reverses the order of the axes (the matrix transpose for two dimensions).
+pub fn View.transpose<T: Elem + std.Copy>(v: View<T>) -> View<T> {
     let n = v.dims.len()
     View {
         data: v.data,
@@ -179,43 +240,82 @@ pub fn View.transpose(v: View) -> View {
     }
 }
 
-/// Keeps `start, start + step, ..` below `stop` along `axis`.
-pub fn View.slice(v: View, axis: u64, start: u64, stop: u64, step: u64 = 1) -> View
-    fails { Error }
-{
-    check_axis(axis, v.dims.len())?
-    let len = v.dims[axis]
-    if step == 0 { fail Error.ZeroStep }
-    if stop > len { fail Error.OutOfBounds { index: stop, len } }
-    if start > stop { fail Error.OutOfBounds { index: start, len: stop } }
+pub fn View.swapaxes<T: Elem + std.Copy>(v: View<T>, a: i64, b: i64) -> View<T> fails { Error } {
+    let i = axis_of(a, v.dims.len())?
+    let j = axis_of(b, v.dims.len())?
+    let order = [if k == i { j } else if k == j { i } else { k } for k in 0..v.dims.len()]
+    v.permute(order)?
+}
+
+/// Moves one axis to a new position, keeping the others in order.
+pub fn View.moveaxis<T: Elem + std.Copy>(v: View<T>, from_axis: i64, to_axis: i64) -> View<T> fails { Error } {
+    let i = axis_of(from_axis, v.dims.len())?
+    let j = axis_of(to_axis, v.dims.len())?
+    let rest = [k for k in 0..v.dims.len() if k != i]
+    let order: Vec<u64> = []
+    for k in 0..v.dims.len() {
+        if k == j { order.push(i) } else { order.push(rest[if k < j { k } else { k - 1 }]) }
+    }
+    v.permute(order)?
+}
+
+/// `v[start:stop:step]` along `axis`, with Python's rules: negative positions count from the
+/// end, and positions past either end are clamped.
+pub fn View.slice<T: Elem + std.Copy>(v: View<T>, axis: i64, start: i64, stop: i64, step: i64 = 1) -> View<T> fails { Error } {
+    v.slice_with(axis, Slice { start: .Some(start), stop: .Some(stop), step })?
+}
+
+/// `slice` with either end left out, as in `v[::-1]`: `v.slice_with(0, nd.Slice { step: -1 })`.
+pub fn View.slice_with<T: Elem + std.Copy>(v: View<T>, axis: i64, s: Slice) -> View<T> fails { Error } {
+    let k = axis_of(axis, v.dims.len())?
+    if s.step == 0 { fail Error.ZeroStep }
+    let len = v.dims[k].to_i64()
+    let lowest: i64 = if s.step < 0 { -1 } else { 0 }
+    let highest = if s.step < 0 { len - 1 } else { len }
+    let first = clamp_position(s.start, len, lowest, highest, if s.step < 0 { highest } else { lowest })
+    let last = clamp_position(s.stop, len, lowest, highest, if s.step < 0 { lowest } else { highest })
+    let kept: i64 = 0
+    // `(gap - 1) / |step| + 1`, written so that `i64.MIN` cannot overflow.
+    if s.step > 0 && first < last { kept = (last - first - 1) / s.step + 1 }
+    if s.step < 0 && first > last { kept = -((first - last - 1) / s.step) + 1 }
     let dims = v.dims.clone()
     let strides = v.strides.clone()
-    let kept = if start == stop { 0 } else { (stop - start - 1) / step + 1 }
-    dims[axis] = kept
-    let offset = if kept == 0 { v.offset } else { v.offset + start * v.strides[axis] }
+    dims[k] = kept.to_u64()
+    let offset = if kept == 0 { v.offset } else { (v.offset.to_i64() + first * v.strides[k]).to_u64() }
     // A stride is only followed when two or more elements are kept.
-    if kept > 1 { strides[axis] = strides[axis] * step }
+    if kept > 1 { strides[k] = strides[k] * s.step }
     View { data: v.data, dims: move dims, strides: move strides, offset }
 }
 
-/// Fixes `axis` at `index` and drops that axis.
-pub fn View.select(v: View, axis: u64, index: u64) -> View fails { Error } {
-    check_axis(axis, v.dims.len())?
-    if index >= v.dims[axis] { fail Error.OutOfBounds { index, len: v.dims[axis] } }
+priv fn clamp_position(p: Option<i64>, len: i64, lowest: i64, highest: i64, missing: i64) -> i64 {
+    let .Some(x) = p else { return missing }
+    let at = if x < 0 { x + len } else { x }
+    if at < lowest { lowest } else if at > highest { highest } else { at }
+}
+
+/// Reverses an axis.
+pub fn View.flip<T: Elem + std.Copy>(v: View<T>, axis: i64) -> View<T> fails { Error } { v.slice_with(axis, Slice { step: -1 })? }
+
+/// Fixes `axis` at `index` (negative counts from the end) and drops that axis.
+pub fn View.select<T: Elem + std.Copy>(v: View<T>, axis: i64, index: i64) -> View<T> fails { Error } {
+    let k = axis_of(axis, v.dims.len())?
+    let len = v.dims[k].to_i64()
+    if index >= len || index < -len { fail Error.OutOfBounds { index, len: v.dims[k] } }
+    let at = if index < 0 { index + len } else { index }
     View {
         data: v.data,
-        dims: [v.dims[i] for i in 0..v.dims.len() if i != axis],
-        strides: [v.strides[i] for i in 0..v.dims.len() if i != axis],
-        offset: v.offset + index * v.strides[axis],
+        dims: [v.dims[i] for i in 0..v.dims.len() if i != k],
+        strides: [v.strides[i] for i in 0..v.dims.len() if i != k],
+        offset: (v.offset.to_i64() + at * v.strides[k]).to_u64(),
     }
 }
 
 /// Repeats length-1 and missing leading axes to fill `shape`, without copying.
-pub fn View.broadcast_to(v: View, shape: [u64]) -> View fails { Error } {
+pub fn View.broadcast_to<T: Elem + std.Copy>(v: View<T>, shape: [u64]) -> View<T> fails { Error } {
     let n = shape.len()
     let m = v.dims.len()
     if m > n { fail Error.ShapeMismatch { left: v.dims.clone(), right: shape.to_vec() } }
-    let strides: Vec<u64> = [0u64 for _ in 0..n]
+    let strides: Vec<i64> = [0i64 for _ in 0..n]
     for i in 0..m {
         let at = n - m + i
         if v.dims[i] == shape[at] {
@@ -228,5 +328,50 @@ pub fn View.broadcast_to(v: View, shape: [u64]) -> View fails { Error } {
     View { data: v.data, dims: shape.to_vec(), strides: move strides, offset: v.offset }
 }
 
+/// Adds a length-1 axis at `axis` of the result.
+pub fn View.expand_dims<T: Elem + std.Copy>(v: View<T>, axis: i64) -> View<T> fails { Error } {
+    let k = axis_of(axis, v.dims.len() + 1)?
+    let dims: Vec<u64> = []
+    let strides: Vec<i64> = []
+    for i in 0..v.dims.len() + 1 {
+        if i == k { dims.push(1); strides.push(0) }
+        if i < v.dims.len() { dims.push(v.dims[i]); strides.push(v.strides[i]) }
+    }
+    View { data: v.data, dims: move dims, strides: move strides, offset: v.offset }
+}
+
+/// Drops every length-1 axis.
+pub fn View.squeeze<T: Elem + std.Copy>(v: View<T>) -> View<T> {
+    View {
+        data: v.data,
+        dims: [d for d in v.dims if d != 1],
+        strides: [v.strides[i] for i in 0..v.dims.len() if v.dims[i] != 1],
+        offset: v.offset,
+    }
+}
+
+/// Diagonal `k` of a 2-D view.
+pub fn View.diagonal<T: Elem + std.Copy>(v: View<T>, k: i64 = 0) -> View<T> fails { Error } {
+    if v.dims.len() != 2 { fail Error.BadAxis { axis: 1, ndim: v.dims.len() } }
+    let row = std.num.max(-k, 0)
+    let col = std.num.max(k, 0)
+    let rows = v.dims[0].to_i64() - row
+    let cols = v.dims[1].to_i64() - col
+    let n = std.num.max(std.num.min(rows, cols), 0)
+    let at = if n == 0 { v.offset.to_i64() } else { v.offset.to_i64() + row * v.strides[0] + col * v.strides[1] }
+    View { data: v.data, dims: [n.to_u64()], strides: [v.strides[0] + v.strides[1]], offset: at.to_u64() }
+}
+
 /// Copies the viewed elements into a new contiguous array.
-pub fn View.to_array(v: View) -> Array fails { Error } { v.map { x => x }? }
+pub fn View.to_array<T: Elem + std.Copy>(v: View<T>) -> Array<T> from {} fails { Error } {
+    let total = count(v.dims)?
+    let out: Vec<T> = Vec.with_capacity<T>(total)
+    let index: Vec<u64> = [0u64 for _ in 0..v.dims.len()]
+    let (len, step) = inner(v)
+    while out.len() < total {
+        let at = row_start(v, index)
+        for j in 0..len { out.push(v.data[(at + j.to_i64() * step).to_u64()].own()) }
+        if !next_row(mut index, v.dims) { break }
+    }
+    Array { data: move out, dims: v.dims.clone() }
+}

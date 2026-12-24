@@ -5,10 +5,10 @@ namespace learn
 pub struct Linear { pub coef: Vec<f64>, pub intercept: f64 }
 
 /// Ordinary least squares with an intercept.
-pub fn fit_linear(x: nd.Array, y: [f64]) -> Linear fails { Error } { fit_ridge(x, y, 0.0)? }
+pub fn fit_linear(x: nd.Array<f64>, y: [f64]) -> Linear fails { Error } { fit_ridge(x, y, 0.0)? }
 
 /// Least squares plus `alpha * sum(coef^2)`; the intercept is not penalized.
-pub fn fit_ridge(x: nd.Array, y: [f64], alpha: f64) -> Linear fails { Error } {
+pub fn fit_ridge(x: nd.Array<f64>, y: [f64], alpha: f64) -> Linear fails { Error } {
     let (rows, cols) = table(x)?
     if y.len() != rows { fail Error.BadLength { expected: rows, actual: y.len() } }
     all_finite(y)?
@@ -41,7 +41,7 @@ priv fn column_means(v: [f64], rows: u64, cols: u64) -> Vec<f64> {
     [s / rows.to_f64() for s in out]
 }
 
-priv fn scores(x: nd.Array, coef: [f64], intercept: f64) -> Vec<f64> fails { Error } {
+priv fn scores(x: nd.Array<f64>, coef: [f64], intercept: f64) -> Vec<f64> fails { Error } {
     let (rows, cols) = table(x)?
     if cols != coef.len() { fail Error.BadLength { expected: coef.len(), actual: cols } }
     let v = x.values()
@@ -54,7 +54,7 @@ priv fn scores(x: nd.Array, coef: [f64], intercept: f64) -> Vec<f64> fails { Err
     move out
 }
 
-pub fn Linear.predict(m: Linear, x: nd.Array) -> Vec<f64> fails { Error } {
+pub fn Linear.predict(m: Linear, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
     scores(x, m.coef, m.intercept)?
 }
 
@@ -83,7 +83,7 @@ priv fn logistic_loss(v: [f64], y: [bool], w: [f64], cols: u64, l2: f64) -> f64 
 
 /// Two-class logistic regression minimizing `log loss + l2/2 * sum(coef^2)` by Newton's method.
 /// `l2` must be positive: without it, separable classes have no finite solution.
-pub fn fit_logistic(x: nd.Array, y: [bool], l2: f64 = 1.0) -> Logistic fails { Error } {
+pub fn fit_logistic(x: nd.Array<f64>, y: [bool], l2: f64 = 1.0) -> Logistic fails { Error } {
     let (rows, cols) = table(x)?
     if y.len() != rows { fail Error.BadLength { expected: rows, actual: y.len() } }
     if !(l2 > 0.0) || l2 == std.f64.INFINITY { fail Error.BadOption { name: "l2" } }
@@ -144,12 +144,12 @@ pub fn fit_logistic(x: nd.Array, y: [bool], l2: f64 = 1.0) -> Logistic fails { E
 }
 
 /// Probability that each row is `true`.
-pub fn Logistic.predict_proba(m: Logistic, x: nd.Array) -> Vec<f64> fails { Error } {
+pub fn Logistic.predict_proba(m: Logistic, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
     let z = scores(x, m.coef, m.intercept)?
     [sigmoid(t) for t in z]
 }
 
-pub fn Logistic.predict(m: Logistic, x: nd.Array) -> Vec<bool> fails { Error } {
+pub fn Logistic.predict(m: Logistic, x: nd.Array<f64>) -> Vec<bool> fails { Error } {
     let z = scores(x, m.coef, m.intercept)?
     [t > 0.0 for t in z]
 }

@@ -213,7 +213,7 @@ pub fn Frame.sort_by(f: Frame, name: str, descending: bool = false) -> Frame fai
 }
 
 /// Copies numeric columns into a `rows x names.len()` array, ready for modelling.
-pub fn Frame.to_array(f: Frame, names: [str]) -> nd.Array fails { Error, nd.Error } {
+pub fn Frame.to_array(f: Frame, names: [str]) -> nd.Array<f64> fails { Error, nd.Error } {
     let cols: Vec<Vec<f64>> = []
     for name in names { cols.push(f.numbers(name)?) }
     let data: Vec<f64> = Vec.with_capacity<f64>(f.rows * names.len())
