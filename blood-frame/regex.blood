@@ -1,0 +1,549 @@
+/// Regular expressions with the syntax and the results of Python's `re`. Matching takes time
+/// proportional to the text, whatever the pattern, because no (step, position) is tried twice.
+/// Not supported, and refused: backreferences, lookaround, possessive repeats, flags for a part.
+namespace df
+
+priv enum Node {
+    Empty,
+    Char(u32),
+    Any,
+    Set(u64),
+    At(Spot),
+    Seq(Vec<u64>),
+    Alt(Vec<u64>),
+    Repeat { body: u64, min: u64, max: u64, lazy: bool },
+    Group { index: u64, body: u64 },
+}
+@derive(Copy, std.Eq)
+priv enum Spot { First, Last, LineFirst, LineLast, Finish, Edge, Inside }
+@derive(Copy, std.Eq)
+priv enum Class { Digit, Space, Word, NotDigit, NotSpace, NotWord }
+priv struct Set { negated: bool, ranges: Vec<(u32, u32)>, classes: Vec<Class> }
+
+@derive(Copy)
+priv enum Step {
+    Char(u32),
+    Any,
+    Set(u64),
+    At(Spot),
+    /// Try the first, then the second.
+    Split(u64, u64),
+    Jump(u64),
+    /// Notes the position in a slot.
+    Save(u64),
+    /// Leaves a loop for the second step if nothing was read since the slot was saved.
+    Leave(u64, u64),
+    Done,
+}
+
+/// A compiled pattern.
+pub struct Regex {
+    priv steps: Vec<Step>,
+    priv sets: Vec<Set>,
+    priv groups: u64,
+    priv names: Vec<Option<str>>,
+    /// How deep loops over possibly empty parts are nested.
+    priv loops: u64,
+    priv fold: bool,
+    priv dotall: bool,
+}
+
+priv const MANY: u64 = u64.MAX
+priv const MOST_STEPS: u64 = 100000
+
+priv struct Parser {
+    text: Vec<u32>,
+    at: u64,
+    nodes: Vec<Node>,
+    sets: Vec<Set>,
+    names: Vec<Option<str>>,
+    depth: u64,
+    fold: bool,
+    multiline: bool,
+    dotall: bool,
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() { let d = std.text.scalar_at(s, at); out.push(d); at = at + (if d < 128 { 1 } else if d < 2048 { 2 } else if d < 65536 { 3 } else { 4 }) }
+    move out
+}
+priv fn written(v: [u32]) -> str { let out = ""; for c in v { std.text.push_scalar(mut out, c) }; move out }
+
+priv fn bad(p: Parser) -> Error { Error.BadPattern { at: p.at } }
+priv fn next_is(p: Parser, c: u32) -> bool { p.at < p.text.len() && p.text[p.at] == c }
+priv fn accept(mut p: Parser, c: u32) -> bool { if next_is(p, c) { p.at = p.at + 1; return true }; false }
+priv fn take_char(mut p: Parser) -> u32 fails { Error } {
+    if p.at >= p.text.len() { fail bad(p) }
+    p.at = p.at + 1
+    p.text[p.at - 1]
+}
+priv fn node(mut p: Parser, move n: Node) -> u64 { p.nodes.push(move n); p.nodes.len() - 1 }
+
+priv fn parse_alt(mut p: Parser) -> u64 fails { Error } {
+    if p.depth > 200 { fail bad(p) }
+    p.depth = p.depth + 1
+    let arms: Vec<u64> = [parse_seq(mut p)?]
+    while accept(mut p, '|') { arms.push(parse_seq(mut p)?) }
+    p.depth = p.depth - 1
+    if arms.len() == 1 { arms[0] } else { node(mut p, .Alt(move arms)) }
+}
+priv fn parse_seq(mut p: Parser) -> u64 fails { Error } {
+    let parts: Vec<u64> = []
+    while p.at < p.text.len() && !next_is(p, '|') && !next_is(p, ')') {
+        let start = p.at
+        let atom = parse_atom(mut p)?
+        let .Some(range) = parse_repeat(mut p)? else { parts.push(atom); continue }
+        if start == 0 && p.nodes[atom] is .Empty { fail bad(p) }
+        if p.nodes[atom] is .At(_) { fail bad(p) }
+        let lazy = accept(mut p, '?')
+        if next_is(p, '*') || next_is(p, '+') || next_is(p, '?') || is_count(p) { fail bad(p) }
+        parts.push(node(mut p, .Repeat { body: atom, min: range.0, max: range.1, lazy }))
+    }
+    if parts.is_empty() { return node(mut p, .Empty) }
+    if parts.len() == 1 { parts[0] } else { node(mut p, .Seq(move parts)) }
+}
+/// Whether `{2}`, `{2,}`, `{,2}` or `{2,3}` comes next; any other brace stands for itself.
+priv fn is_count(p: Parser) -> bool {
+    if !next_is(p, '{') { return false }
+    let i = p.at + 1
+    let digits: u64 = 0
+    let commas: u64 = 0
+    while i < p.text.len() {
+        let c = p.text[i]
+        if c == '}' { return digits > 0 || commas > 0 }
+        if c >= 48 && c <= 57 { digits = digits + 1 } else if c == ',' && commas == 0 { commas = 1 } else { return false }
+        i = i + 1
+    }
+    false
+}
+priv fn parse_repeat(mut p: Parser) -> Option<(u64, u64)> fails { Error } {
+    if accept(mut p, '*') { return .Some((0, MANY)) }
+    if accept(mut p, '+') { return .Some((1, MANY)) }
+    if accept(mut p, '?') { return .Some((0, 1)) }
+    if !is_count(p) { return .None }
+    p.at = p.at + 1
+    let low = parse_count(mut p)?
+    let min = low ?? 0
+    let max = if accept(mut p, ',') { parse_count(mut p)? ?? MANY } else { min }
+    if !accept(mut p, '}') || max < min { fail bad(p) }
+    .Some((min, max))
+}
+priv fn parse_count(mut p: Parser) -> Option<u64> fails { Error } {
+    let out: Option<u64> = .None
+    while p.at < p.text.len() && p.text[p.at] >= 48 && p.text[p.at] <= 57 {
+        let n = (out ?? 0) * 10 + (p.text[p.at] - 48).to_u64()
+        if n > MOST_STEPS { fail bad(p) }
+        out = .Some(n)
+        p.at = p.at + 1
+    }
+    out
+}
+priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
+    let c = take_char(mut p)?
+    if c == '(' { return parse_group(mut p)? }
+    if c == '[' { return parse_set(mut p)? }
+    if c == '.' { return node(mut p, .Any) }
+    if c == '^' { let spot = if p.multiline { Spot.LineFirst } else { Spot.First }; return node(mut p, .At(spot)) }
+    if c == '$' { let spot = if p.multiline { Spot.LineLast } else { Spot.Last }; return node(mut p, .At(spot)) }
+    if c == '*' || c == '+' || c == '?' { fail bad(p) }
+    if c == '{' { p.at = p.at - 1; if is_count(p) { fail bad(p) }; p.at = p.at + 1 }
+    if c != '\\' { return node(mut p, .Char(c)) }
+    let e = take_char(mut p)?
+    if e == 'A' { return node(mut p, .At(.First)) }
+    if e == 'Z' || e == 'z' { return node(mut p, .At(.Finish)) }
+    if e == 'b' { return node(mut p, .At(.Edge)) }
+    if e == 'B' { return node(mut p, .At(.Inside)) }
+    if class_named(e) is .Some(k) {
+        p.sets.push(Set { negated: false, ranges: [], classes: [k] })
+        let s = p.sets.len() - 1
+        return node(mut p, .Set(s))
+    }
+    let ch = parse_escape(mut p, e)?
+    node(mut p, .Char(ch))
+}
+priv fn class_named(e: u32) -> Option<Class> {
+    if e == 'd' { return .Some(.Digit) }
+    if e == 's' { return .Some(.Space) }
+    if e == 'w' { return .Some(.Word) }
+    if e == 'D' { return .Some(.NotDigit) }
+    if e == 'S' { return .Some(.NotSpace) }
+    if e == 'W' { return .Some(.NotWord) }
+    .None
+}
+/// The character that `\` and `e` stand for.
+priv fn parse_escape(mut p: Parser, e: u32) -> u32 fails { Error } {
+    if e == 'n' { return 10 }
+    if e == 't' { return 9 }
+    if e == 'r' { return 13 }
+    if e == 'f' { return 12 }
+    if e == 'v' { return 11 }
+    if e == 'a' { return 7 }
+    if e == '0' { return 0 }
+    if e == 'x' { return parse_hex(mut p, 2)? }
+    if e == 'u' { return parse_hex(mut p, 4)? }
+    // Any other letter or digit is a mistake or a backreference.
+    if (e >= 48 && e <= 57) || (e >= 65 && e <= 90) || (e >= 97 && e <= 122) { fail bad(p) }
+    e
+}
+priv fn parse_hex(mut p: Parser, digits: u64) -> u32 fails { Error } {
+    let out: u32 = 0
+    for _ in 0..digits {
+        let c = take_char(mut p)?
+        let d: u32 = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { fail bad(p) }
+        out = out * 16 + d
+    }
+    if out >= 55296 && out < 57344 { fail bad(p) }
+    out
+}
+priv fn parse_set(mut p: Parser) -> u64 fails { Error } {
+    let set = Set { negated: accept(mut p, '^'), ranges: [], classes: [] }
+    let first = true
+    while first || !next_is(p, ']') {
+        first = false
+        let .Some(low) = set_item(mut p, mut set)? else { continue }
+        // A dash is a range unless it comes last.
+        if next_is(p, '-') && p.at + 1 < p.text.len() && p.text[p.at + 1] != ']' {
+            p.at = p.at + 1
+            let .Some(high) = set_item(mut p, mut set)? else { fail bad(p) }
+            if high < low { fail bad(p) }
+            set.ranges.push((low, high))
+        } else { set.ranges.push((low, low)) }
+    }
+    p.at = p.at + 1
+    p.sets.push(move set)
+    let s = p.sets.len() - 1
+    node(mut p, .Set(s))
+}
+/// One character of a set, or `None` after adding a class such as `\d`.
+priv fn set_item(mut p: Parser, mut set: Set) -> Option<u32> fails { Error } {
+    let c = take_char(mut p)?
+    if c != '\\' { return .Some(c) }
+    let e = take_char(mut p)?
+    if class_named(e) is .Some(k) { set.classes.push(k); return .None }
+    if e == 'b' { return .Some(8) }
+    .Some(parse_escape(mut p, e)?)
+}
+priv fn parse_group(mut p: Parser) -> u64 fails { Error } {
+    let name: Option<str> = .None
+    let keep = true
+    if accept(mut p, '?') {
+        if accept(mut p, ':') { keep = false } else {
+            if !accept(mut p, 'P') || !accept(mut p, '<') { fail bad(p) }
+            let from_here = p.at
+            while !next_is(p, '>') { let _ = take_char(mut p)? }
+            let word = p.text[from_here..p.at].to_vec()
+            if word.is_empty() || is_decimal(word[0]) { fail bad(p) }
+            for c in word { if !is_word(c) { fail bad(p) } }
+            p.at = p.at + 1
+            let label = written(word)
+            for n in p.names { if n is .Some(x) { if x == label { fail bad(p) } } }
+            name = .Some(move label)
+        }
+    }
+    if !keep {
+        let inner = parse_alt(mut p)?
+        if !accept(mut p, ')') { fail bad(p) }
+        // Wrapped so that `(?:^)*` is a repeat of a group, not of a place.
+        return node(mut p, .Seq([inner]))
+    }
+    p.names.push(move name)
+    let index = p.names.len()
+    let body = parse_alt(mut p)?
+    if !accept(mut p, ')') { fail bad(p) }
+    node(mut p, .Group { index, body })
+}
+
+priv fn may_be_empty(nodes: [Node], n: u64) -> bool {
+    match nodes[n] {
+        .Empty | .At(_) => true,
+        .Char(_) | .Any | .Set(_) => false,
+        .Seq(v) => { for k in v { if !may_be_empty(nodes, k) { return false } }; true }
+        .Alt(v) => { for k in v { if may_be_empty(nodes, k) { return true } }; false }
+        .Repeat { body, min, .. } => min == 0 || may_be_empty(nodes, body),
+        .Group { body, .. } => may_be_empty(nodes, body),
+    }
+}
+priv fn fork(to: u64, or: u64, lazy: bool) -> Step { if lazy { Step.Split(or, to) } else { Step.Split(to, or) } }
+priv fn emit(nodes: [Node], n: u64, mut out: Vec<Step>, first: u64, depth: u64, mut deepest: u64) fails { Error } {
+    if out.len() > MOST_STEPS { fail Error.BadPattern { at: 0 } }
+    match nodes[n] {
+        .Empty => {}
+        .Char(c) => out.push(.Char(c)),
+        .Any => out.push(.Any),
+        .Set(s) => out.push(.Set(s)),
+        .At(s) => out.push(.At(s)),
+        .Seq(v) => { for k in v { emit(nodes, k, mut out, first, depth, mut deepest)? } }
+        .Group { index, body } => {
+            out.push(.Save(2 * index))
+            emit(nodes, body, mut out, first, depth, mut deepest)?
+            out.push(.Save(2 * index + 1))
+        }
+        .Alt(v) => {
+            let ends: Vec<u64> = []
+            for i in 0..v.len() {
+                if i + 1 == v.len() { emit(nodes, v[i], mut out, first, depth, mut deepest)?; break }
+                let split = out.len()
+                out.push(.Done)
+                emit(nodes, v[i], mut out, first, depth, mut deepest)?
+                ends.push(out.len())
+                out.push(.Done)
+                out[split] = .Split(split + 1, out.len())
+            }
+            for e in ends { out[e] = .Jump(out.len()) }
+        }
+        .Repeat { body, min, max, lazy } => {
+            for _ in 0..min { emit(nodes, body, mut out, first, depth, mut deepest)? }
+            // As in Python, a turn beyond the least number that reads nothing is the last one.
+            let empty = max > min && may_be_empty(nodes, body)
+            let slot = first + depth
+            let inner = if empty { depth + 1 } else { depth }
+            deepest = std.num.max(deepest, inner)
+            if max == MANY {
+                let top = out.len()
+                out.push(.Done)
+                if empty { out.push(.Save(slot)) }
+                emit(nodes, body, mut out, first, inner, mut deepest)?
+                let after = out.len() + (if empty { 2 } else { 1 })
+                if empty { out.push(.Leave(slot, after)) }
+                out.push(.Jump(top))
+                out[top] = fork(top + 1, after, lazy)
+            } else {
+                let splits: Vec<u64> = []
+                let leaves: Vec<u64> = []
+                for _ in min..max {
+                    splits.push(out.len())
+                    out.push(.Done)
+                    if empty { out.push(.Save(slot)) }
+                    emit(nodes, body, mut out, first, inner, mut deepest)?
+                    if empty { leaves.push(out.len()); out.push(.Done) }
+                }
+                for s in splits { out[s] = fork(s + 1, out.len(), lazy) }
+                for s in leaves { out[s] = .Leave(slot, out.len()) }
+            }
+        }
+    }
+}
+
+/// Compiles a pattern; `BadPattern` says where it went wrong, in characters.
+pub fn Regex.new(pattern: str, ignore_case: bool = false, multiline: bool = false, dotall: bool = false) -> Regex fails { Error } {
+    let p = Parser { text: scalars(pattern), at: 0, nodes: [], sets: [], names: [], depth: 0, fold: ignore_case, multiline, dotall }
+    // Flags for the whole pattern, as in `(?im)`.
+    if p.text.len() > 2 && p.text[0] == '(' && p.text[1] == '?' && (p.text[2] == 'i' || p.text[2] == 'm' || p.text[2] == 's') {
+        p.at = 2
+        while !next_is(p, ')') {
+            let c = take_char(mut p)?
+            if c == 'i' { p.fold = true } else if c == 'm' { p.multiline = true } else if c == 's' { p.dotall = true } else { fail bad(p) }
+        }
+        p.at = p.at + 1
+    }
+    let root = parse_alt(mut p)?
+    if p.at < p.text.len() { fail bad(p) }
+    let steps: Vec<Step> = []
+    let first = 2 * (p.names.len() + 1)
+    let deepest: u64 = 0
+    emit(p.nodes, root, mut steps, first, 0, mut deepest)?
+    // Every level doubles the work of a match.
+    if deepest > 8 { fail Error.BadPattern { at: 0 } }
+    steps.push(.Done)
+    if p.fold { for i in 0..steps.len() { if steps[i] is .Char(c) { steps[i] = .Char(lowered(c)) } } }
+    Regex { steps: move steps, sets: p.sets, groups: p.names.len(), names: p.names, loops: deepest, fold: p.fold, dotall: p.dotall }
+}
+/// How many `(..)` groups the pattern has.
+pub fn Regex.groups(r: Regex) -> u64 { r.groups }
+
+priv fn lowered(c: u32) -> u32 { if c < 128 { return if c >= 65 && c <= 90 { c + 32 } else { c } }; let v = scalars(std.text.lower(written([c]))); if v.len() == 1 { v[0] } else { c } }
+priv fn raised(c: u32) -> u32 { if c < 128 { return if c >= 97 && c <= 122 { c - 32 } else { c } }; let v = scalars(std.text.upper(written([c]))); if v.len() == 1 { v[0] } else { c } }
+priv fn is_blank(c: u32) -> bool { if c < 128 { return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }; for ch in written([c]).chars() { return std.text.is_whitespace(ch) }; false }
+priv fn is_word(c: u32) -> bool {
+    if c < 128 { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+    is_letter(c) || is_numeric(c)
+}
+
+priv fn in_set(s: Set, c: u32) -> bool {
+    for r in s.ranges { if c >= r.0 && c <= r.1 { return true } }
+    for k in s.classes {
+        let yes = match k {
+            .Digit => is_decimal(c), .NotDigit => !is_decimal(c),
+            .Space => is_blank(c), .NotSpace => !is_blank(c),
+            .Word => is_word(c), .NotWord => !is_word(c),
+        }
+        if yes { return true }
+    }
+    false
+}
+priv fn holds(spot: Spot, t: [u32], at: u64) -> bool {
+    let n = t.len()
+    match spot {
+        .First => at == 0,
+        .Finish => at == n,
+        .Last => at == n || (at + 1 == n && t[at] == 10),
+        .LineFirst => at == 0 || t[at - 1] == 10,
+        .LineLast => at == n || t[at] == 10,
+        .Edge => (at > 0 && is_word(t[at - 1])) != (at < n && is_word(t[at])),
+        // Python before 3.14 finds none in empty text.
+        .Inside => n > 0 && (at > 0 && is_word(t[at - 1])) == (at < n && is_word(t[at])),
+    }
+}
+
+/// Where the parts of a match lie: the first two entries are the start and end of the whole, the
+/// next two those of group 1, and so on, in characters. A group that took no part has `NONE`.
+priv fn run(r: Regex, t: [u32], start: u64, whole: bool, more: bool, mut seen: Seen) -> Option<Vec<u64>> {
+    let n = t.len()
+    let first = 2 * (r.groups + 1)
+    let slots: Vec<u64> = [NONE for _ in 0..first + r.loops]
+    slots[0] = start
+    // `(step, position, NONE)` to try, or `(slot, old value, 0)` to put back.
+    let todo: Vec<(u64, u64, u64)> = [(0, start, NONE)]
+    while !todo.is_empty() {
+        let job = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if job.2 != NONE { slots[job.0] = job.1; continue }
+        let pc = job.0
+        let at = job.1
+        loop {
+            // What can still happen depends on the step, the position, and which loops have read
+            // nothing yet in this turn.
+            let key = pc * (n + 1) + at
+            for k in 0..r.loops { key = 2 * key + (if slots[first + k] == at { 1 } else { 0 }) }
+            if seen.marks[key] == seen.round { break }
+            seen.marks[key] = seen.round
+            match r.steps[pc] {
+                .Char(c) => { if at < n && (t[at] == c || (r.fold && lowered(t[at]) == c)) { at = at + 1; pc = pc + 1 } else { break } }
+                .Any => { if at < n && (r.dotall || t[at] != 10) { at = at + 1; pc = pc + 1 } else { break } }
+                .Set(s) => {
+                    if at >= n { break }
+                    let c = t[at]
+                    let yes = in_set(r.sets[s], c) || (r.fold && (in_set(r.sets[s], lowered(c)) || in_set(r.sets[s], raised(c))))
+                    if yes == r.sets[s].negated { break }
+                    at = at + 1
+                    pc = pc + 1
+                }
+                .At(spot) => { if holds(spot, t, at) { pc = pc + 1 } else { break } }
+                .Split(a, b) => { todo.push((b, at, NONE)); pc = a }
+                .Jump(a) => pc = a,
+                .Save(s) => { todo.push((s, slots[s], 0)); slots[s] = at; pc = pc + 1 }
+                .Leave(s, after) => { pc = if slots[s] == at { after } else { pc + 1 } }
+                .Done => {
+                    if (whole && at != n) || (more && at == start) { break }
+                    slots[1] = at
+                    slots.truncate(first)
+                    return .Some(move slots)
+                }
+            }
+        }
+    }
+    .None
+}
+/// The steps tried so far in this round, by position.
+priv struct Seen { marks: Vec<u32>, round: u32 }
+priv fn fresh(r: Regex, t: [u32]) -> Seen { let zero: u32 = 0; Seen { marks: [zero for _ in 0..(r.steps.len() * (t.len() + 1)) << r.loops], round: 1 } }
+/// The first match at or after `at`. With `more` it must not be an empty one at `at` itself.
+priv fn search_from(r: Regex, t: [u32], at: u64, more: bool, mut seen: Seen) -> Option<Vec<u64>> {
+    // What failed from one start fails from the next as well, so a round covers them all.
+    seen.round = seen.round + 1
+    for s in at..t.len() + 1 { if run(r, t, s, false, more && s == at, mut seen) is .Some(m) { return .Some(m) } }
+    .None
+}
+/// Every match from left to right, at most `limit`, as Python's `finditer`.
+priv fn matches(r: Regex, t: [u32], limit: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let seen = fresh(r, t)
+    let at: u64 = 0
+    let more = false
+    while out.len() < limit {
+        let .Some(m) = search_from(r, t, at, more, mut seen) else { break }
+        at = m[1]
+        more = m[1] == m[0]
+        out.push(m)
+    }
+    move out
+}
+priv fn part(t: [u32], m: [u64], g: u64) -> Option<str> { if m[2 * g] == NONE || m[2 * g + 1] == NONE { .None } else { .Some(written(t[m[2 * g]..m[2 * g + 1]])) } }
+
+/// Whether the pattern is found anywhere in `s`.
+pub fn Regex.is_match(r: Regex, s: str) -> bool { let t = scalars(s); let seen = fresh(r, t); search_from(r, t, 0, false, mut seen).is_some() }
+/// The first match and its groups; a group that took no part is `None`.
+pub fn Regex.find(r: Regex, s: str) -> Option<Vec<Option<str>>> {
+    let t = scalars(s)
+    let seen = fresh(r, t)
+    let .Some(m) = search_from(r, t, 0, false, mut seen) else { return .None }
+    .Some([part(t, m, g) for g in 0..r.groups + 1])
+}
+/// Every match and its groups.
+pub fn Regex.find_all(r: Regex, s: str) -> Vec<Vec<Option<str>>> {
+    let t = scalars(s)
+    let all = matches(r, t, MANY)
+    let out: Vec<Vec<Option<str>>> = []
+    for m in all { out.push([part(t, m, g) for g in 0..r.groups + 1]) }
+    move out
+}
+priv fn from_start(r: Regex, s: str, whole: bool) -> bool { let t = scalars(s); let seen = fresh(r, t); run(r, t, 0, whole, false, mut seen).is_some() }
+
+/// A replacement: text, and groups to put in between.
+priv enum Piece { Text(str), Part(u64) }
+priv fn template(r: Regex, s: str) -> Vec<Piece> fails { Error } {
+    let t = scalars(s)
+    let out: Vec<Piece> = []
+    let plain: Vec<u32> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if t[i] != '\\' { plain.push(t[i]); i = i + 1; continue }
+        if i + 1 >= t.len() { fail Error.BadPattern { at: i } }
+        let e = t[i + 1]
+        i = i + 2
+        let group: u64 = 0
+        if e >= 49 && e <= 57 {
+            group = (e - 48).to_u64()
+            if i < t.len() && t[i] >= 48 && t[i] <= 57 { group = group * 10 + (t[i] - 48).to_u64(); i = i + 1 }
+        } else if e == 'g' {
+            let stop = i
+            while stop < t.len() && t[stop] != '>' { stop = stop + 1 }
+            if stop >= t.len() || t[i] != '<' || stop == i + 1 { fail Error.BadPattern { at: i } }
+            let name = written(t[i + 1..stop])
+            i = stop + 1
+            let known: Option<u64> = .None
+            for g in 0..r.groups { if r.names[g] is .Some(x) { if x == name { known = .Some(g + 1) } } }
+            group = known ?? (std.num.parse_u64(name) ?? MANY)
+        } else if e == 'n' { plain.push(10); continue }
+        else if e == 't' { plain.push(9); continue }
+        else if e == 'r' { plain.push(13); continue }
+        else if e == '\\' { plain.push(e); continue }
+        else if (e >= 48 && e <= 57) || (e >= 65 && e <= 90) || (e >= 97 && e <= 122) { fail Error.BadPattern { at: i } }
+        else { plain.push('\\'); plain.push(e); continue }
+        if group > r.groups { fail Error.BadPattern { at: i } }
+        out.push(.Text(written(plain)))
+        plain = []
+        out.push(.Part(group))
+    }
+    out.push(.Text(written(plain)))
+    move out
+}
+priv fn replaced(r: Regex, s: str, with: [Piece], limit: u64) -> str {
+    let t = scalars(s)
+    let out = ""
+    let at: u64 = 0
+    for m in matches(r, t, limit) {
+        out.push(written(t[at..m[0]]))
+        for p in with { match p { .Text(x) => out.push(x), .Part(g) => { if part(t, m, g) is .Some(x) { out.push(x) } } } }
+        at = m[1]
+    }
+    out.push(written(t[at..t.len()]))
+    move out
+}
+/// Replaces the first `limit` matches. `\1` and `\g<name>` in `with` stand for groups.
+pub fn Regex.replace(r: Regex, s: str, with: str, limit: u64 = u64.MAX) -> str fails { Error } { replaced(r, s, template(r, with)?, limit) }
+/// The text between the matches, cut at most `limit` times; groups are kept as well.
+pub fn Regex.split(r: Regex, s: str, limit: u64 = u64.MAX) -> Vec<Option<str>> {
+    let t = scalars(s)
+    let out: Vec<Option<str>> = []
+    let at: u64 = 0
+    for m in matches(r, t, limit) {
+        out.push(.Some(written(t[at..m[0]])))
+        for g in 1..r.groups + 1 { out.push(part(t, m, g)) }
+        at = m[1]
+    }
+    out.push(.Some(written(t[at..t.len()])))
+    move out
+}

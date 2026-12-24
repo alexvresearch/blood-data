@@ -97,6 +97,9 @@ milliseconds. Both gave the same answers. To repeat: `python bench/pandas_bench.
 | dt month | 6.91 | 2.71 |
 | resample to days | 7.92 | 10.39 |
 | corr | 7.55 | 3.37 |
+| text matches a pattern | 147.90 | 108.34 |
+| extract by pattern | 248.26 | 387.25 |
+| replace by pattern | 228.28 | 233.08 |
 
 `merge` and `drop_duplicates` are slower because `df` copies every text cell of the result.
 

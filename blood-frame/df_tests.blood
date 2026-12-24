@@ -230,3 +230,44 @@ test "quantiles found by selection equal those found by sorting" (seed: u64) {
     assert Column.F64(v.clone()).nunique() == sorted_kinds(sorted)
 }
 fn sorted_kinds(v: [f64]) -> u64 { let n: u64 = 1; for i in 1..v.len() { if v[i] != v[i - 1] { n = n + 1 } }; n }
+
+test "regular expressions refuse what they cannot do" {
+    for p in ["(a)\\1", "a(?=b)", "(?<=a)b", "(?!a)", "a*+", "(?i:a)", "[a", "(", "a{3,1}", "\\q"] {
+        assert try { let _ = Regex.new(p)?; false } catch { Error.BadPattern { .. } => true, _ => false }
+    }
+}
+test "a pattern that makes backtracking matchers hang is quick" {
+    let s = ""
+    for _ in 0..3000 { s.push("a") }
+    assert !Regex.new("(a+)+b")?.is_match(s)
+    assert !Regex.new("(a|a)*c")?.is_match(s)
+    assert Regex.new("(a*)*$")?.is_match(s)
+}
+test "regular expressions on one text" {
+    let r = Regex.new("(?P<key>\\w+)=(\\d+)?")?
+    assert r.groups() == 2
+    assert r.replace("a=1, b=", "\\g<key>:\\2")? == "a:1, b:"
+    let .Some(m) = r.find("b=") else { assert false; return }
+    assert m == [Option.Some("b="), .Some("b"), .None]
+    assert Regex.new(", *")?.split("a,b,  c", 1) == [Option.Some("a"), .Some("b,  c")]
+}
+test "json comes back as it was" {
+    let f = Frame.new().with("i", .I64([1, -2]))?.with("f", .F64([0.1, std.f64.NAN]))?.with("s", .Str([.Some("é \"/\\\n"), .None]))?.with("b", .Bool([true, false]))?
+    assert read_json(f.to_json())?.equals(f)
+    assert read_json(f.to_json(.Lines), true)?.equals(f)
+    for bad in ["{", "{}", "[1]", "[{\"a\":[1]}]", "[{\"a\":1},{\"a\":\"x\"}]"] {
+        assert try { let _ = read_json(bad)?; false } catch { Error.BadJson => true, _ => false }
+    }
+}
+test "whole tables" {
+    let f = Frame.new().with("a", .I64([1, 2]))?.with("b", .I64([3, 4]))?
+    let g = f.clone().with("b", .I64([3, 9]))?
+    let d = f.compare(g)?
+    assert d.rows() == 1 && d.column("other")? == Column.Str([.Some("9")])
+    assert f.apply() { c => c.cumsum()? }?.column("b")? == Column.I64([3, 7])
+    assert f.dtypes() == ["int64", "int64"]
+    let (q, r) = Column.I64([7, -7]).divmod(.I64([2, 2]))?
+    assert q == Column.I64([3, -4]) && r == Column.I64([1, 1])
+    let noon = Column.Time([12 * HOUR, DAY, NAT])
+    assert noon.dt_at_time(12 * HOUR)? == [true, false, false]
+}

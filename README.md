@@ -7,7 +7,7 @@ recorded from the original.
 | Package | Port of | Recorded answers matched |
 |---|---|---:|
 | [`arr`](blood-array) | NumPy 2.5.5, core only | 15,810 of 15,810 |
-| [`df`](blood-frame) | pandas 3.1.2 | 33,812 of 33,812 |
+| [`df`](blood-frame) | pandas 3.1.2 | 51,468 of 51,468 |
 | [`learn`](blood-learn) | scikit-learn 1.10.0 | 7,565 of 7,565 |
 | [`tensor`](blood-tensor) | none yet: automatic gradients, SGD and Adam | |
 
@@ -54,6 +54,7 @@ impossible options are errors you can catch.
 | `f.sort_values(["k", "w"])` | `f.sort_values(["k", "w"])` |
 | `f.groupby("k").v.mean()` | `f.agg(["k"], [("v", .Mean)])` |
 | `f.v.rolling(100).mean()` | `f.column("v")?.rolling(100, .Mean)?` |
+| `f.s.str.extract(r"(\d+)-(\d+)")` | `f.column("s")?.str_extract("(\\d+)-(\\d+)")?` |
 | `Lasso(alpha=0.1).fit(x, y)` | `learn.Lasso { alpha: 0.1 }.fit(x, y)` |
 | `SVC(kernel="rbf", gamma=0.2)` | `learn.SVC { kernel: .Some(.Rbf { gamma: 0.2 }) }` |
 | `cross_val_score(Ridge(), x, y, cv=5)` | `learn.cross_val_score(x, y, folds) { a, b, c, d => .. }` |
@@ -100,12 +101,12 @@ that is not there yet. A name that counts can still lack some of its options.
 
 | | Ported |
 |---|---:|
-| NumPy functions | 145 of 389 |
+| NumPy functions | 148 of 389 |
 | `numpy.linalg` | 19 of 32 |
-| pandas `DataFrame` | 94 of 204 |
-| pandas `Series` | 99 of 203 |
-| pandas `Series.str` | 23 of 57 |
-| pandas `Series.dt` | 29 of 42 |
+| pandas `DataFrame` | 133 of 204 |
+| pandas `Series` | 141 of 203 |
+| pandas `Series.str` | 53 of 57 |
+| pandas `Series.dt` | 31 of 42 |
 | scikit-learn estimators | 94 of 207 |
 | `sklearn.metrics` | 62 of 79 |
 
@@ -113,7 +114,7 @@ Some of what is missing makes no sense in Blood, such as plotting, pickling, pri
 aliases. The larger gaps:
 
 - `arr`: complex numbers, other integer sizes, `einsum`, `fft`, general eigenvalues, most of `numpy.random`
-- `df`: a row index, time zones, categories, regular expressions, Parquet, Excel and JSON
+- `df`: a row index and what depends on it, time zones, categories, nested columns, Parquet and Excel
 - `learn`: pipelines, sparse tables, SGD, histogram boosting, t-SNE, HDBSCAN, and sample weights
   everywhere but single trees
 - `tensor`: a real port of PyTorch, which comes next

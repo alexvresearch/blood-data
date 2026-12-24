@@ -63,6 +63,9 @@ CASES = {
     "dt month": lambda: f.t.dt.month.iloc[N // 2],
     "resample to days": lambda: f.resample("D", on="t").v.sum().iloc[100],
     "corr": lambda: f.v.corr(f.w),
+    "text matches a pattern": lambda: f.s.str.contains(r"[aeiou]\w\w$").sum(),
+    "extract by pattern": lambda: f.s.str.extract(r"(\w)(\w*)")[1].str.len().iloc[5],
+    "replace by pattern": lambda: f.s.str.replace(r"[aeiou]+", "_", regex=True).str.len().iloc[5],
 }
 for name, go in CASES.items():
     times = []

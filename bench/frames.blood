@@ -5,12 +5,12 @@ struct Rows { f: df.Frame, look: df.Frame, raw: df.Frame, mask: Vec<bool>, small
 
 fn at(f: df.Frame, name: str, i: u64) -> f64 fails { df.Error } { f.numbers(name)?[i] }
 
-const FRAME_CASES: [str; 31] = [
+const FRAME_CASES: [str; 34] = [
     "read_csv 200k x 7", "to_csv 200k x 7", "filter rows", "sort by float", "sort by text", "sort by two columns",
     "group mean, 1000 int keys", "group sum, text key", "group sum, two keys", "group median", "group std",
     "merge 1M x 1000", "pivot_table", "value_counts, text", "drop_duplicates, large ints", "describe", "median", "rank",
     "fillna", "cumsum", "rolling mean 100", "rolling max 100", "rolling std 100", "rolling median 100", "ewm mean",
-    "text upper", "text contains", "to_datetime", "dt month", "resample to days", "corr",
+    "text upper", "text contains", "to_datetime", "dt month", "resample to days", "corr", "text matches a pattern", "extract by pattern", "replace by pattern",
 ]
 
 fn number_at(c: df.Column, i: u64) -> f64 { match c { .F64(v) => v[i], .I64(v) => v[i].to_f64(), _ => 0.0 } }
@@ -49,7 +49,10 @@ fn run_frame(which: u64, d: Rows) -> f64 fails { df.Error, csv.Error } {
         27 => number_at(d.raw.column("t")?.to_datetime("%Y-%m-%d %H:%M:%S")?.dt_second()?, 9),
         28 => number_at(f.column("t")?.dt_month()?, n / 2),
         29 => at(f.resample("t", df.DAY, [("v", .Sum)])?, "v_sum", 100)?,
-        _ => f.column("v")?.corr(f.column("w")?)?,
+        30 => f.column("v")?.corr(f.column("w")?)?,
+        31 => { let hits: u64 = 0; for x in f.column("s")?.str_contains("[aeiou]\\w\\w$")? { if x { hits = hits + 1 } }; hits.to_f64() }
+        32 => number_at(f.column("s")?.str_extract("(\\w)(\\w*)")?.column("1")?.str_len()?, 5),
+        _ => number_at(f.column("s")?.str_replace("[aeiou]+", "_", -1, true, true)?.str_len()?, 5),
     }
 }
 

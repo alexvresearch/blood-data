@@ -1,0 +1,138 @@
+/// Operations on a whole table: comparing, reshaping by columns, and statistics of every column.
+namespace df
+
+pub fn Frame.add_prefix(f: Frame, prefix: str) -> Frame { Frame { names: ["$prefix$n" for n in f.names], cols: f.cols.clone(), rows: f.rows } }
+pub fn Frame.add_suffix(f: Frame, suffix: str) -> Frame { Frame { names: ["$n$suffix" for n in f.names], cols: f.cols.clone(), rows: f.rows } }
+/// Adds a new column at position `loc`.
+pub fn Frame.insert(f: Frame, loc: u64, name: str, col: Column) -> Frame fails { Error } {
+    if loc > f.cols.len() { fail Error.BadArgument { name: "loc" } }
+    let out = Frame.new()
+    for i in 0..f.cols.len() + 1 {
+        if i == loc { append(mut out, name, col.clone())? }
+        if i < f.cols.len() { append(mut out, f.names[i], f.cols[i].clone())? }
+    }
+    move out
+}
+/// The columns in `names`, in that order; one that is not there is all missing.
+pub fn Frame.reindex(f: Frame, names: [str]) -> Frame fails { Error } {
+    let out = Frame.new()
+    for n in names {
+        let c = if position_of(f, n) is .Some(i) { f.cols[i].clone() } else { Column.F64([std.f64.NAN for _ in 0..f.rows]) }
+        append(mut out, n, move c)?
+    }
+    out.rows = f.rows
+    move out
+}
+/// The type of every column.
+pub fn Frame.dtypes(f: Frame) -> Vec<str> { [c.dtype() for c in f.cols] }
+/// The columns whose type is in `include` (any if empty) and not in `exclude`. `number` stands for
+/// `float64` and `int64`.
+pub fn Frame.select_dtypes(f: Frame, include: [str] = NO_NAMES, exclude: [str] = NO_NAMES) -> Frame fails { Error } {
+    if include.is_empty() && exclude.is_empty() { fail Error.BadArgument { name: "include" } }
+    for a in include { if has(exclude, a) { fail Error.BadArgument { name: "exclude" } } }
+    let names: Vec<str> = []
+    for i in 0..f.names.len() {
+        let t = f.cols[i].dtype()
+        let number = t == "float64" || t == "int64"
+        let wanted = include.is_empty() || has(include, t) || (number && has(include, "number"))
+        if wanted && !has(exclude, t) && !(number && has(exclude, "number")) { names.push(f.names[i].clone()) }
+    }
+    f.select(names)?
+}
+/// Whether both have the same names, types and values, where missing equals missing.
+pub fn Frame.equals(f: Frame, other: Frame) -> bool {
+    if f.names != other.names || f.rows != other.rows { return false }
+    for i in 0..f.cols.len() { if !f.cols[i].equals(other.cols[i]) { return false } }
+    true
+}
+/// Takes over every value of `other` that is not missing, column by column and row by row.
+pub fn Frame.update(f: Frame, other: Frame) -> Frame fails { Error } {
+    if f.rows != other.rows { fail Error.BadLength { expected: f.rows, actual: other.rows } }
+    let out = f.clone()
+    for i in 0..f.names.len() {
+        if position_of(other, f.names[i]) is .Some(k) {
+            if other.cols[k].count() > 0 { out.cols[i] = other.cols[k].combine_first(f.cols[i])? }
+        }
+    }
+    move out
+}
+/// Applies `f` to every column.
+pub fn Frame.apply(t: Frame, f: |Column| -> Column fails E) -> Frame fails { Error, E } {
+    let out = Frame.new()
+    for i in 0..t.cols.len() { append(mut out, t.names[i], f(t.cols[i])?)? }
+    out.rows = t.rows
+    move out
+}
+/// One row per statistic, named in the column `statistic`, for every column of numbers.
+pub fn Frame.aggregate(f: Frame, wanted: [Agg]) -> Frame fails { Error } {
+    let labels: Vec<str> = [suffix(a) for a in wanted]
+    let out = Frame.new().with("statistic", text(labels))?
+    for name in numeric_names(f) {
+        let c = f.column(name)?
+        let v = present(c)?
+        let stats: Vec<f64> = [if a == .Size { c.len().to_f64() } else { reduce_values(v.clone(), a) } for a in wanted]
+        append(mut out, name, .F64(move stats))?
+    }
+    move out
+}
+/// How many different values each column has.
+pub fn Frame.nunique(f: Frame) -> Frame {
+    let n: Vec<i64> = [c.nunique().to_i64() for c in f.cols]
+    Frame { names: ["column", "nunique"], cols: [text(f.names), Column.I64(move n)], rows: f.names.len() }
+}
+/// How well every column of numbers goes along with the same column of `other`.
+pub fn Frame.corrwith(f: Frame, other: Frame, method: Corr = .Pearson) -> Frame fails { Error } {
+    let names: Vec<str> = []
+    let out: Vec<f64> = []
+    for n in numeric_names(f) {
+        if position_of(other, n) is .Some(k) { names.push(n.clone()); out.push(f.column(n)?.corr(other.cols[k], method)?) }
+    }
+    Frame.new().with("column", text(names))?.with("corr", .F64(move out))?
+}
+/// Rows become columns, named by their number, after the column `column` with the old names.
+/// Every column must have the same type, or all must be numbers.
+pub fn Frame.transpose(f: Frame) -> Frame fails { Error } {
+    let out = Frame.new().with("column", text(f.names))?
+    if f.cols.is_empty() { return move out }
+    let all = joined(f.cols, "column")?
+    for r in 0..f.rows {
+        let rows = [k * f.rows + r for k in 0..f.cols.len()]
+        append(mut out, "$r", take_rows(all, rows))?
+    }
+    move out
+}
+/// The matrix product of two tables of numbers; the columns of `f` match the rows of `other`.
+pub fn Frame.dot(f: Frame, other: Frame) -> Frame fails { Error } {
+    if f.cols.len() != other.rows { fail Error.BadLength { expected: f.cols.len(), actual: other.rows } }
+    let left: Vec<Vec<f64>> = []
+    for c in f.cols { left.push(numbers_of(c)?) }
+    let out = Frame.new()
+    for j in 0..other.cols.len() {
+        let w = numbers_of(other.cols[j])?
+        let v: Vec<f64> = [0.0 for _ in 0..f.rows]
+        for k in 0..left.len() { for r in 0..f.rows { v[r] = v[r] + left[k][r] * w[k] } }
+        append(mut out, other.names[j], .F64(move v))?
+    }
+    out.rows = f.rows
+    move out
+}
+/// The rows and columns where two tables of the same shape differ, one difference per row: `row`,
+/// `column`, and both values as text.
+pub fn Frame.compare(f: Frame, other: Frame) -> Frame fails { Error } {
+    if f.names != other.names || f.rows != other.rows { fail Error.BadArgument { name: "other" } }
+    let row: Vec<i64> = []
+    let column: Vec<str> = []
+    let old: Vec<Option<str>> = []
+    let new: Vec<Option<str>> = []
+    for r in 0..f.rows { for k in 0..f.cols.len() {
+        let a = f.cols[k].astype_text(r)
+        let b = other.cols[k].astype_text(r)
+        if a == b { continue }
+        row.push(r.to_i64())
+        column.push(f.names[k].clone())
+        old.push(move a)
+        new.push(move b)
+    } }
+    Frame.new().with("row", .I64(move row))?.with("column", text(column))?.with("self", .Str(move old))?.with("other", .Str(move new))?
+}
+priv fn Column.astype_text(c: Column, i: u64) -> Option<str> { if missing_at(c, i) { .None } else { .Some(text_at(c, i)) } }

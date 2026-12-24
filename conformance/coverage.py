@@ -26,6 +26,10 @@ def ours(folder):
 
 # Same thing under another name.
 ALIAS = {
+    # pandas spells these in more than one way.
+    "truediv": "div", "divide": "div", "subtract": "sub", "multiply": "mul", "radd": "add", "rsub": "sub", "rmul": "mul", "rdiv": "div", "rtruediv": "div",
+    "rfloordiv": "floordiv", "rmod": "mod", "rpow": "pow", "rdivmod": "divmod", "isnull": "isna", "notnull": "notna", "kurtosis": "kurt", "product": "prod", "agg": "agg",
+    "argmin": "idxmin", "argmax": "idxmax", "weekday": "dayofweek", "daysinmonth": "daysinmonth", "assign": "with", "join": "merge", "t": "transpose", "map": "map",
     "simpleimputer": "fitimputer", "knnimputer": "knnimpute", 
     "powertransformer": "fitpower", "normalizer": "normalize", "binarizer": "binarize", "lineardiscriminantanalysis": "fitlda", "quadraticdiscriminantanalysis": "fitqda",
     "nearestcentroid": "fitnearestcentroid", 

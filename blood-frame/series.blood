@@ -267,3 +267,81 @@ pub fn Column.factorize(c: Column, sort: bool = false) -> (Column, Column) {
     for i in 0..there.len() { out[there[i]] = place[codes[i]].to_i64() }
     (Column.I64(move out), move values)
 }
+
+// --- Order and place ---
+
+/// The rows in sorted order, missing values last; equal values keep their order.
+pub fn Column.argsort(c: Column, ascending: bool = true) -> Vec<u64> { order_of(c, ascending) }
+pub fn Column.sort_values(c: Column, ascending: bool = true, na_first: bool = false) -> Column { take_rows(c, order_of(c, ascending, na_first)) }
+/// The `n` largest values, largest first; missing values only when the others run out.
+pub fn Column.nlargest(c: Column, n: u64 = 5) -> Column { let rows = order_of(c, false); take_rows(c, rows[0..std.num.min(n, rows.len())]) }
+pub fn Column.nsmallest(c: Column, n: u64 = 5) -> Column { let rows = order_of(c); take_rows(c, rows[0..std.num.min(n, rows.len())]) }
+/// Where each of `values` would go to keep this sorted column in order: before its equals, or
+/// after them if `right`.
+pub fn Column.searchsorted(c: Column, values: Column, right: bool = false) -> Vec<u64> fails { Error } {
+    let both = concat_two(c, values, c.dtype())?
+    let out: Vec<u64> = []
+    for i in 0..values.len() {
+        let low: u64 = 0
+        let high = c.len()
+        while low < high {
+            let mid = (low + high) / 2
+            let o = cmp_at(both, mid, c.len() + i)
+            if o == .Less || (right && o == .Equal) { low = mid + 1 } else { high = mid }
+        }
+        out.push(low)
+    }
+    move out
+}
+pub fn Column.hasnans(c: Column) -> bool { c.count() < c.len() }
+/// The first row that is not missing.
+pub fn Column.first_valid_index(c: Column) -> Option<u64> { for i in 0..c.len() { if !missing_at(c, i) { return .Some(i) } }; .None }
+pub fn Column.last_valid_index(c: Column) -> Option<u64> { for i in 0..c.len() { let k = c.len() - 1 - i; if !missing_at(c, k) { return .Some(k) } }; .None }
+/// Whether both have the same type and values, where missing equals missing.
+pub fn Column.equals(c: Column, other: Column) -> bool {
+    if c.dtype() != other.dtype() || c.len() != other.len() { return false }
+    if c is .F64(a) { if other is .F64(b) { for i in 0..a.len() { if a[i] != b[i] && (a[i] == a[i] || b[i] == b[i]) { return false } }; return true } }
+    c == other
+}
+/// Every value `times` times in a row.
+pub fn Column.repeat(c: Column, times: u64) -> Column { let rows = [i / times for i in 0..c.len() * times]; take_rows(c, rows) }
+/// Makes the values missing where `mask` is true; the opposite of `where_`.
+pub fn Column.mask(c: Column, mask: [bool]) -> Column fails { Error } { let keep = [!m for m in mask]; c.where_(keep)? }
+/// For every row, the value of the first case whose mask is true, or this column's own.
+pub fn Column.case_when(c: Column, cases: [(Vec<bool>, Column)]) -> Column fails { Error } {
+    let parts: Vec<Column> = [c.clone()]
+    for k in cases {
+        if k.0.len() != c.len() { fail Error.BadLength { expected: c.len(), actual: k.0.len() } }
+        if k.1.len() != c.len() { fail Error.BadLength { expected: c.len(), actual: k.1.len() } }
+        parts.push(k.1.clone())
+    }
+    let rows: Vec<u64> = []
+    for i in 0..c.len() {
+        let at = i
+        for k in 0..cases.len() { if cases[k].0[i] { at = (k + 1) * c.len() + i; break } }
+        rows.push(at)
+    }
+    take_rows(joined(parts, c.dtype())?, rows)
+}
+/// Looks every value up in `keys` and gives the value beside it, or missing if it is not there.
+pub fn Column.map_values(c: Column, keys: Column, values: Column) -> Column fails { Error } {
+    if keys.len() != values.len() { fail Error.BadLength { expected: keys.len(), actual: values.len() } }
+    let codes = codes(concat_two(c, keys, c.dtype())?)
+    let at: Vec<u64> = [NONE for _ in 0..codes.len()]
+    // The last of equal keys counts, as in a Python dict.
+    for i in 0..keys.len() { at[codes[c.len() + i]] = i }
+    let rows = [at[codes[i]] for i in 0..c.len()]
+    take_or_missing(values, rows)
+}
+pub fn Column.duplicated(c: Column, keep: Keep = .First) -> Vec<bool> fails { Error } { Frame.new().with("x", c.clone())?.duplicated(NO_NAMES, keep)? }
+pub fn Column.drop_duplicates(c: Column, keep: Keep = .First) -> Column fails { Error } { let again = c.duplicated(keep)?; let rows = [i for i in 0..c.len() if !again[i]]; take_rows(c, rows) }
+/// Whole quotients and remainders, as `floordiv` and `mod`.
+pub fn Column.divmod(a: Column, b: Column) -> (Column, Column) fails { Error } { (a.floordiv(b)?, a.mod(b)?) }
+/// The sum of the products; missing if any value is.
+pub fn Column.dot(a: Column, b: Column) -> f64 fails { Error } {
+    let x = numbers_of(a)?
+    let y = numbers_of(b)?
+    if x.len() != y.len() { fail Error.BadLength { expected: x.len(), actual: y.len() } }
+    let parts: Vec<f64> = [x[i] * y[i] for i in 0..x.len()]
+    total(parts)
+}

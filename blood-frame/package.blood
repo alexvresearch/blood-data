@@ -1,6 +1,6 @@
 /// `df`: a port of pandas: typed column tables with missing values, group-by, merging, reshaping, windows, text, dates and CSV.
 Package {
     name: "df"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [Dep { name: "arr" }, Dep { name: "csv", source: .Blood }]
 }

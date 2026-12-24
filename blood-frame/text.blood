@@ -23,12 +23,33 @@ priv fn str_count(c: Column, f: str -> i64) -> Column fails { Error } {
 priv fn chars_of(s: str) -> Vec<std.text.Char> { let out: Vec<std.text.Char> = []; for c in s.chars() { out.push(c) }; move out }
 priv fn join_chars(v: [std.text.Char]) -> str { let out = ""; for c in v { out.push_char(c) }; move out }
 
-pub fn Column.str_lower(c: Column) -> Column fails { Error } { c.str_map { s => std.text.lower(s) }? }
+pub fn Column.str_lower(c: Column) -> Column fails { Error } { c.str_map { s => lower(s) }? }
 pub fn Column.str_upper(c: Column) -> Column fails { Error } { c.str_map { s => upper(s) }? }
-pub fn Column.str_strip(c: Column) -> Column fails { Error } { c.str_map { s => s.trim().clone() }? }
-pub fn Column.str_lstrip(c: Column) -> Column fails { Error } { c.str_map { s => s.trim_start().clone() }? }
-pub fn Column.str_rstrip(c: Column) -> Column fails { Error } { c.str_map { s => s.trim_end().clone() }? }
-// `std.text.upper` maps one letter to one letter, and this one becomes two.
+pub fn Column.str_strip(c: Column, to_strip: str = "") -> Column fails { Error } { c.str_map { s => stripped(s, to_strip, true, true) }? }
+pub fn Column.str_lstrip(c: Column, to_strip: str = "") -> Column fails { Error } { c.str_map { s => stripped(s, to_strip, true, false) }? }
+pub fn Column.str_rstrip(c: Column, to_strip: str = "") -> Column fails { Error } { c.str_map { s => stripped(s, to_strip, false, true) }? }
+/// Without the leading or trailing characters found in `cut`, or blanks if it is empty.
+priv fn stripped(s: str, cut: str, left: bool, right: bool) -> str {
+    let v = scalars(s)
+    let drop = scalars(cut)
+    let from_here: u64 = 0
+    let to = v.len()
+    while left && from_here < to && (if drop.is_empty() { is_blank(v[from_here]) } else { drop.contains(v[from_here]) }) { from_here = from_here + 1 }
+    while right && from_here < to && (if drop.is_empty() { is_blank(v[to - 1]) } else { drop.contains(v[to - 1]) }) { to = to - 1 }
+    written(v[from_here..to])
+}
+// `std.text` maps one letter to one letter, and these become two.
+priv fn lower(s: str) -> str {
+    let low = std.text.lower(s.replace("İ", "i\u{307}"))
+    if !s.contains("Σ") { return low }
+    // At the end of a word it is written differently.
+    let v = scalars(s)
+    let out = scalars(low)
+    if out.len() != v.len() { return low }
+    let cased: Vec<bool> = [is_up(ch) || is_low(ch) for ch in v]
+    for i in 0..v.len() { if v[i] == 931 { out[i] = if i > 0 && cased[i - 1] && !(i + 1 < v.len() && cased[i + 1]) { 962 } else { 963 } } }
+    written(out)
+}
 priv fn upper(s: str) -> str { std.text.upper(s.replace("ß", "SS")) }
 /// First letter of the text in upper case and the rest in lower case.
 pub fn Column.str_capitalize(c: Column) -> Column fails { Error } { c.str_map { s => capital(s) }? }
@@ -52,25 +73,271 @@ priv fn title_of(s: str) -> str {
     move out
 }
 pub fn Column.str_len(c: Column) -> Column fails { Error } { str_count(c) { s => std.text.char_count(s).to_i64() }? }
-/// Whether each value contains `part`, taken literally. Missing counts as no.
-pub fn Column.str_contains(c: Column, part: str) -> Vec<bool> fails { Error } { str_test(c) { s => s.contains(part) }? }
+/// Whether each value contains `pat`, a regular expression unless `regex` is false. Missing counts as no.
+pub fn Column.str_contains(c: Column, pat: str, case: bool = true, regex: bool = true) -> Vec<bool> fails { Error } {
+    if regex && !(case && is_plain(pat)) { let r = Regex.new(pat, !case)?; return str_test(c) { s => r.is_match(s) }? }
+    if case { return str_test(c) { s => s.contains(pat) }? }
+    let want = upper(pat)
+    str_test(c) { s => upper(s).contains(want) }?
+}
+/// Whether each value starts with a match of the regular expression `pat`.
+pub fn Column.str_match(c: Column, pat: str, case: bool = true) -> Vec<bool> fails { Error } { let r = Regex.new(pat, !case)?; str_test(c) { s => from_start(r, s, false) }? }
+/// Whether the regular expression `pat` matches each value from start to end.
+pub fn Column.str_fullmatch(c: Column, pat: str, case: bool = true) -> Vec<bool> fails { Error } { let r = Regex.new(pat, !case)?; str_test(c) { s => from_start(r, s, true) }? }
 pub fn Column.str_startswith(c: Column, part: str) -> Vec<bool> fails { Error } { str_test(c) { s => s.starts_with(part) }? }
 pub fn Column.str_endswith(c: Column, part: str) -> Vec<bool> fails { Error } { str_test(c) { s => s.ends_with(part) }? }
-/// Replaces every occurrence of `old`, taken literally.
-pub fn Column.str_replace(c: Column, old: str, new: str) -> Column fails { Error } {
-    if old.is_empty() { fail Error.BadArgument { name: "old" } }
-    c.str_map { s => s.replace(old, new) }?
+/// Replaces the first `n` occurrences of `pat` (all if negative). With `regex`, `pat` is a regular
+/// expression and `repl` may hold `\1` or `\g<name>` for its groups.
+pub fn Column.str_replace(c: Column, pat: str, repl: str, n: i64 = -1, case: bool = true, regex: bool = false) -> Column fails { Error } {
+    let limit = if n < 0 { u64.MAX } else { n.to_u64() }
+    if !regex && case {
+        if pat.is_empty() { fail Error.BadArgument { name: "pat" } }
+        if n < 0 { return c.str_map { s => s.replace(pat, repl) }? }
+        return c.str_map { s => std.text.join(std.text.splitn(s, pat, if limit == u64.MAX { limit } else { limit + 1 }), repl) }?
+    }
+    let r = Regex.new(if regex { pat.clone() } else { literal(pat) }, !case)?
+    let with: Vec<Piece> = [.Text(repl.clone())]
+    if regex { with = template(r, repl)? }
+    c.str_map { s => replaced(r, s, with, limit) }?
 }
-/// Non-overlapping occurrences of `part`, taken literally.
-pub fn Column.str_count(c: Column, part: str) -> Column fails { Error } {
-    if part.is_empty() { fail Error.BadArgument { name: "part" } }
-    str_count(c) { s => std.text.split(s, part).len().to_i64() - 1 }?
+/// Whether `s` as a pattern matches just itself.
+priv fn is_plain(s: str) -> bool { for ch in scalars(s) { if ch < 128 && !is_word(ch) && ch != 32 { return false } }; true }
+/// `s` as a pattern that matches only itself.
+priv fn literal(s: str) -> str {
+    let out: Vec<u32> = []
+    for ch in scalars(s) { if ch < 128 && !is_word(ch) { out.push(92) }; out.push(ch) }
+    written(out)
+}
+/// Non-overlapping matches of the regular expression `pat`.
+pub fn Column.str_count(c: Column, pat: str) -> Column fails { Error } { let r = Regex.new(pat)?; str_count(c) { s => matches(r, scalars(s), u64.MAX).len().to_i64() }? }
+/// Every match of the regular expression `pat` in each value, or of its group if it has one.
+pub fn Column.str_findall(c: Column, pat: str, case: bool = true) -> Vec<Vec<str>> fails { Error } {
+    let r = Regex.new(pat, !case)?
+    if r.groups > 1 { fail Error.BadArgument { name: "pat" } }
+    let out: Vec<Vec<str>> = []
+    for x in words_of(c)? {
+        let row: Vec<str> = []
+        if x is .Some(s) { for m in r.find_all(s) { row.push(m[r.groups].clone() ?? "") } }
+        out.push(move row)
+    }
+    move out
+}
+priv fn group_names(r: Regex) -> Vec<str> { [r.names[g].clone() ?? "$g" for g in 0..r.groups] }
+/// The groups of the first match in each value, one column per group, named or numbered from 0.
+pub fn Column.str_extract(c: Column, pat: str, case: bool = true) -> Frame fails { Error } {
+    let r = Regex.new(pat, !case)?
+    if r.groups == 0 { fail Error.BadArgument { name: "pat" } }
+    let found: Vec<Vec<Option<str>>> = []
+    for x in words_of(c)? {
+        let row: Vec<Option<str>> = [Option.None for _ in 0..r.groups + 1]
+        if x is .Some(s) { if r.find(s) is .Some(m) { row = m } }
+        found.push(move row)
+    }
+    from_rows(group_names(r), found, 1)?
+}
+/// Every match in every value: `row` is the row it came from and `match` counts within the row. As in
+/// pandas, a group that matched empty text is missing here.
+pub fn Column.str_extractall(c: Column, pat: str, case: bool = true) -> Frame fails { Error } {
+    let r = Regex.new(pat, !case)?
+    if r.groups == 0 { fail Error.BadArgument { name: "pat" } }
+    let found: Vec<Vec<Option<str>>> = []
+    let row: Vec<i64> = []
+    let nth: Vec<i64> = []
+    let v = words_of(c)?
+    for i in 0..v.len() {
+        let .Some(s) = v[i] else { continue }
+        let k: i64 = 0
+        for m in r.find_all(s) { found.push([if g is .Some(x) { if x.is_empty() { Option.None } else { g.clone() } } else { Option.None } for g in m]); row.push(i.to_i64()); nth.push(k); k = k + 1 }
+    }
+    let out = Frame.new().with("row", .I64(move row))?.with("match", .I64(move nth))?
+    let groups = from_rows(group_names(r), found, 1)?
+    for g in 0..groups.names.len() { append(mut out, groups.names[g], groups.cols[g].clone())? }
+    move out
+}
+/// Text columns from rows of cells, leaving out the first `skip` cells; short rows end in missing.
+priv fn from_rows(names: [str], rows: [Vec<Option<str>>], skip: u64) -> Frame fails { Error } {
+    let out = Frame.new()
+    for k in 0..names.len() {
+        let col: Vec<Option<str>> = [if k + skip < r.len() { r[k + skip].clone() } else { Option.None } for r in rows]
+        append(mut out, names[k], .Str(move col))?
+    }
+    move out
+}
+priv fn widened(rows: [Vec<Option<str>>]) -> Frame fails { Error } {
+    let width: u64 = 1
+    for r in rows { width = std.num.max(width, r.len()) }
+    let names: Vec<str> = ["$k" for k in 0..width]
+    from_rows(names, rows, 0)?
+}
+/// Splits into columns `0`, `1`, .. (pandas' `expand=True`), at most `n` cuts if positive. No `pat`
+/// splits on blanks. `regex` unset takes a longer `pat` as a regular expression, as pandas does.
+pub fn Column.str_split(c: Column, pat: str = "", n: i64 = -1, regex: Option<bool> = .None) -> Frame fails { Error } {
+    let limit = if n <= 0 { u64.MAX } else { n.to_u64() }
+    let rows: Vec<Vec<Option<str>>> = []
+    let as_regex = regex ?? (std.text.char_count(pat) > 1)
+    let r = Regex.new(if as_regex { pat.clone() } else { literal(pat) })?
+    for x in words_of(c)? {
+        let .Some(s) = x else { rows.push([]); continue }
+        rows.push(if pat.is_empty() { some_all(blank_split(s, limit, false)) } else { r.split(s, limit) })
+    }
+    widened(rows)?
+}
+/// `str_split` counting cuts from the right; `pat` is taken literally.
+pub fn Column.str_rsplit(c: Column, pat: str = "", n: i64 = -1) -> Frame fails { Error } {
+    let limit = if n <= 0 { u64.MAX } else { n.to_u64() }
+    let rows: Vec<Vec<Option<str>>> = []
+    for x in words_of(c)? {
+        let .Some(s) = x else { rows.push([]); continue }
+        if pat.is_empty() { rows.push(some_all(blank_split(s, limit, true))); continue }
+        // Not the split from the left: `aa` in `aaa` is found at the right end.
+        let parts: Vec<str> = []
+        let end = s.len()
+        while parts.len() < limit {
+            let .Some(at) = last_at(s, end, pat) else { break }
+            parts.push(s[at + pat.len()..end].clone())
+            end = at
+        }
+        parts.push(s[0..end].clone())
+        parts.reverse()
+        rows.push(some_all(parts))
+    }
+    widened(rows)?
+}
+priv fn some_all(v: [str]) -> Vec<Option<str>> { [Option.Some(x.clone()) for x in v] }
+/// Byte position of the last `part` that ends by `end`.
+priv fn last_at(s: str, end: u64, part: str) -> Option<u64> {
+    if part.len() > end { return .None }
+    let at = end - part.len()
+    loop {
+        if std.text.is_char_boundary(s, at) { if std.text.find_sub_in(s, at, at + part.len(), part).is_some() { return .Some(at) } }
+        if at == 0 { return .None }
+        at = at - 1
+    }
+}
+/// Splits on runs of blanks with at most `limit` cuts, from the left or from the right.
+priv fn blank_split(s: str, limit: u64, right: bool) -> Vec<str> {
+    let v = scalars(s)
+    if right { v.reverse() }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        while i < v.len() && is_blank(v[i]) { i = i + 1 }
+        if i >= v.len() { break }
+        let from_here = i
+        // The piece that is left whole keeps the blanks at its far end, as in Python.
+        while i < v.len() && (out.len() == limit || !is_blank(v[i])) { i = i + 1 }
+        let piece = v[from_here..i].to_vec()
+        if right { piece.reverse() }
+        out.push(written(piece))
+    }
+    if right { out.reverse() }
+    move out
+}
+/// The text before the first `sep`, `sep` itself and the text after it, as columns `0`, `1`, `2`.
+pub fn Column.str_partition(c: Column, sep: str = " ") -> Frame fails { Error } { parted(c, sep, false)? }
+/// `str_partition` at the last `sep`.
+pub fn Column.str_rpartition(c: Column, sep: str = " ") -> Frame fails { Error } { parted(c, sep, true)? }
+priv fn parted(c: Column, sep: str, last: bool) -> Frame fails { Error } {
+    if sep.is_empty() { fail Error.BadArgument { name: "sep" } }
+    let rows: Vec<Vec<Option<str>>> = []
+    for x in words_of(c)? {
+        let .Some(s) = x else { rows.push([]); continue }
+        let at = if last { last_at(s, s.len(), sep) } else { std.text.find_sub_in(s, 0, s.len(), sep) }
+        rows.push(if at is .Some(i) { some_all([s[0..i].clone(), sep.clone(), s[i + sep.len()..s.len()].clone()]) }
+            else if last { some_all(["", "", s.clone()]) } else { some_all([s.clone(), "", ""]) })
+    }
+    from_rows(["0", "1", "2"], rows, 0)?
+}
+/// One 0/1 column for every tag, in order, where a value is a list of tags joined by `sep`.
+pub fn Column.str_get_dummies(c: Column, sep: str = "|") -> Frame fails { Error } {
+    if sep.is_empty() { fail Error.BadArgument { name: "sep" } }
+    let v = words_of(c)?
+    let rows: Vec<Vec<str>> = [if x is .Some(s) { std.text.split(s, sep) } else { [] } for x in v]
+    let tags: Vec<str> = []
+    let at = std.Map<str, u64>.new()
+    for r in rows { for t in r { if !t.is_empty() && at.lookup(t).is_none() { at.insert(t.clone(), 0); tags.push(t.clone()) } } }
+    tags.sort()
+    for i in 0..tags.len() { at.insert(tags[i].clone(), i) }
+    let cols: Vec<Vec<i64>> = [[0 for _ in 0..v.len()] for _ in tags]
+    for i in 0..rows.len() { for t in rows[i] { if at.lookup(t) is .Some(k) { cols[k][i] = 1 } } }
+    let out = Frame.new()
+    for k in 0..tags.len() { append(mut out, tags[k], .I64(cols[k].clone()))? }
+    out.rows = v.len()
+    move out
 }
 /// Position of the first `part`, or -1.
 pub fn Column.str_find(c: Column, part: str) -> Column fails { Error } { str_count(c) { s => find_char(s, part) }? }
 priv fn find_char(s: str, part: str) -> i64 {
     let .Some(at) = std.text.find_sub_in(s, 0, s.len(), part) else { return -1 }
     std.text.char_count(s[0..at].clone()).to_i64()
+}
+/// Position of the last `part`, or -1.
+pub fn Column.str_rfind(c: Column, part: str) -> Column fails { Error } { str_count(c) { s => rfind_char(s, part) }? }
+priv fn rfind_char(s: str, part: str) -> i64 { if last_at(s, s.len(), part) is .Some(at) { std.text.char_count(s[0..at].clone()).to_i64() } else { -1 } }
+/// `str_find` that fails where `part` is not there.
+pub fn Column.str_index(c: Column, part: str) -> Column fails { Error } { all_found(c, part)?; c.str_find(part)? }
+/// `str_rfind` that fails where `part` is not there.
+pub fn Column.str_rindex(c: Column, part: str) -> Column fails { Error } { all_found(c, part)?; c.str_rfind(part)? }
+priv fn all_found(c: Column, part: str) fails { Error } { for x in words_of(c)? { if x is .Some(s) { if !s.contains(part) { fail Error.BadArgument { name: "part" } } } } }
+/// Cuts off `prefix` where it is there.
+pub fn Column.str_removeprefix(c: Column, prefix: str) -> Column fails { Error } { c.str_map { s => if s.starts_with(prefix) { s[prefix.len()..s.len()].clone() } else { s.clone() } }? }
+/// Cuts off `suffix` where it is there.
+pub fn Column.str_removesuffix(c: Column, suffix: str) -> Column fails { Error } { c.str_map { s => if s.ends_with(suffix) { s[0..s.len() - suffix.len()].clone() } else { s.clone() } }? }
+/// Puts `repl` in place of `s[start:stop]`.
+pub fn Column.str_slice_replace(c: Column, start: Option<i64> = .None, stop: Option<i64> = .None, repl: str = "") -> Column fails { Error } { c.str_map { s => patched(s, start, stop, repl) }? }
+priv fn patched(s: str, start: Option<i64>, stop: Option<i64>, repl: str) -> str {
+    let v = scalars(s)
+    let n = v.len().to_i64()
+    let low = std.num.min(std.num.max(if start is .Some(x) { if x < 0 { x + n } else { x } } else { 0 }, 0), n)
+    let high = std.num.max(std.num.min(std.num.max(if stop is .Some(x) { if x < 0 { x + n } else { x } } else { n }, 0), n), low)
+    "${written(v[0..low.to_u64()])}$repl${written(v[high.to_u64()..v.len()])}"
+}
+/// Swaps upper and lower case.
+pub fn Column.str_swapcase(c: Column) -> Column fails { Error } { c.str_map { s => swapped(s) }? }
+priv fn swapped(s: str) -> str {
+    let out = ""
+    for ch in s.chars() { let one = join_chars([ch]); let low = std.text.lower(one); out.push(if low != one { low } else { upper(one) }) }
+    move out
+}
+/// Lower case for comparing, where `ß` equals `ss`.
+pub fn Column.str_casefold(c: Column) -> Column fails { Error } { c.str_map { s => lower(s.replace("ß", "ss").replace("ẞ", "ss")).replace("ς", "σ") }? }
+pub fn Column.str_center(c: Column, width: u64, fillchar: str = " ") -> Column fails { Error } { c.str_pad(width, .Both, fillchar)? }
+pub fn Column.str_ljust(c: Column, width: u64, fillchar: str = " ") -> Column fails { Error } { c.str_pad(width, .Right, fillchar)? }
+pub fn Column.str_rjust(c: Column, width: u64, fillchar: str = " ") -> Column fails { Error } { c.str_pad(width, .Left, fillchar)? }
+
+/// Whether `s` has characters and all pass `f`.
+priv fn every(s: str, f: u32 -> bool) -> bool { for ch in scalars(s) { if !f(ch) { return false } }; !s.is_empty() }
+pub fn Column.str_isalpha(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => every(s) { x => is_letter(x) } }? }
+pub fn Column.str_isalnum(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => every(s) { x => is_letter(x) || is_numeric(x) } }? }
+pub fn Column.str_isdecimal(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => every(s) { x => is_decimal(x) } }? }
+pub fn Column.str_isdigit(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => every(s) { x => is_digit(x) } }? }
+pub fn Column.str_isnumeric(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => every(s) { x => is_numeric(x) } }? }
+pub fn Column.str_isspace(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => every(s) { x => is_blank(x) } }? }
+/// Whether every character is ASCII, which is so for empty text.
+pub fn Column.str_isascii(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => std.text.is_ascii(s) }? }
+priv fn is_low(c: u32) -> bool { raised(c) != c || c == 223 }
+priv fn is_up(c: u32) -> bool { lowered(c) != c }
+/// Whether there are lower-case letters and no upper-case ones.
+pub fn Column.str_islower(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => one_case(s, false) }? }
+pub fn Column.str_isupper(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => one_case(s, true) }? }
+priv fn one_case(s: str, up: bool) -> bool {
+    let any = false
+    for ch in scalars(s) {
+        if is_up(ch) { if !up { return false }; any = true } else if is_low(ch) { if up { return false }; any = true }
+    }
+    any
+}
+/// Whether every word starts in upper case and goes on in lower case.
+pub fn Column.str_istitle(c: Column) -> Vec<bool> fails { Error } { str_test(c) { s => titled(s) }? }
+priv fn titled(s: str) -> bool {
+    let any = false
+    let inside = false
+    for ch in scalars(s) {
+        if is_up(ch) { if inside { return false }; inside = true; any = true }
+        else if is_low(ch) { if !inside { return false }; any = true }
+        else { inside = false }
+    }
+    any
 }
 /// `s[start:stop:step]` of every value, with Python's rules.
 pub fn Column.str_slice(c: Column, start: Option<i64> = .None, stop: Option<i64> = .None, step: i64 = 1) -> Column fails { Error } {

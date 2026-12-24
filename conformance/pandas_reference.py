@@ -5,6 +5,8 @@ table or `!` for an error, relative tolerance. A table is columns joined by `;`,
 `name:type:cell,cell` with type f, i, s, b or t (microseconds) and `~` for a missing cell.
 """
 import datetime as dt
+import io
+import re
 import warnings
 import numpy as np
 import pandas as pd
@@ -71,8 +73,10 @@ def case(op, params, d, f, d2=None, rtol=1e-9):
         return
     try:
         want = table(f(d.copy()) if d2 is None else f(d.copy(), d2.copy()))
-    except (ValueError, TypeError, KeyError, IndexError, AssertionError, ZeroDivisionError, pd.errors.MergeError, OverflowError):
+    except (ValueError, TypeError, KeyError, IndexError, AssertionError, ZeroDivisionError, pd.errors.MergeError, OverflowError, re.error):
         want = "!"
+    if op == "agg" and params[2] in ("skew", "kurt") and want.endswith("r:i:"):
+        return  # No groups at all: pandas forgets that these are floats.
     p = "|".join("~" if x is None else ("1" if x is True else "0" if x is False else str(x)) for x in params)
     OUT.append("\t".join([op, p, table(d), "" if d2 is None else table(d2), want, repr(float(rtol))]))
 
@@ -264,6 +268,89 @@ for s in texts:
         case("str_repeat", [k], d, lambda d: st(d).repeat(k), rtol=0)
     case("str_cat", [esc("-")], pd.DataFrame({"x": s, "y": s[::-1].reset_index(drop=True)}), lambda d: d.x.str.cat(d.y, sep="-"), rtol=0)
 
+# --- More text, and regular expressions ---
+odd = S("Straße ǅ", "١٢", "²½", "½", "Ⅷ", "\x1c \t", "ΑΣ ς", "Hello World", "Hello world", "HELLO", "a1", "1a", "A", "ªb", "日本", "\u00a0", "They're Here", "x|y", "y|z|x", "İ", "", None)
+wide = lambda d: d.astype("str")
+for s in texts + [odd]:
+    d = X(s)
+    for op in ["lower", "swapcase", "casefold"]:
+        if op == "swapcase" and s is odd: continue  # Letters whose other case is not one letter.
+        case("str_" + op, [], d, lambda d: getattr(st(d), op)(), rtol=0)
+    for op in ["isalpha", "isalnum", "isdecimal", "isdigit", "isnumeric", "isspace", "isascii", "islower", "isupper", "istitle"]:
+        case("str_" + op, [], d, lambda d: getattr(st(d), op)().fillna(False).astype(bool), rtol=0)
+    for cut in ["a", " x", "-+", "é", "ab\n\t"]:
+        for op in ["strip", "lstrip", "rstrip"]:
+            case("str_" + op + "_of", [esc(cut)], d, lambda d: getattr(st(d), op)(cut), rtol=0)
+    for p in ["a", "ab", "-", "é", " ", "", "aa"]:
+        case("str_rfind", [esc(p)], d, lambda d: st(d).rfind(p), rtol=0)
+        for op in ["removeprefix", "removesuffix"]:
+            case("str_" + op, [esc(p)], d, lambda d: getattr(st(d), op)(p), rtol=0)
+        for op in ["index", "rindex"]:
+            case("str_" + op, [esc(p)], X(s[s.str.contains(p, regex=False, na=True)]), lambda d: getattr(st(d), op)(p), rtol=0)
+            case("str_" + op, [esc(p)], d, lambda d: getattr(st(d), op)(p), rtol=0)
+        if p and len(s) and s.notna().any():
+            for op in ["partition", "rpartition"]:
+                case("str_" + op, [esc(p)], d, lambda d: wide(getattr(st(d), op)(p)), rtol=0)
+            for n in [-1, 1, 2]:
+                for op in ["split", "rsplit"]:
+                    case("str_" + op, [esc(p), n], d, lambda d: wide(getattr(st(d), op)(p, n=n, expand=True)), rtol=0)
+        if p and p != "":
+            for n in [0, 1, 2]:
+                case("str_replace_n", [esc(p), "xy", n], d, lambda d: st(d).replace(p, "xy", n=n, regex=False), rtol=0)
+            case("str_replace_n", [esc(p.upper()), "xy", -1, "fold"], d, lambda d: st(d).replace(p.upper(), "xy", case=False, regex=False), rtol=0)
+    if s.notna().any() and s.fillna("").str.strip().ne("").any():
+        for n in [-1, 1, 2]:
+            for op in ["split", "rsplit"]:
+                case("str_" + op, ["%-", n], d, lambda d: wide(getattr(st(d), op)(n=n, expand=True)), rtol=0)
+    for a, b in [(0, 1), (1, None), (None, 2), (-2, None), (3, 1), (-9, 99), (None, None), (50, 60)]:
+        case("str_slice_replace", [a, b, "%2A%2A"], d, lambda d: st(d).slice_replace(a, b, "**"), rtol=0)
+for v in [S("a|b", "b|c", None, "", "a"), S("x"), S("z|z|y", "é|a b")]:
+    case("str_get_dummies", [esc("|")], X(v), lambda d: d.x.str.get_dummies("|").astype("int64"), rtol=0)
+    case("str_get_dummies", [esc(" ")], X(v), lambda d: d.x.str.get_dummies(" ").astype("int64"), rtol=0)
+
+def regex_cases(p, s):
+    try:
+        g = re.compile(p).groups
+    except (re.error, OverflowError):
+        g = 0
+    d = X(s)
+    for fold in [0, 1]:
+        k = dict(case=not fold)
+        case("re_contains", [esc(p), fold], d, lambda d: st(d).contains(p, na=False, **k).astype(bool), rtol=0)
+        case("re_match", [esc(p), fold], d, lambda d: st(d).match(p, na=False, **k).astype(bool), rtol=0)
+        case("re_fullmatch", [esc(p), fold], d, lambda d: st(d).fullmatch(p, na=False, **k).astype(bool), rtol=0)
+        if g < 2:
+            case("re_findall", [esc(p), fold], d, lambda d: st(d).findall(p, flags=re.I if fold else 0).map(lambda v: "\x1f".join(v), na_action="ignore").fillna("").astype("str"), rtol=0)
+        if g:
+            case("re_extract", [esc(p), fold], d, lambda d: wide(st(d).extract(p, flags=re.I if fold else 0)), rtol=0)
+            if len(s) and st(d).contains(p, na=False, **k).any():
+                case("re_extractall", [esc(p), fold], d, lambda d: st(d).extractall(p, flags=re.I if fold else 0).astype("str").reset_index(names=["row", "match"]), rtol=0)
+    case("re_count", [esc(p)], d, lambda d: st(d).count(p), rtol=0)
+    for to, n in [("<>", -1), ("[\\1]" if g else "\\n", -1), ("[\\g<0>]", 1)]:
+        case("re_replace", [esc(p), esc(to), n], d, lambda d: st(d).replace(p, to, n=n, regex=True), rtol=0)
+    if p and s.notna().any():
+        case("re_split", [esc(p), 2], d, lambda d: wide(st(d).split(p, n=2, regex=True, expand=True)), rtol=0)
+
+samples = S("foo-12 bar_7", "", "aaa", "abab", "2024-01-31, 2023-12-01", "a.b@c.org x@y.io", "line1\nline2\n", "é É ß", "((x))", None, "Tab\tend", "  two  gaps ", "١٢3", "aXbxc")
+for p in [r"\d+", r"[a-c]+", r"(\d+)-(\d+)", r"(?P<user>[\w.]+)@(?P<host>[\w.]+)", r"^\w+", r"\w+$", r"$", r"^", r"\b", r"\B", r"\bx", r"a*", r"a*?", r"a+?", r"(a|ab)(c|bcd)?", r"(a)|(b)", r"(a)|b", r"x*",
+          r"[^a-z\s]", r"[]a]", r"[^]a]", r"[a\-z]", r"[a-]", r"[\d-]", r"a{2}", r"a{1,2}", r"a{,2}", r"a{2,}", r"a{", r"a{x}", r"{", r"a{2,1}", r"(", r")", r"[", r"*", r"a**", r"+a", r"a|*",
+          r"(?:ab)+", r"(ab)+", r"(a*)*", r"(a*)+", r"(a|b)*", r"(?:a?)*b", r"(?:a|b*)*", r"((a)|(b))+", r".", r".+", r"\s+", r"\S+", r"\W", r"\D+", r"line\d$", r"(?m)^line\d$", r"(?s).+", r"(?i)FOO", r"(?im)^LINE", r"\A\w", r"\w\Z",
+          r"\.", r"\q", r"\x61", r"\u00e9", r"[z-a]", r"(?P<a>x)(?P<a>y)", r"(?P<1a>x)", r"", r"()", r"(|a)+", r"(a|)+", r"é", r"\(", "a\\", r"[\w@.]+", r"\t", r"^*", r"(?:^)*a", r"x{0}", r"(?:x{0,3}){2}", r"\$?", r"|a", r"a||b", r"[[]", r"(a+)(a*)"]:
+    regex_cases(p, samples)
+def rand_regex(depth):
+    r = int(rng.integers(0, 12))
+    if depth == 0 or r < 4:
+        return ["a", "b", "c", ".", "[ab]", "[^a]", r"\w", r"\b", "^", "$", " ", r"\d"][int(rng.integers(0, 12))]
+    if r < 7: return rand_regex(depth - 1) + rand_regex(depth - 1)
+    if r < 9: return "(" + rand_regex(depth - 1) + "|" + rand_regex(depth - 1) + ")"
+    if r < 10: return "(" + rand_regex(depth - 1) + ")"
+    return "(?:" + rand_regex(depth - 1) + ")" + ["*", "+", "?", "*?", "+?", "??", "{2}", "{1,3}", "{0,2}?"][int(rng.integers(0, 9))]
+for _ in range(600):
+    p = rand_regex(4)
+    v = S(*["".join("abc 1A"[i] for i in rng.integers(0, 6, int(rng.integers(0, 9)))) for _ in range(6)])
+    regex_cases(p, v)
+
+
 # --- Times ---
 edge = T("2024-02-29 23:59:59.999999", "1969-12-31 23:59:59", "1900-03-01", "2000-02-29 12:00", "2024-12-30", "2021-01-03", "2020-12-31", "2023-01-01", "2024-03-31 07:30:15.5", "1600-01-01", "2262-01-01", None)
 for s in times + [edge, edge.dropna()] + [rt(12, 0.1, 30000) for _ in range(6)]:
@@ -410,7 +497,6 @@ case("merge", ["zz", "inner"], X(I(1)), lambda d, e: d.merge(e, on="zz"), X(I(1)
 case("merge_asof", ["x", "backward"], X(I(2, 1)), lambda d, e: pd.merge_asof(d, e, on="x"), X(I(1)))
 
 # --- CSV ---
-import io
 docs = ["a,b,c\n1,1.5,x\n2,,y\n", "a,b\n1,True\n2,False\n", "a,b\nTRUE,NA\nfalse,x\n", "a\n\n1\n\n2\n", "a,a,a\n1,2,3\n", "a,b\n1\n2,3\n", "a,b\n1,2,3\n",
         "x,y\n\"p,q\",\"say \"\"hi\"\"\"\n\"two\nlines\",z\n", "a,b\nnan,null\nNULL,None\n", "a\ninf\n-inf\n", "a,b\n 1 , x \n2,y\n", "a,b\n1e3,-0\n+5,007\n", ",b\n1,2\n",
         "a,b\n,\n", "a\n1\nx\n3.5\n", "a,b,c\n9223372036854775807,-9223372036854775808,1\n", "a\nTrue\n\nx\n", "a,b\r\n1,2\r\n", "d,v\n2024-01-01,1\n2024-02-03,2\n", "a\n#N/A\n<NA>\nn/a\n", "a,b\n1,\n,2\n"]
@@ -423,4 +509,105 @@ for _ in range(15):
     if d.k.dtype != float:
         case("to_csv", ["NA"], d, lambda d: S(d.to_csv(index=False, na_rep="NA")), rtol=0)
 
+# --- Order, lookup and whole tables ---
+def raised(f):
+    try:
+        return f()
+    except Exception as e:
+        raise ValueError from e
+for s in every:
+    d = X(s)
+    for up in [1, 0]:
+        case("argsort", [up], d, lambda d: d.x.sort_values(ascending=bool(up), kind="stable").index.to_numpy().astype("int64"), rtol=0)
+        for first in [0, 1]:
+            case("col_sort", [up, first], d, lambda d: d.x.sort_values(ascending=bool(up), kind="stable", na_position="first" if first else "last"), rtol=0)
+    case("hasnans", [], d, lambda d: bool(d.x.hasnans), rtol=0)
+    case("first_valid", [], d, lambda d: -1 if d.x.first_valid_index() is None else d.x.first_valid_index(), rtol=0)
+    case("last_valid", [], d, lambda d: -1 if d.x.last_valid_index() is None else d.x.last_valid_index(), rtol=0)
+    for k in [0, 1, 3]:
+        case("repeat", [k], d, lambda d: d.x.repeat(k), rtol=0)
+    for keep in ["first", "last", "none"]:
+        k = False if keep == "none" else keep
+        case("col_duplicated", [keep], d, lambda d: d.x.duplicated(keep=k), rtol=0)
+        case("col_drop_duplicates", [keep], d, lambda d: d.x.drop_duplicates(keep=k), rtol=0)
+    if s.dtype.kind in "fi":
+        for k in [0, 1, 3, 99]:
+            case("col_nlargest", [k], d, lambda d: d.x.nlargest(k), rtol=0)
+            case("col_nsmallest", [k], d, lambda d: d.x.nsmallest(k), rtol=0)
+        y = pd.DataFrame({"x": s, "y": rf(len(s), 0.0) if len(s) else F()})
+        if np.isfinite(s).all():
+            case("dot", [], y, lambda d: float(d.x.dot(d.y)), rtol=1e-9) if len(s) and s.abs().max() < 1e9 else None
+    order = s.dropna().sort_values()
+    if s.dtype != bool and len(order):
+        for right in [0, 1]:
+            case("searchsorted", [right], X(order), lambda d, e: d.x.searchsorted(e.x, side="right" if right else "left"), X(order.sample(frac=1, random_state=1)), rtol=0)
+            half = order.iloc[::2]
+            case("searchsorted", [right], X(half), lambda d, e: d.x.searchsorted(e.x, side="right" if right else "left"), X(order), rtol=0)
+for kind in [rf, ri, rs, rt]:
+    for _ in range(12):
+        n = int(rng.integers(1, 9))
+        a, b, c = kind(n), kind(n), kind(n)
+        m, w = rb(n), rb(n)
+        case("mask", [], X(a), lambda d, e: d.x.mask(e.x), X(m), rtol=0)
+        case("case_when", [], pd.DataFrame({"x": a, "y": b, "z": c}), lambda d, e: d.x.case_when([(e.x, d.y), (e.y, d.z)]), pd.DataFrame({"x": m, "y": w}), rtol=0)
+        case("equals", [], X(a), lambda d, e: d.x.equals(e.x), X(b), rtol=0)
+        case("equals", [], X(a), lambda d, e: d.x.equals(e.x), X(a), rtol=0)
+        keys = b.drop_duplicates()
+        case("map_values", [], X(a), lambda d, e: d.x.map(pd.Series(e.b.to_numpy(), index=e.a)).astype(e.b.dtype if d.x.isin(e.a).all() else float if e.b.dtype.kind in "if" else e.b.dtype), pd.DataFrame({"a": keys.reset_index(drop=True), "b": c.iloc[:len(keys)]}), rtol=0)
+for _ in range(20):
+    n = int(rng.integers(1, 9))
+    d, e = small(n), small(n)
+    case("add_prefix", ["p_"], d, lambda d: d.add_prefix("p_"), rtol=0)
+    case("add_suffix", ["_s"], d, lambda d: d.add_suffix("_s"), rtol=0)
+    for at in [0, 3, 8, 9]:
+        case("insert", [at, "new"], d, lambda d, e: raised(lambda: (d.insert(at, "new", e.x), d)[1]), X(rs(n)), rtol=0)
+    case("insert", [1, "k"], d, lambda d, e: raised(lambda: (d.insert(1, "k", e.x), d)[1]), X(rs(n)), rtol=0)
+    case("reindex", ["b zz k"], d, lambda d: d.reindex(columns=["b", "zz", "k"]).astype({"zz": float}), rtol=0)
+    d2 = d[["f", "i", "b", "s", "t"]]
+    for inc, exc in [("number", ""), ("", "number"), ("bool str", ""), ("float64", ""), ("", "float64 bool"), ("number bool", "int64"), ("bool", "bool"), ("", "")]:
+        names = lambda v: [{"bool": "bool", "str": "str"}.get(x, x) for x in v.split()] or None
+        case("select_dtypes", [inc, exc], d2, lambda d: d.select_dtypes(names(inc), names(exc)), rtol=0)
+    case("frame_nunique", [], d, lambda d: d.nunique().rename_axis("column").reset_index(name="nunique"), rtol=0)
+    num, other = d[["f", "g", "i"]], e[["g", "i", "f"]]
+    case("corrwith", ["pearson"], num, lambda d, e: d.corrwith(e).reindex(["f", "g", "i"]).rename_axis("column").reset_index(name="corr"), other, rtol=1e-7)
+    case("transpose", [], num, lambda d: d.T.rename_axis("column").reset_index(), rtol=0)
+    case("transpose", [], d[["s"]], lambda d: d.T.rename_axis("column").reset_index(), rtol=0)
+    case("transpose", [], d[["i"]], lambda d: d.T.rename_axis("column").reset_index(), rtol=0)
+    sq = pd.DataFrame({"u": rf(3, 0.1), "v": ri(3).astype(float)})
+    case("frame_dot", [], num, lambda d, e: pd.DataFrame(d.to_numpy() @ e.to_numpy(), columns=e.columns), sq, rtol=1e-9)
+    case("aggregate", ["sum mean min max count std var sem median prod skew kurt nunique"], num, lambda d: d.agg("sum mean min max count std var sem median prod skew kurt nunique".split()).rename_axis("statistic").reset_index(), rtol=1e-7)
+    same = lambda d, e: (d.update(e), d)[1]
+    case("update", [], num, same, other, rtol=0)
+    case("update", [], d[["s"]], same, e[["s"]], rtol=0)
+    case("update", [], d[["t"]], same, e[["t"]], rtol=0)
+    plain = d[["i", "f", "b", "s", "t"]]
+    for o in ["records", "columns", "split", "values", "lines"]:
+        k = dict(orient="records", lines=True) if o == "lines" else dict(orient=o, index=False) if o == "split" else dict(orient=o)
+        case("to_json", [o], plain, lambda d: S(d.to_json(date_format="iso", date_unit="ms", **k)), rtol=0)
+    for o in ["records", "lines"]:
+        doc = plain.to_json(orient="records", lines=o == "lines", date_format="iso")
+        case("read_json", [esc(doc), o], X(I()), lambda d: pd.read_json(io.StringIO(doc), orient="records", lines=o == "lines", dtype=False, convert_dates=False), rtol=0)
+case("to_json", ["records"], X(S("a/b", "q\"\\", "\n\r\t\b\f\x01", "é日", "😀", "")), lambda d: S(d.to_json(orient="records")), rtol=0)
+for doc in ['[{"a":1,"b":"x"},{"b":null},{"c":true,"a":2.5}]', "[]", "{", "[1,2]", '[{"a":"\\u00e9"}]']:
+    if doc != '[{"a":1,"b":"x"},{"b":null},{"c":true,"a":2.5}]' and doc != "[1,2]":
+        case("read_json", [esc(doc), "records"], X(I()), lambda d: pd.read_json(io.StringIO(doc), orient="records", dtype=False, convert_dates=False), rtol=0)
+for s in times + [edge]:
+    d = X(s)
+    case("dt_isocalendar", [], d, lambda d: d.x.dt.isocalendar().astype(float if d.x.isna().any() else "int64"), rtol=0)
+    for a, b in [("06:00", "18:30"), ("22:00", "03:15"), ("00:00", "00:00")]:
+        for inc in ["both", "left", "right", "neither"]:
+            mins = lambda v: int(v[:2]) * 60 + int(v[3:])
+            def between(d):
+                t = d.x.fillna(pd.Timestamp("2000-01-01"))
+                hit = pd.DataFrame({"r": range(len(t))}, index=pd.DatetimeIndex(t)).between_time(a, b, inclusive=inc).r
+                return pd.Series(range(len(t))).isin(hit) & d.x.notna()
+            case("dt_between_time", [mins(a), mins(b), inc], d, between, rtol=0)
+# Found by planting bugs that the cases above did not notice.
+for p in ["[A-Z]+", "[a-z]+\\d", "[^A-C]"]:
+    regex_cases(p, S("abC1", "xyz", "É1", "", None))
+case("str_lower", [], X(S("ΑΣΑ", "ΑΣ", "Σ", "Σ Σ", "1Σ", "ΑΣ1", "ΣΣ")), lambda d: d.x.str.lower(), rtol=0)
+case("update", [], pd.DataFrame({"i": I(1, 2)}), same, pd.DataFrame({"i": F(nan, nan)}), rtol=0)
+case("to_json", ["records"], X(S("\x7f\x80~")), lambda d: S(d.to_json(orient="records")), rtol=0)
+for doc in ['[{"a":1},{"b":2},{"b":3},{"a":4,"b":5}]', '[{"a":null},{"a":null}]', '[{"a":null,"b":1}]', '[{"a":1,"a":2}]']:
+    case("read_json", [esc(doc), "records"], X(I()), lambda d: pd.read_json(io.StringIO(doc), orient="records", dtype=False, convert_dates=False).pipe(lambda t: t.astype({c: float for c in t if t[c].isna().all()})), rtol=0)
 print("\n".join(OUT))

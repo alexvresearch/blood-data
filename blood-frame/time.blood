@@ -223,6 +223,30 @@ pub fn Column.dt_dayofyear(c: Column) -> Column fails { Error } { field(c, .Year
 pub fn Column.dt_quarter(c: Column) -> Column fails { Error } { field(c, .Quarter)? }
 /// ISO week number.
 pub fn Column.dt_week(c: Column) -> Column fails { Error } { field(c, .Week)? }
+/// The ISO calendar: `year`, `week` and `day`, where Monday is 1.
+pub fn Column.dt_isocalendar(c: Column) -> Frame fails { Error } {
+    // A week belongs to the year of its Thursday.
+    let thursday = time_map(c) { t => let d = floor_div(t, DAY); (d - floor_mod(d + 3, 7) + 3) * DAY }?
+    Frame.new().with("year", thursday.dt_year()?)?.with("week", c.dt_week()?)?.with("day", c.dt_dayofweek()?.add(ones(c.len()))?)?
+}
+priv fn ones(n: u64) -> Column { Column.I64([1 for _ in 0..n]) }
+/// Whether the time of day lies between two, in microseconds since midnight. If `start` is later
+/// than `end`, the span runs over midnight.
+pub fn Column.dt_between_time(c: Column, start: i64, end: i64, inclusive: Inclusive = .Both) -> Vec<bool> fails { Error } {
+    let low = inclusive == .Both || inclusive == .Left
+    let high = inclusive == .Both || inclusive == .Right
+    let out: Vec<bool> = []
+    for t in times_of(c)? {
+        if t == NAT { out.push(false); continue }
+        let x = floor_mod(t, DAY)
+        let after = x > start || (low && x == start)
+        let before = x < end || (high && x == end)
+        out.push(if start <= end { after && before } else { after || before })
+    }
+    move out
+}
+/// Whether the time of day is this one, in microseconds since midnight.
+pub fn Column.dt_at_time(c: Column, time: i64) -> Vec<bool> fails { Error } { [t != NAT && floor_mod(t, DAY) == time for t in times_of(c)?] }
 pub fn Column.dt_days_in_month(c: Column) -> Column fails { Error } { field(c, .MonthLength)? }
 
 priv fn time_test(c: Column, f: ((i64, i64, i64)) -> bool) -> Vec<bool> fails { Error } {

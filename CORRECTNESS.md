@@ -41,7 +41,7 @@ pre-alpha and its ownership checker has known gaps, so all of this also rests on
 ## `df` against pandas
 
 `conformance/pandas_reference.py` records answers from pandas 3.1.2, and `conform` replays them:
-all 33,812 cases match in names, types and values (floats within the tolerance on each line).
+all 51,468 cases match in names, types and values (floats within the tolerance on each line).
 
 These cases are left out of the recording because `df` differs on purpose:
 
@@ -54,8 +54,15 @@ These cases are left out of the recording because `df` differs on purpose:
 - CSV whose rows are all longer than the header is an error, not an index column.
 - `floordiv` and `mod` by zero follow pandas' operators (infinity and NaN), not its methods (0).
 
-There is no row index. Text patterns are literal, not regular expressions. Time zones,
-categories, nested columns and multi-level column names are not supported.
+Regular expressions are recorded from Python 3.13: 88 written patterns and 600 random ones, each
+over several texts, with and without case. Backreferences, lookaround, possessive repeats and flags
+for a part of a pattern are refused with an error. In return, matching time grows with the length of
+the text and never explodes, whatever the pattern.
+
+`to_json` writes every digit of a number, where pandas rounds to 10 decimals, and defaults to
+`Records`. `read_json` leaves text as text, like pandas with `dtype=False, convert_dates=False`.
+
+There is no row index. Time zones, categories, nested columns and multi-level column names are not supported.
 
 ## `learn` against scikit-learn
 

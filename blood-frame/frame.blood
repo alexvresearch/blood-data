@@ -20,6 +20,10 @@ pub enum Error {
     DuplicateEntry,
     /// Text that is not a date in ISO form.
     BadTime { value: str },
+    /// A regular expression that is wrong or not supported, and the character it goes wrong at.
+    BadPattern { at: u64 },
+    /// Not JSON, or not a list of flat objects whose columns each hold one type.
+    BadJson,
 }
 
 @derive(std.Eq, std.Show)

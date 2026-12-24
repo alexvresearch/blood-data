@@ -83,6 +83,7 @@ fn num(x: f64) -> df.Frame fails { df.Error } { col(.F64([x]))? }
 fn int(x: u64) -> df.Frame fails { df.Error } { col(.I64([x.to_i64()]))? }
 fn yes(x: bool) -> df.Frame fails { df.Error } { col(.Bool([x]))? }
 fn flags(move v: Vec<bool>) -> df.Frame fails { df.Error } { col(.Bool(move v))? }
+fn bools_of(f: df.Frame, name: str) -> Vec<bool> fails { df.Error } { if f.column(name)? is .Bool(v) { v.clone() } else { [] } }
 fn row_or(x: Option<u64>) -> df.Frame fails { df.Error } { col(.I64([if x is .Some(i) { i.to_i64() } else { -1 }]))? }
 /// The single result column under pandas' name for it.
 fn renamed(f: df.Frame, to: str) -> df.Frame fails { df.Error } { let last = f.names()[f.names().len() - 1].clone(); f.rename([(move last, to.clone())])? }
@@ -114,7 +115,7 @@ fn on_column(op: str, p: [str], n: [i64], x: df.Column, f: df.Frame) -> Option<d
         "str_lower" => col(x.str_lower()?)?, "str_upper" => col(x.str_upper()?)?, "str_strip" => col(x.str_strip()?)?,
         "str_lstrip" => col(x.str_lstrip()?)?, "str_rstrip" => col(x.str_rstrip()?)?, "str_capitalize" => col(x.str_capitalize()?)?,
         "str_title" => col(x.str_title()?)?, "str_len" => col(x.str_len()?)?,
-        "str_contains" => flags(x.str_contains(unescape(p[0])?)?)?, "str_startswith" => flags(x.str_startswith(unescape(p[0])?)?)?,
+        "str_contains" => flags(x.str_contains(unescape(p[0])?, true, false)?)?, "str_startswith" => flags(x.str_startswith(unescape(p[0])?)?)?,
         "str_endswith" => flags(x.str_endswith(unescape(p[0])?)?)?, "str_count" => col(x.str_count(unescape(p[0])?)?)?,
         "str_find" => col(x.str_find(unescape(p[0])?)?)?, "str_replace" => col(x.str_replace(unescape(p[0])?, p[1])?)?,
         "str_split_get" => col(x.str_split_get(unescape(p[0])?, n[1])?)?,
@@ -122,6 +123,22 @@ fn on_column(op: str, p: [str], n: [i64], x: df.Column, f: df.Frame) -> Option<d
         "str_pad" => col(x.str_pad(n[0].to_u64(), match p[1] { "left" => .Left, "right" => .Right, _ => .Both }, unescape(p[2])?)?)?,
         "str_zfill" => col(x.str_zfill(n[0].to_u64())?)?, "str_repeat" => col(x.str_repeat(n[0].to_u64())?)?,
         "str_cat" => col(x.str_cat(f.column("y")?, unescape(p[0])?)?)?,
+        "str_swapcase" => col(x.str_swapcase()?)?, "str_casefold" => col(x.str_casefold()?)?,
+        "str_isalpha" => flags(x.str_isalpha()?)?, "str_isalnum" => flags(x.str_isalnum()?)?, "str_isdecimal" => flags(x.str_isdecimal()?)?,
+        "str_isdigit" => flags(x.str_isdigit()?)?, "str_isnumeric" => flags(x.str_isnumeric()?)?, "str_isspace" => flags(x.str_isspace()?)?,
+        "str_isascii" => flags(x.str_isascii()?)?, "str_islower" => flags(x.str_islower()?)?, "str_isupper" => flags(x.str_isupper()?)?, "str_istitle" => flags(x.str_istitle()?)?,
+        "str_strip_of" => col(x.str_strip(unescape(p[0])?)?)?, "str_lstrip_of" => col(x.str_lstrip(unescape(p[0])?)?)?, "str_rstrip_of" => col(x.str_rstrip(unescape(p[0])?)?)?,
+        "str_rfind" => col(x.str_rfind(unescape(p[0])?)?)?, "str_index" => col(x.str_index(unescape(p[0])?)?)?, "str_rindex" => col(x.str_rindex(unescape(p[0])?)?)?,
+        "str_removeprefix" => col(x.str_removeprefix(unescape(p[0])?)?)?, "str_removesuffix" => col(x.str_removesuffix(unescape(p[0])?)?)?,
+        "str_partition" => x.str_partition(unescape(p[0])?)?, "str_rpartition" => x.str_rpartition(unescape(p[0])?)?,
+        "str_split" => x.str_split(unescape(p[0])?, n[1], .Some(false))?, "str_rsplit" => x.str_rsplit(unescape(p[0])?, n[1])?,
+        "str_replace_n" => col(x.str_replace(unescape(p[0])?, p[1], n[2], p.len() < 4)?)?,
+        "str_slice_replace" => col(x.str_slice_replace(maybe(p[0])?, maybe(p[1])?, unescape(p[2])?)?)?, "str_get_dummies" => x.str_get_dummies(unescape(p[0])?)?,
+        "re_contains" => flags(x.str_contains(unescape(p[0])?, n[1] == 0)?)?, "re_match" => flags(x.str_match(unescape(p[0])?, n[1] == 0)?)?,
+        "re_fullmatch" => flags(x.str_fullmatch(unescape(p[0])?, n[1] == 0)?)?, "re_count" => col(x.str_count(unescape(p[0])?)?)?,
+        "re_findall" => { let all = x.str_findall(unescape(p[0])?, n[1] == 0)?; let joined: Vec<str> = [std.text.join(v, "\u{1f}") for v in all]; col(df.text(joined))? }
+        "re_extract" => x.str_extract(unescape(p[0])?, n[1] == 0)?, "re_extractall" => x.str_extractall(unescape(p[0])?, n[1] == 0)?,
+        "re_replace" => col(x.str_replace(unescape(p[0])?, unescape(p[1])?, n[2], true, true)?)?, "re_split" => x.str_split(unescape(p[0])?, n[1], .Some(true))?,
         "dt_year" => col(x.dt_year()?)?, "dt_month" => col(x.dt_month()?)?, "dt_day" => col(x.dt_day()?)?, "dt_hour" => col(x.dt_hour()?)?,
         "dt_minute" => col(x.dt_minute()?)?, "dt_second" => col(x.dt_second()?)?, "dt_microsecond" => col(x.dt_microsecond()?)?,
         "dt_dayofweek" => col(x.dt_dayofweek()?)?, "dt_dayofyear" => col(x.dt_dayofyear()?)?, "dt_quarter" => col(x.dt_quarter()?)?,
@@ -141,6 +158,13 @@ fn on_column(op: str, p: [str], n: [i64], x: df.Column, f: df.Frame) -> Option<d
                 "QS" => .QuarterStart, "QE" => .QuarterEnd, "YS" => .YearStart, _ => .YearEnd,
             })?)?
         }
+        "argsort" => { let v: Vec<i64> = [i.to_i64() for i in x.argsort(n[0] == 1)]; col(.I64(move v))? }
+        "col_sort" => col(x.sort_values(n[0] == 1, n[1] == 1))?, "hasnans" => yes(x.hasnans())?,
+        "first_valid" => row_or(x.first_valid_index())?, "last_valid" => row_or(x.last_valid_index())?,
+        "repeat" => col(x.repeat(n[0].to_u64()))?, "col_duplicated" => flags(x.duplicated(keep_of(p[0]))?)?, "col_drop_duplicates" => col(x.drop_duplicates(keep_of(p[0]))?)?,
+        "col_nlargest" => col(x.nlargest(n[0].to_u64()))?, "col_nsmallest" => col(x.nsmallest(n[0].to_u64()))?, "dot" => num(x.dot(f.column("y")?)?)?,
+        "dt_isocalendar" => x.dt_isocalendar()?,
+        "dt_between_time" => flags(x.dt_between_time(n[0] * df.MINUTE, n[1] * df.MINUTE, match p[2] { "both" => .Both, "left" => .Left, "right" => .Right, _ => .Neither })?)?,
         "rolling" => col(x.rolling(n[1].to_u64(), agg_of(p[0])?, if maybe(p[2])? is .Some(k) { Option.Some(k.to_u64()) } else { Option.None }, n[3] == 1)?)?,
         "expanding" => col(x.expanding(agg_of(p[0])?, n[1].to_u64())?)?,
         "ewm_mean" => col(x.ewm_mean(decay_of(p[0], std.num.parse_f64(p[1])?), n[2] == 1, n[3] == 1, n[4].to_u64())?)?,
@@ -153,6 +177,20 @@ fn on_column(op: str, p: [str], n: [i64], x: df.Column, f: df.Frame) -> Option<d
 fn on_table(op: str, p: [str], n: [i64], f: df.Frame, g: df.Frame) -> Option<df.Frame> fails { df.Error, csv.Error, std.Malformed } {
     .Some(match op {
         "isin" => flags(f.column("x")?.isin(g.column("x")?)?)?,
+        "searchsorted" => { let v: Vec<i64> = [i.to_i64() for i in f.column("x")?.searchsorted(g.column("x")?, n[0] == 1)?]; col(.I64(move v))? }
+        "mask" => col(f.column("x")?.mask(bools_of(g, "x")?)?)?, "equals" => yes(f.column("x")?.equals(g.column("x")?))?,
+        "case_when" => {
+            let cases: Vec<(Vec<bool>, df.Column)> = []
+            for k in [("x", "y"), ("y", "z")] { cases.push((bools_of(g, k.0)?, f.column(k.1)?.to_owned())) }
+            col(f.column("x")?.case_when(cases)?)?
+        }
+        "map_values" => col(f.column("x")?.map_values(g.column("a")?, g.column("b")?)?)?,
+        "add_prefix" => f.add_prefix(p[0]), "add_suffix" => f.add_suffix(p[0]), "insert" => f.insert(n[0].to_u64(), p[1], g.column("x")?)?,
+        "reindex" => f.reindex(names_of(p[0]))?, "select_dtypes" => f.select_dtypes(names_of(p[0]), names_of(p[1]))?,
+        "frame_nunique" => f.nunique(), "corrwith" => f.corrwith(g)?, "transpose" => f.transpose()?, "frame_dot" => f.dot(g)?, "update" => f.update(g)?,
+        "aggregate" => { let all: Vec<df.Agg> = [agg_of(a)? for a in names_of(p[0])]; f.aggregate(all)? }
+        "to_json" => col(df.text([f.to_json(match p[0] { "records" => .Records, "lines" => .Lines, "columns" => .Columns, "split" => .Split, _ => .Values })]))?,
+        "read_json" => df.read_json(unescape(p[0])?, p[1] == "lines")?,
         "combine_first" => col(f.column("x")?.combine_first(g.column("x")?)?)?,
         "where" => { let .Bool(m) = g.column("x")? else { return .None }; col(f.column("x")?.where_(m)?)? }
         "replace" => col(f.column("x")?.replace(g.column("a")?, g.column("b")?)?)?,
