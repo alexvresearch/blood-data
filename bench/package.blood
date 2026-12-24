@@ -1,0 +1,14 @@
+/// `bench`: timings for every library. Run with `blood build bench.main --release`.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    deps: [
+        Dep { name: "nd" },
+        Dep { name: "df" },
+        Dep { name: "learn" },
+        Dep { name: "tensor" },
+        Dep { name: "csv", source: .Blood },
+        Dep { name: "blas", source: .Blood },
+        Dep { name: "blas.cblas", source: .Blood, allow_ffi: true },
+    ]
+}

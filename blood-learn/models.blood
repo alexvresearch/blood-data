@@ -110,20 +110,32 @@ pub fn Knn.predict(m: Knn, x: nd.Array) -> Vec<u64> fails { Error } {
     let t = m.x.values()
     let out: Vec<u64> = []
     for i in 0..rows {
-        let dist: Vec<f64> = []
+        // The closest rows so far, nearest first. A later row must be strictly closer to win.
+        let near_d: Vec<f64> = []
+        let near_r: Vec<u64> = []
+        let q = v[i * cols..i * cols + cols]
         for r in 0..known {
+            let row = t[r * cols..r * cols + cols]
             let d: f64 = 0.0
             for j in 0..cols {
-                let e = v[i * cols + j] - t[r * cols + j]
+                let e = q[j] - row[j]
                 d = d + e * e
             }
-            dist.push(d)
+            let full = near_d.len() == m.k
+            if full && !(d < near_d[m.k - 1]) { continue }
+            if full { near_d.truncate(m.k - 1); near_r.truncate(m.k - 1) }
+            let at = near_d.len()
+            near_d.push(d)
+            near_r.push(r)
+            while at > 0 && d < near_d[at - 1] {
+                near_d[at] = near_d[at - 1]
+                near_r[at] = near_r[at - 1]
+                at = at - 1
+            }
+            near_d[at] = d
+            near_r[at] = r
         }
-        let order = [r for r in 0..known]
-        std.slice.sort_by(mut order) { a, b =>
-            if dist[a] < dist[b] { Ordering.Less } else if dist[a] > dist[b] { Ordering.Greater } else { a.cmp(b) }
-        }
-        let votes = [m.labels[order[n]] for n in 0..m.k]
+        let votes = [m.labels[r] for r in near_r]
         votes.sort()
         let best = votes[0]
         let best_run: u64 = 0

@@ -1,0 +1,158 @@
+/// Times each library on fixed, seeded data and prints the best and median of several runs.
+namespace bench
+
+struct Data {
+    square: nd.Array,
+    other: nd.Array,
+    row: nd.Array,
+    small: nd.Array,
+    wide: nd.Array,
+    target: Vec<f64>,
+    labels: Vec<bool>,
+    queries: nd.Array,
+    known: nd.Array,
+    classes: Vec<u64>,
+    table: df.Frame,
+    lookup: df.Frame,
+    csv_text: std.bytes.Bytes,
+    weights: nd.Array,
+    batch: nd.Array,
+}
+
+fn noise(mut rng: std.rand.Rng, shape: [u64]) -> nd.Array fails { nd.Error } {
+    let n = nd.count(shape)?
+    nd.from_vec([rng.range_f64(-1.0, 1.0) for _ in 0..n], shape)?
+}
+
+fn setup() -> Data fails { nd.Error, df.Error } {
+    let rng = std.rand.seeded(7)
+    let wide = noise(mut rng, [100_000, 10])?
+    let target: Vec<f64> = []
+    let labels: Vec<bool> = []
+    for i in 0u64..100_000 {
+        let t = 3.0 * wide.values()[i * 10] - wide.values()[i * 10 + 1] + 0.1 * rng.normal()
+        target.push(t)
+        labels.push(t + rng.normal() > 0.0)
+    }
+    let keys = [rng.below(1000).to_i64() for _ in 0u64..1_000_000]
+    let table = df.Frame.new()
+        .with("k", .I64(move keys))?
+        .with("v", .F64([rng.unit() for _ in 0u64..1_000_000]))?
+    let lookup = df.Frame.new()
+        .with("k", .I64([i.to_i64() for i in 0u64..1000]))?
+        .with("w", .F64([rng.unit() for _ in 0u64..1000]))?
+    let small = table.head(100_000).with("name", .Str(["row ${i % 977}" for i in 0u64..100_000]))?
+    Data {
+        square: noise(mut rng, [1000, 1000])?,
+        other: noise(mut rng, [1000, 1000])?,
+        row: noise(mut rng, [1000])?,
+        small: noise(mut rng, [500, 500])?,
+        wide: move wide,
+        target: move target,
+        labels: move labels,
+        queries: noise(mut rng, [200, 10])?,
+        known: noise(mut rng, [10_000, 10])?,
+        classes: [i % 3 for i in 0u64..10_000],
+        csv_text: small.to_csv(),
+        table: move table,
+        lookup: move lookup,
+        weights: noise(mut rng, [64, 64])?,
+        batch: noise(mut rng, [256, 64])?,
+    }
+}
+
+fn label(which: u64) -> str {
+    match which {
+        0 => "array add 1000x1000",
+        1 => "array add row broadcast",
+        2 => "array add transposed",
+        3 => "array scale",
+        4 => "array sum",
+        5 => "array max",
+        6 => "array sum_axis 0",
+        7 => "array sum_axis 1",
+        8 => "array matmul 500x500",
+        9 => "frame read_csv 100k x 3",
+        10 => "frame to_csv 100k x 3",
+        11 => "frame group mean 1M, 1000 keys",
+        12 => "frame sort 1M",
+        13 => "frame join 1M x 1000",
+        14 => "frame filter 1M",
+        15 => "learn linear 100k x 10",
+        16 => "learn logistic 100k x 10",
+        17 => "learn pca 100k x 10",
+        18 => "learn knn 200 x 10k",
+        _ => "tensor train step 256x64x64",
+    }
+}
+
+/// Runs one case and returns a number that depends on its result.
+fn run(which: u64, d: Data) -> f64
+    needs { blas.Blas } fails { nd.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error }
+{
+    match which {
+        0 => d.square.add(d.other)?.values()[12345],
+        1 => d.square.add(d.row)?.values()[12345],
+        2 => d.square.view().add(d.other.view().transpose())?.values()[12345],
+        3 => d.square.scale(1.5)?.values()[12345],
+        4 => d.square.sum(),
+        5 => d.square.max()?,
+        6 => d.square.sum_axis(0)?.values()[123],
+        7 => d.square.sum_axis(1)?.values()[123],
+        8 => d.small.matmul(d.small)?.values()[12345],
+        9 => df.read_csv(d.csv_text)?.numbers("v")?[123],
+        10 => d.table.head(100_000).to_csv().len().to_f64(),
+        11 => d.table.agg(["k"], [("v", .Mean)])?.numbers("v_mean")?[12],
+        12 => d.table.sort_by("v")?.numbers("v")?[12],
+        13 => d.table.join(d.lookup, "k")?.numbers("w")?[12],
+        14 => d.table.where_num("v") { x => x > 0.5 }?.rows().to_f64(),
+        15 => learn.fit_linear(d.wide, d.target)?.coef[0],
+        16 => learn.fit_logistic(d.wide, d.labels)?.coef[0],
+        17 => learn.fit_pca(d.wide, 3)?.variances[0],
+        18 => learn.fit_knn(d.known, d.classes, 5)?.predict(d.queries)?[3].to_f64(),
+        _ => {
+            let t = tensor.Tape.new()
+            let x = t.leaf(d.batch.clone())
+            let w = t.leaf(d.weights.clone())
+            let u = t.leaf(d.weights.clone())
+            let a = t.matmul(x, w)?
+            let h = t.relu(a)?
+            let y = t.matmul(h, u)?
+            let l = t.mean(y)?
+            let g = t.backward(l)?
+            let .Some(s) = g.get(w) else { return 0.0 }
+            s.values()[5]
+        }
+    }
+}
+
+fn report(which: u64, d: Data, tag: str)
+    needs { blas.Blas, std.sys.Stdio }
+    fails { nd.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError }
+{
+    let times: Vec<u64> = []
+    let check: f64 = 0.0
+    for _ in 0u64..15 {
+        let start = std.perf.now_ns()
+        let r = run(which, d)?.black_box()
+        times.push(std.perf.now_ns() - start)
+        check = r
+    }
+    times.sort()
+    let name = label(which)
+    std.sys.Stdio.write_out("${name}${tag}\t${times[0] / 1000}\t${times[7] / 1000}\t${check}\n")?
+}
+
+/// With case numbers as arguments, runs only those.
+pub fn main() needs { std.sys.Stdio, std.sys.Env }
+    fails { nd.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError }
+{
+    let args = std.os.args()
+    let picked = [w for w in 0u64..20 if args.is_empty() || args.contains("$w")]
+    let d = setup()?
+    std.sys.Stdio.write_out("case\tbest_us\tmedian_us\tcheck\n")?
+    provide { blas.Ref } { for which in picked { report(which, d, "")? } }
+    provide { blas.cblas.Sys, blas.cblas.Live } {
+        for which in picked { if which == 8 || which == 19 { report(which, d, " (Accelerate)")? } }
+    }
+}

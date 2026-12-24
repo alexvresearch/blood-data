@@ -18,6 +18,7 @@ pub fn broadcast_shape(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
 
 /// Advances `index` over every axis but the last; false once all rows are visited.
 priv fn next_row(mut index: [u64], dims: [u64]) -> bool {
+    if dims.is_empty() { return false }
     let axis = dims.len() - 1
     while axis > 0 {
         axis = axis - 1
@@ -34,45 +35,63 @@ priv fn row_start(v: View, index: [u64]) -> u64 {
     at
 }
 
+// The closure kernels below call `f` from exactly one place, which is what lets the compiler
+// inline it and vectorize the loop.
+
+/// `len` elements from `at`, borrowed when they are adjacent and packed into `scratch` when not.
+priv fn run_at(v: View, at: u64, len: u64, step: u64, mut scratch: Vec<f64>) -> [f64] from { v, scratch } {
+    if step == 1 || len == 1 { return v.data[at..at + len] }
+    scratch.clear()
+    for j in 0..len { scratch.push(v.data[at + j * step]) }
+    scratch.view_of()
+}
+
+/// Length and step of the innermost axis; a zero-dimensional view is one run of one element.
+priv fn inner(v: View) -> (u64, u64) {
+    let n = v.dims.len()
+    if n == 0 { (1, 1) } else { (v.dims[n - 1], v.strides[n - 1]) }
+}
+
 /// Applies `f` to every element.
+@inline
 pub fn View.map(v: View, f: f64 -> f64) -> Array fails { Error } {
     let total = count(v.dims)?
-    let out: Vec<f64> = Vec.with_capacity<f64>(total)
-    let n = v.dims.len()
-    if n == 0 {
-        out.push(f(v.data[v.offset]))
-    } else if total > 0 {
-        let index: Vec<u64> = [0u64 for _ in 0..n]
-        let step = v.strides[n - 1]
-        loop {
-            let at = row_start(v, index)
-            for j in 0..v.dims[n - 1] { out.push(f(v.data[at + j * step])) }
-            if !next_row(mut index, v.dims) { break }
-        }
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    let index: Vec<u64> = [0u64 for _ in 0..v.dims.len()]
+    let (len, step) = inner(v)
+    let scratch: Vec<f64> = []
+    let done: u64 = 0
+    while done < total {
+        let a = run_at(v, row_start(v, index), len, step, mut scratch)[0..len]
+        let dst = out.slice_mut(done, done + len)
+        for j in 0..len { dst[j] = f(a[j]) }
+        done = done + len
+        if !next_row(mut index, v.dims) { break }
     }
     Array { data: move out, dims: v.dims.clone() }
 }
 
 /// Combines two views elementwise after broadcasting them together.
+@inline
 pub fn View.zip(a: View, b: View, f: (f64, f64) -> f64) -> Array fails { Error } {
     let shape = broadcast_shape(a.dims, b.dims)?
     let x = a.broadcast_to(shape)?
     let y = b.broadcast_to(shape)?
     let total = count(shape)?
-    let out: Vec<f64> = Vec.with_capacity<f64>(total)
-    let n = shape.len()
-    if n == 0 {
-        out.push(f(x.data[x.offset], y.data[y.offset]))
-    } else if total > 0 {
-        let index: Vec<u64> = [0u64 for _ in 0..n]
-        let sx = x.strides[n - 1]
-        let sy = y.strides[n - 1]
-        loop {
-            let ax = row_start(x, index)
-            let ay = row_start(y, index)
-            for j in 0..shape[n - 1] { out.push(f(x.data[ax + j * sx], y.data[ay + j * sy])) }
-            if !next_row(mut index, shape) { break }
-        }
+    let out: Vec<f64> = Vec.filled(total, 0.0)
+    let index: Vec<u64> = [0u64 for _ in 0..shape.len()]
+    let (len, sx) = inner(x)
+    let (_, sy) = inner(y)
+    let scratch_x: Vec<f64> = []
+    let scratch_y: Vec<f64> = []
+    let done: u64 = 0
+    while done < total {
+        let p = run_at(x, row_start(x, index), len, sx, mut scratch_x)[0..len]
+        let q = run_at(y, row_start(y, index), len, sy, mut scratch_y)[0..len]
+        let dst = out.slice_mut(done, done + len)
+        for j in 0..len { dst[j] = f(p[j], q[j]) }
+        done = done + len
+        if !next_row(mut index, shape) { break }
     }
     Array { data: move out, dims: move shape }
 }
@@ -82,18 +101,35 @@ pub fn View.sub(a: View, b: View) -> Array fails { Error } { a.zip(b) { x, y => 
 pub fn View.mul(a: View, b: View) -> Array fails { Error } { a.zip(b) { x, y => x * y }? }
 pub fn View.div(a: View, b: View) -> Array fails { Error } { a.zip(b) { x, y => x / y }? }
 
+/// Applies `f` to every element. In a hot loop prefer `a.view().map`, which can inline `f`.
 pub fn Array.map(a: Array, f: f64 -> f64) -> Array fails { Error } { a.view().map(f)? }
 pub fn Array.add(a: Array, b: Array) -> Array fails { Error } { a.view().add(b.view())? }
 pub fn Array.sub(a: Array, b: Array) -> Array fails { Error } { a.view().sub(b.view())? }
 pub fn Array.mul(a: Array, b: Array) -> Array fails { Error } { a.view().mul(b.view())? }
 pub fn Array.div(a: Array, b: Array) -> Array fails { Error } { a.view().div(b.view())? }
-pub fn Array.scale(a: Array, k: f64) -> Array fails { Error } { a.map { x => x * k }? }
+pub fn Array.scale(a: Array, k: f64) -> Array fails { Error } { a.view().map { x => x * k }? }
 
 // --- Reductions ---
 
-pub fn Array.sum(a: Array) -> f64 {
-    let acc: f64 = 0.0
-    for x in a.data { acc = acc + x }
+/// Folds the first `len / 4 * 4` elements into four separate running values.
+@inline(always)
+priv fn fold_lanes(xs: [f64], init: f64, f: (f64, f64) -> f64) -> [f64; 4] {
+    let acc: [f64; 4] = [init; 4]
+    let body = xs[0..xs.len() / 4 * 4]
+    let i: u64 = 0
+    while i < body.len() {
+        for k in 0u64..4 { acc[k] = f(acc[k], body[i + k]) }
+        i = i + 4
+    }
+    acc
+}
+
+pub fn Array.sum(a: Array) -> f64 { sum_run(a.data) }
+
+priv fn sum_run(xs: [f64]) -> f64 {
+    let s = fold_lanes(xs, 0.0) { x, y => x + y }
+    let acc = (s[0] + s[1]) + (s[2] + s[3])
+    for x in xs[xs.len() / 4 * 4..xs.len()] { acc = acc + x }
     acc
 }
 
@@ -109,16 +145,20 @@ priv fn greater(x: f64, y: f64) -> f64 { if x != x || x > y { x } else { y } }
 /// Smallest element, or NaN if there is one.
 pub fn Array.min(a: Array) -> f64 fails { Error } {
     if a.data.is_empty() { fail Error.Empty }
-    let acc = a.data[0]
-    for x in a.data { acc = lesser(acc, x) }
+    let xs = a.data.view_of()
+    let s = fold_lanes(xs, xs[0]) { x, y => lesser(x, y) }
+    let acc = lesser(lesser(s[0], s[1]), lesser(s[2], s[3]))
+    for x in xs[xs.len() / 4 * 4..xs.len()] { acc = lesser(acc, x) }
     acc
 }
 
 /// Largest element, or NaN if there is one.
 pub fn Array.max(a: Array) -> f64 fails { Error } {
     if a.data.is_empty() { fail Error.Empty }
-    let acc = a.data[0]
-    for x in a.data { acc = greater(acc, x) }
+    let xs = a.data.view_of()
+    let s = fold_lanes(xs, xs[0]) { x, y => greater(x, y) }
+    let acc = greater(greater(s[0], s[1]), greater(s[2], s[3]))
+    for x in xs[xs.len() / 4 * 4..xs.len()] { acc = greater(acc, x) }
     acc
 }
 
@@ -127,30 +167,63 @@ pub fn View.fold_axis(v: View, axis: u64, init: f64, f: (f64, f64) -> f64) -> Ar
     fails { Error }
 {
     check_axis(axis, v.dims.len())?
-    let n = v.dims.len()
-    // Put `axis` last so each innermost row folds into one output element.
-    let order = [i for i in 0..n if i != axis]
-    order.push(axis)
-    let p = v.permute(order)?
-    let rest = [p.dims[i] for i in 0..n - 1]
+    if axis + 1 == v.dims.len() { v.fold_last(init, f)? } else { v.fold_outer(axis, init, f)? }
+}
+
+/// Folds each innermost run into one element.
+@inline
+priv fn View.fold_last(v: View, init: f64, f: (f64, f64) -> f64) -> Array fails { Error } {
+    let rest = v.dims[0..v.dims.len() - 1].to_vec()
     let total = count(rest)?
     let out: Vec<f64> = Vec.with_capacity<f64>(total)
-    if total > 0 {
-        let index: Vec<u64> = [0u64 for _ in 0..n]
-        let step = p.strides[n - 1]
-        loop {
-            let at = row_start(p, index)
-            let acc = init
-            for j in 0..p.dims[n - 1] { acc = f(acc, p.data[at + j * step]) }
-            out.push(acc)
-            if !next_row(mut index, p.dims) { break }
+    let index: Vec<u64> = [0u64 for _ in 0..v.dims.len()]
+    let (len, step) = inner(v)
+    while out.len() < total {
+        let at = row_start(v, index)
+        let acc = init
+        for j in 0..len { acc = f(acc, v.data[at + j * step]) }
+        out.push(acc)
+        if !next_row(mut index, v.dims) { break }
+    }
+    Array { data: move out, dims: move rest }
+}
+
+/// Folds an axis other than the last by merging whole runs, in memory order.
+@inline
+priv fn View.fold_outer(v: View, axis: u64, init: f64, f: (f64, f64) -> f64) -> Array
+    fails { Error }
+{
+    let n = v.dims.len()
+    let rest = [v.dims[i] for i in 0..n if i != axis]
+    let total = count(rest)?
+    let out: Vec<f64> = Vec.filled(total, init)
+    if total == 0 || v.dims[axis] == 0 { return Array { data: move out, dims: move rest } }
+    let strides = row_major(rest)
+    let index: Vec<u64> = [0u64 for _ in 0..n]
+    let (len, step) = inner(v)
+    let scratch: Vec<f64> = []
+    loop {
+        let base: u64 = 0
+        for i in 0..n - 1 {
+            if i < axis { base = base + index[i] * strides[i] }
+            if i > axis { base = base + index[i] * strides[i - 1] }
         }
+        let row = run_at(v, row_start(v, index), len, step, mut scratch)[0..len]
+        let dst = out.slice_mut(base, base + len)
+        for j in 0..len { dst[j] = f(dst[j], row[j]) }
+        if !next_row(mut index, v.dims) { break }
     }
     Array { data: move out, dims: move rest }
 }
 
 pub fn Array.sum_axis(a: Array, axis: u64) -> Array fails { Error } {
-    a.view().fold_axis(axis, 0.0) { x, y => x + y }?
+    check_axis(axis, a.dims.len())?
+    if axis + 1 < a.dims.len() { return a.view().fold_outer(axis, 0.0) { x, y => x + y }? }
+    let rest = a.dims[0..axis].to_vec()
+    let total = count(rest)?
+    let len = a.dims[axis]
+    let out = [sum_run(a.data[i * len..i * len + len]) for i in 0..total]
+    Array { data: move out, dims: move rest }
 }
 
 pub fn Array.mean_axis(a: Array, axis: u64) -> Array fails { Error } {

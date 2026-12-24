@@ -118,3 +118,29 @@ test "metrics and bad input" {
     assert (try fit_linear(points()?, [1.0])) is .Err(.BadLength { .. })
     assert (try fit_logistic(points()?, [true, true, true, true, true, true])) is .Err(.BadOption { .. })
 }
+
+test "knn agrees with sorting every distance" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    // Whole-number points make equal distances common.
+    let pts = [rng.below(4).to_f64() for _ in 0u64..80]
+    let labels = [rng.below(3) for _ in 0u64..40]
+    let x = nd.from_vec(pts.clone(), [40, 2])?
+    for k in [1u64, 2, 5, 40] {
+        let got = fit_knn(x, labels, k)?.predict(x)?
+        for i in 0u64..40 {
+            let order = [r for r in 0u64..40]
+            std.slice.sort_by(mut order) { a, b =>
+                let da = sq(pts[2 * a] - pts[2 * i]) + sq(pts[2 * a + 1] - pts[2 * i + 1])
+                let db = sq(pts[2 * b] - pts[2 * i]) + sq(pts[2 * b + 1] - pts[2 * i + 1])
+                if da < db { Ordering.Less } else if da > db { Ordering.Greater } else { a.cmp(b) }
+            }
+            let votes: Vec<u64> = [0, 0, 0]
+            for n in 0..k { votes[labels[order[n]]] = votes[labels[order[n]]] + 1 }
+            let best: u64 = 0
+            for c in 1u64..3 { if votes[c] > votes[best] { best = c } }
+            assert got[i] == best
+        }
+    }
+}
+
+fn sq(x: f64) -> f64 { x * x }

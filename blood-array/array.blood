@@ -70,7 +70,7 @@ pub fn from_vec(move data: Vec<f64>, shape: [u64]) -> Array fails { Error } {
 
 pub fn full(shape: [u64], value: f64) -> Array fails { Error } {
     let n = count(shape)?
-    Array { data: [value for _ in 0..n], dims: shape.to_vec() }
+    Array { data: Vec.filled(n, value), dims: shape.to_vec() }
 }
 
 pub fn zeros(shape: [u64]) -> Array fails { Error } { full(shape, 0.0)? }

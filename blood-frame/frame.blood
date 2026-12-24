@@ -171,9 +171,38 @@ priv fn Column.compare(c: Column, a: u64, b: u64) -> Ordering {
     }
 }
 
+/// Maps numbers to integers that sort the same way, or `None` for text. NaN comes last and
+/// equal values, including both zeros, share a key.
+priv fn Column.sort_keys(c: Column) -> Option<Vec<u64>> {
+    let top = 1u64 << 63
+    match c {
+        .F64(v) => .Some([float_sort_key(x) for x in v]),
+        .I64(v) => .Some([x.to_u64() ^ top for x in v]),
+        .Bool(v) => .Some([if x { 1u64 } else { 0 } for x in v]),
+        .Str(_) => .None,
+    }
+}
+
+priv fn float_sort_key(x: f64) -> u64 {
+    if x != x { return u64.MAX }
+    let bits = (x + 0.0).to_bits()
+    let top = 1u64 << 63
+    if bits >= top { bits ^ u64.MAX } else { bits | top }
+}
+
 /// Sorts by one column. Equal rows keep their order in both directions.
 pub fn Frame.sort_by(f: Frame, name: str, descending: bool = false) -> Frame fails { Error } {
     let at = index_of(f, name)?
+    if f.cols[at].sort_keys() is .Some(keys) {
+        let flip = if descending { u64.MAX } else { 0 }
+        let pairs = [(keys[i] ^ flip, i) for i in 0..f.rows]
+        // The row number breaks ties, so an unstable sort still gives a stable result.
+        std.slice.sort_unstable_by(mut pairs) { a, b =>
+            if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+        }
+        let rows = [p.1 for p in pairs]
+        return pick_rows(f, rows)
+    }
     let rows = [i for i in 0..f.rows]
     let col = f.cols[at]
     std.slice.sort_by(mut rows) { a, b =>

@@ -28,7 +28,8 @@ Blood has no operator overloading for library types, so it is `a.add(b)`, not `a
 ## Limits
 
 - `f64` on the CPU only. There is no GPU support.
-- Matmul uses whichever `blas.Blas` you provide; `blas.Ref` is a plain reference version.
+- Matmul uses whichever `blas.Blas` you provide; `blas.Ref` is a slow
+  reference version, so use `blas.cblas` for real work.
 - Missing numbers are NaN, so an integer column with gaps becomes `f64`.
 - Joins are inner joins on one column. There are no tree models, and `linalg` is not public.
-- Nothing has been benchmarked or tuned yet.
+- Everything except an external BLAS runs on one thread. Timings are in [BENCHMARKS.md](BENCHMARKS.md).

@@ -85,23 +85,23 @@ pub fn Tape.scale(mut t: Tape, a: Var, k: f64) -> Var fails { nd.Error } {
 
 /// `max(x, 0)`; the slope at exactly 0 is taken as 0.
 pub fn Tape.relu(mut t: Tape, a: Var) -> Var fails { nd.Error } {
-    let out = t.nodes[a.id].value.map { x => if x <= 0.0 { 0.0 } else { x } }?
+    let out = t.nodes[a.id].value.view().map { x => if x <= 0.0 { 0.0 } else { x } }?
     t.push(move out, .Relu { a: a.id })
 }
 
 pub fn Tape.tanh(mut t: Tape, a: Var) -> Var fails { nd.Error } {
-    let out = t.nodes[a.id].value.map { x => x.tanh() }?
+    let out = t.nodes[a.id].value.view().map { x => x.tanh() }?
     t.push(move out, .Tanh { a: a.id })
 }
 
 pub fn Tape.exp(mut t: Tape, a: Var) -> Var fails { nd.Error } {
-    let out = t.nodes[a.id].value.map { x => x.exp() }?
+    let out = t.nodes[a.id].value.view().map { x => x.exp() }?
     t.push(move out, .Exp { a: a.id })
 }
 
 /// Natural logarithm.
 pub fn Tape.log(mut t: Tape, a: Var) -> Var fails { nd.Error } {
-    let out = t.nodes[a.id].value.map { x => x.ln() }?
+    let out = t.nodes[a.id].value.view().map { x => x.ln() }?
     t.push(move out, .Log { a: a.id })
 }
 
@@ -199,11 +199,11 @@ pub fn Tape.backward(t: Tape, loss: Var) -> Grads needs { blas.Blas } fails { Er
             }
             .Scale { a, k } => accumulate(mut by_id, a, g.scale(k)?, out.shape())?,
             .Relu { a } => {
-                let d = out.map { y => if y > 0.0 { 1.0 } else { 0.0 } }?
+                let d = out.view().map { y => if y > 0.0 { 1.0 } else { 0.0 } }?
                 accumulate(mut by_id, a, g.mul(d)?, out.shape())?
             }
             .Tanh { a } => {
-                let d = out.map { y => 1.0 - y * y }?
+                let d = out.view().map { y => 1.0 - y * y }?
                 accumulate(mut by_id, a, g.mul(d)?, out.shape())?
             }
             .Exp { a } => accumulate(mut by_id, a, g.mul(out)?, out.shape())?,

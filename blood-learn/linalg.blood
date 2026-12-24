@@ -58,11 +58,20 @@ priv fn least_squares(
         a[k * cols + k] = head - pivot
         // Half the squared length of the reflector now stored in column k.
         let half = norm * (norm + head.abs())
-        for j in k + 1..cols {
-            let dot: f64 = 0.0
-            for i in k..rows { dot = dot + a[i * cols + k] * a[i * cols + j] }
-            let t = dot / half
-            for i in k..rows { a[i * cols + j] = a[i * cols + j] - t * a[i * cols + k] }
+        // One pass over the rows gathers every column's dot product, and a second applies them.
+        let rest = cols - k - 1
+        let dots: Vec<f64> = [0.0 for _ in 0..rest]
+        for i in k..rows {
+            let row = a[i * cols + k..i * cols + cols]
+            let x = row[0]
+            let tail = row[1..rest + 1]
+            for j in 0..rest { dots[j] = dots[j] + x * tail[j] }
+        }
+        for j in 0..rest { dots[j] = dots[j] / half }
+        for i in k..rows {
+            let row = a.slice_mut(i * cols + k, i * cols + cols)
+            let x = row[0]
+            for j in 0..rest { row[j + 1] = row[j + 1] - dots[j] * x }
         }
         let dot: f64 = 0.0
         for i in k..rows { dot = dot + a[i * cols + k] * b[i] }

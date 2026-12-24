@@ -130,3 +130,62 @@ test "transposing twice gives the array back" (seed: u64) {
     let t = a.view().transpose()
     assert t.transpose().to_array()? == a
 }
+
+/// Adds up `v` one index at a time, using only `get`.
+fn slow_fold(v: View, axis: u64) -> Vec<f64> fails { Error } {
+    let s = v.shape()
+    let out: Vec<f64> = []
+    let (p, q) = match axis { 0 => (1u64, 2u64), 1 => (0u64, 2u64), _ => (0u64, 1u64) }
+    for i in 0..s[p] {
+        for j in 0..s[q] {
+            let acc: f64 = 0.0
+            for k in 0..s[axis] {
+                let at: Vec<u64> = [0, 0, 0]
+                at[p] = i
+                at[q] = j
+                at[axis] = k
+                acc = acc + v.get(at)?
+            }
+            out.push(acc)
+        }
+    }
+    move out
+}
+
+test "fast paths agree with one-at-a-time access on every layout" (seed: u64) {
+    let base = arange(4 * (seed + 1) * 6).reshape([4, seed + 1, 6])?
+    for order in [[0u64, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1]] {
+        for step in 1u64..4 {
+            let p = base.view().permute(order)?
+            let v = p.slice(2, 0, p.shape()[2], step)?
+            let own = v.to_array()?
+            for axis in 0u64..3 {
+                let want = slow_fold(v, axis)?
+                let folded = v.fold_axis(axis, 0.0) { x, y => x + y }?
+                assert folded.values() == want
+                assert own.sum_axis(axis)?.values() == want
+                assert own.sum_axis(axis)?.shape() == folded.shape()
+            }
+            let twice = v.add(v)?
+            let both = v.add(own.view())?
+            let doubled = own.scale(2.0)?
+            assert twice == doubled && both == doubled
+        }
+    }
+}
+
+test "sum min and max cover every length" {
+    for n in 1u64..14 {
+        let a = arange(n)
+        assert a.sum() == (n * (n - 1) / 2).to_f64()
+        assert a.max()? == (n - 1).to_f64()
+        assert a.scale(-1.0)?.min()? == -(n - 1).to_f64()
+        for at in 0..n {
+            let b = arange(n)
+            b.set([at], std.f64.NAN)?
+            let lo = b.min()?
+            let hi = b.max()?
+            assert lo != lo && hi != hi
+        }
+    }
+}

@@ -10,6 +10,17 @@ Lock {
       path: "pkg/blas"
     }
     LockedDep {
+      name: "blas.cblas"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.21"
+      commit: "37743b769c9addf5c6ed0357caede6d6e8979992"
+      hash: "blake3:2e33547b452c077ac8414de9f83fd9872ea968dc39eb471ae5d2fc6af86de894"
+      path: "pkg/blas/cblas"
+      deps: ["blas"]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "csv"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
