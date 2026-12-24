@@ -48,7 +48,11 @@ pub fn Ridge.fit(o: Ridge, x: nd.Array<f64>, y: [f64]) -> LinearModel fails { Er
     need(o.alpha >= 0.0 && o.alpha < std.f64.INFINITY, "alpha")?
     if o.alpha == 0.0 { return LinearRegression { fit_intercept: o.fit_intercept }.fit(x, y)? }
     let c = centre(x, y, o.fit_intercept)?
-    // Rows holding sqrt(alpha) on the diagonal add the penalty without squaring the matrix.
+    let size: f64 = 0.0
+    for t in column_sizes(c.a, c.rows, c.cols) { size = std.f64.max(size, t) }
+    // A penalty this large keeps the squared matrix well behaved.
+    if o.alpha > 1e-6 * size * size { let w = solve_spd(gram(c, o.alpha), c.cols, pull(c))?; return finish(c, move w) }
+    // Otherwise, rows holding sqrt(alpha) on the diagonal add the penalty without squaring the matrix.
     let a = c.a.clone()
     let b = c.b.clone()
     for i in 0..c.cols { for j in 0..c.cols { a.push(if i == j { o.alpha.sqrt() } else { 0.0 }) }; b.push(0.0) }
@@ -86,11 +90,10 @@ pub fn RidgeCV.fit(o: RidgeCV, x: nd.Array<f64>, y: [f64]) -> (LinearModel, f64)
 /// `a^T a + extra * I`
 priv fn gram(c: Centred, extra: f64) -> Vec<f64> {
     let n = c.cols
-    let g: Vec<f64> = [if i / n == i % n { extra } else { 0.0 } for i in 0..n * n]
-    for i in 0..c.rows {
-        let row = c.a[i * n..i * n + n]
-        for j in 0..n { let line = g.slice_mut(j * n, j * n + n); let k = row[j]; for m in 0..n { line[m] = line[m] + k * row[m] } }
-    }
+    let none: Vec<f64> = [0.0 for _ in 0..n]
+    let ones: Vec<f64> = [1.0 for _ in 0..c.rows]
+    let g = cross(c.a, n, none, ones)
+    for i in 0..n { g[i * n + i] += extra }
     move g
 }
 /// `a^T b`
@@ -283,6 +286,8 @@ priv fn newton(
     let n = k * m
     let z: Vec<f64> = [0.0 for _ in 0..k]
     let out: Vec<f64> = [0.0 for _ in 0..k + k * k]
+    let bends: Vec<f64> = [0.0 for _ in 0..k * k * rows]
+    let none: Vec<f64> = [0.0 for _ in 0..cols]
     let value = std.f64.INFINITY
     for turn in 0u64..200 {
         let g: Vec<f64> = [if j % m == cols { 0.0 } else { l2 * w[j] } for j in 0..n]
@@ -294,23 +299,25 @@ priv fn newton(
             for a in 0..k { z[a] = dot(row, w[a * m..a * m + cols]) + w[a * m + cols] }
             value += loss(i, z, mut out)
             for a in 0..k {
-                for j in 0..cols { g[a * m + j] += out[a] * row[j] }
-                g[a * m + cols] += out[a]
-                for b in 0..a + 1 {
-                    let t = out[k + a * k + b]
-                    if t == 0.0 { continue }
-                    for j in 0..m {
-                        let q = t * (if j < cols { row[j] } else { 1.0 })
-                        let at = (a * m + j) * n + b * m
-                        // Only the lower half is needed.
-                        let wide = if a == b { std.num.min(j + 1, cols) } else { cols }
-                        let line = h.slice_mut(at, at + m)
-                        for c in 0..wide { line[c] = line[c] + q * row[c] }
-                        if a != b || j == cols { line[cols] = line[cols] + q }
-                    }
-                }
+                let line = g.slice_mut(a * m, a * m + m)
+                let t = out[a]
+                for j in 0..cols { line[j] = line[j] + t * row[j] }
+                line[cols] = line[cols] + t
+                for b in 0..a + 1 { bends[(a * k + b) * rows + i] = out[k + a * k + b] }
             }
         }
+        for a in 0..k { for b in 0..a + 1 {
+            let w = bends[(a * k + b) * rows..(a * k + b + 1) * rows]
+            let part = cross(v, cols, none, w)
+            let side: Vec<f64> = [0.0 for _ in 0..m]
+            for i in 0..rows { let row = v[i * cols..i * cols + cols]; let t = w[i]; for j in 0..cols { side[j] += t * row[j] }; side[cols] += t }
+            for j in 0..cols {
+                for c in 0..cols { h[(a * m + j) * n + b * m + c] += part[j * cols + c] }
+                h[(a * m + j) * n + b * m + cols] += side[j]
+                h[(a * m + cols) * n + b * m + j] += side[j]
+            }
+            h[(a * m + cols) * n + b * m + cols] += side[cols]
+        } }
         for j in 0..n { if j % m == cols && !intercept { g[j] = 0.0; for c in 0..n { h[j * n + c] = 0.0; h[c * n + j] = 0.0 }; h[j * n + j] = 1.0 } }
         // Raising every intercept alike changes nothing, so forbid it.
         if k > 1 && intercept { for a in 0..k { for b in 0..a + 1 { h[(a * m + cols) * n + b * m + cols] += 1.0 } } }

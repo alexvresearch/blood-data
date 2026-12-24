@@ -371,9 +371,26 @@ pub fn silhouette_samples(x: nd.Array<f64>, labels: [i64]) -> Vec<f64> fails { E
 }
 pub fn silhouette_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { Error } { mean_of(silhouette_samples(x, labels)?) }
 priv fn squared(a: [f64], b: [f64]) -> f64 {
-    let s: f64 = 0.0
-    let b = b[0..a.len()]
-    for j in 0..a.len() { let d = a[j] - b[j]; s += d * d }
+    let n = a.len()
+    let b = b[0..n]
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let j: u64 = 0
+    while j + 4 <= n {
+        let d0 = a[j] - b[j]
+        let d1 = a[j + 1] - b[j + 1]
+        let d2 = a[j + 2] - b[j + 2]
+        let d3 = a[j + 3] - b[j + 3]
+        s0 += d0 * d0
+        s1 += d1 * d1
+        s2 += d2 * d2
+        s3 += d3 * d3
+        j += 4
+    }
+    let s = (s0 + s1) + (s2 + s3)
+    while j < n { let d = a[j] - b[j]; s += d * d; j += 1 }
     s
 }
 /// The mean of each cluster, and its size.

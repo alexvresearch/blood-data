@@ -215,6 +215,42 @@ priv fn dot(a: [f64], b: [f64]) -> f64 {
     while i < n { s += a[i] * b[i]; i += 1 }
     s
 }
+/// `sum over rows of w * row^T row`, where the rows are first moved by `-shift`. Four rows at a
+/// time, and only one half, which is then mirrored.
+priv fn cross(v: [f64], cols: u64, shift: [f64], w: [f64]) -> Vec<f64> {
+    let n = cols
+    let g: Vec<f64> = [0.0 for _ in 0..n * n]
+    let rows = w.len()
+    let a: Vec<f64> = [0.0 for _ in 0..n]
+    let b = a.clone()
+    let c = a.clone()
+    let d = a.clone()
+    let i: u64 = 0
+    while i + 4 <= rows {
+        center(mut a, v[i * n..i * n + n], shift)
+        center(mut b, v[i * n + n..i * n + 2 * n], shift)
+        center(mut c, v[i * n + 2 * n..i * n + 3 * n], shift)
+        center(mut d, v[i * n + 3 * n..i * n + 4 * n], shift)
+        for j in 0..n { let line = g.slice_mut(j * n, j * n + j + 1); four(mut line, a, b, c, d, w[i] * a[j], w[i + 1] * b[j], w[i + 2] * c[j], w[i + 3] * d[j]) }
+        i += 4
+    }
+    while i < rows {
+        center(mut a, v[i * n..i * n + n], shift)
+        for j in 0..n { let t = w[i] * a[j]; let line = g.slice_mut(j * n, j * n + j + 1); for k in 0..j + 1 { line[k] = line[k] + t * a[k] } }
+        i += 1
+    }
+    for j in 0..n { for k in 0..j { g[k * n + j] = g[j * n + k] } }
+    move g
+}
+priv fn center(mut out: [f64], row: [f64], shift: [f64]) { let row = row[0..out.len()]; let shift = shift[0..out.len()]; for j in 0..out.len() { out[j] = row[j] - shift[j] } }
+priv fn four(mut line: [f64], a: [f64], b: [f64], c: [f64], d: [f64], p: f64, q: f64, r: f64, s: f64) {
+    let n = line.len()
+    let a = a[0..n]
+    let b = b[0..n]
+    let c = c[0..n]
+    let d = d[0..n]
+    for k in 0..n { line[k] = line[k] + (p * a[k] + q * b[k]) + (r * c[k] + s * d[k]) }
+}
 priv fn mean_of(v: [f64]) -> f64 { let s: f64 = 0.0; for x in v { s += x }; s / v.len().to_f64() }
 priv fn sorted(v: [f64]) -> Vec<f64> { let s = v.to_vec(); std.slice.sort_unstable_by(mut s) { a, b => order(a, b) }; move s }
 priv fn order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

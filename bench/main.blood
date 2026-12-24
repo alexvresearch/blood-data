@@ -150,6 +150,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs }
 {
     let args = std.os.args()
     if !args.is_empty() && args[0] == "frames" { return time_frames(args[1..args.len()])? }
+    if !args.is_empty() && args[0] == "models" { return time_models(args[1..args.len()])? }
     let picked = [w for w in 0u64..20 if args.is_empty() || args.contains("$w")]
     let d = setup()?
     std.sys.Stdio.write_out("case\tbest_us\tmedian_us\tcheck\n")?

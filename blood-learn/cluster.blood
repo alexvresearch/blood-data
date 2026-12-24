@@ -98,8 +98,15 @@ pub fn DBSCAN.fit_predict(o: DBSCAN, x: nd.Array<f64>) -> Vec<i64> fails { Error
     need(o.eps > 0.0, "eps")?
     need(o.min_samples > 0, "min_samples")?
     let (rows, _) = table(x)?
-    let d = pairwise_distances(x, x, o.metric)?
-    let near: Vec<Vec<u64>> = [[j for j in 0..rows if d.values()[i * rows + j] <= o.eps] for i in 0..rows]
+    let cols = x.shape()[1]
+    let v = x.values()
+    let near: Vec<Vec<u64>> = [[] for _ in 0..rows]
+    for i in 0..rows { for j in 0..i + 1 {
+        let a = v[i * cols..i * cols + cols]
+        let b = v[j * cols..j * cols + cols]
+        let d = if o.metric == .Euclidean { squared(a, b).sqrt() } else { distance(a, b, o.metric) }
+        if d <= o.eps { near[i].push(j); if i != j { near[j].push(i) } }
+    } }
     let out: Vec<i64> = [-1i64 for _ in 0..rows]
     let next: i64 = 0
     for i in 0..rows {
@@ -249,15 +256,11 @@ priv fn maximise(o: GaussianMixture, x: nd.Array<f64>, r: [f64]) -> Mixture fail
     for c in 0..k {
         let all: f64 = 2.220446049250313e-15
         let m: Vec<f64> = [0.0 for _ in 0..n]
-        for i in 0..rows { let w = r[i * k + c]; all += w; for j in 0..n { m[j] += w * v[i * n + j] } }
+        let part: Vec<f64> = [r[i * k + c] for i in 0..rows]
+        for i in 0..rows { let w = part[i]; let row = v[i * n..i * n + n]; all += w; for j in 0..n { m[j] += w * row[j] } }
         for j in 0..n { m[j] /= all }
-        let s: Vec<f64> = [0.0 for _ in 0..n * n]
-        for i in 0..rows {
-            let w = r[i * k + c]
-            if w == 0.0 { continue }
-            let d: Vec<f64> = [v[i * n + j] - m[j] for j in 0..n]
-            for a in 0..n { for b in 0..n { if o.covariance_type == .Full || a == b { s[a * n + b] += w * d[a] * d[b] / all } } }
-        }
+        let s = cross(v, n, m, part)
+        for i in 0..n * n { s[i] = if o.covariance_type == .Full || i / n == i % n { s[i] / all } else { 0.0 } }
         for a in 0..n { s[a * n + a] += o.reg_covar }
         if o.covariance_type == .Spherical { let q = mean_of(nums([s[a * n + a] for a in 0..n])); for a in 0..n { s[a * n + a] = q } }
         roots.push(cholesky(s.clone(), n)?)
@@ -272,11 +275,18 @@ priv fn mixture_scores(m: Mixture, x: nd.Array<f64>) -> Vec<f64> fails { Error }
     let (rows, n) = table_like(x, m.means.shape()[1])?
     let fixed: Vec<f64> = []
     for c in 0..k { let s = m.weights[c].ln() - 0.5 * n.to_f64() * (2.0 * std.f64.PI).ln(); for a in 0..n { s -= m.roots[c][a * n + a].ln() }; fixed.push(s) }
-    let out: Vec<f64> = []
-    for i in 0..rows { for c in 0..k {
-        let z = forward(m.roots[c], n, [x.values()[i * n + j] - m.means.values()[c * n + j] for j in 0..n])
-        out.push(fixed[c] - 0.5 * dot(z, z))
-    } }
+    let out: Vec<f64> = [0.0 for _ in 0..rows * k]
+    let d: Vec<f64> = [0.0 for _ in 0..n]
+    for c in 0..k {
+        let l = m.roots[c][0..n * n]
+        let mean = m.means.values()[c * n..c * n + n]
+        for i in 0..rows {
+            center(mut d, x.values()[i * n..i * n + n], mean)
+            let s: f64 = 0.0
+            for a in 0..n { let z = (d[a] - dot(l[a * n..a * n + a], d[0..a])) / l[a * n + a]; d[a] = z; s += z * z }
+            out[i * k + c] = fixed[c] - 0.5 * s
+        }
+    }
     move out
 }
 pub fn Mixture.predict_proba(m: Mixture, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } { let k = m.weights.len(); let s = mixture_scores(m, x)?; soften(mut s, k); let rows = s.len() / k; grid(move s, rows, k)? }
@@ -311,12 +321,8 @@ priv fn project(x: nd.Array<f64>, k: u64, centred: bool, whiten: bool) -> Projec
     let v = x.values()
     let mean: Vec<f64> = if centred { column_means(v, rows, n) } else { [0.0 for _ in 0..n] }
     let free = if centred { (rows - 1).to_f64() } else { 1.0 }
-    let s: Vec<f64> = [0.0 for _ in 0..n * n]
-    let d: Vec<f64> = [0.0 for _ in 0..n]
-    for i in 0..rows {
-        for j in 0..n { d[j] = v[i * n + j] - mean[j] }
-        for a in 0..n { let line = s.slice_mut(a * n, a * n + n); let t = d[a]; for b in 0..n { line[b] = line[b] + t * d[b] } }
-    }
+    let ones: Vec<f64> = [1.0 for _ in 0..rows]
+    let s = cross(v, n, mean, ones)
     let all: f64 = 0.0
     for a in 0..n { all += s[a * n + a] }
     let (values, vectors) = symmetric_eigen(move s, n)?

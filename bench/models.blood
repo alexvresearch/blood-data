@@ -1,0 +1,70 @@
+/// Times `learn` on the data written by `sklearn_bench.py`, case for case.
+namespace bench
+
+struct Table { x: nd.Array<f64>, y: Vec<i64>, b: Vec<i64>, t: Vec<f64>, sx: nd.Array<f64>, sy: Vec<i64>, sb: Vec<i64>, st: Vec<f64>, q: nd.Array<f64>, qy: Vec<i64>, start: nd.Array<f64> }
+
+const MODEL_CASES: [str; 22] = [
+    "StandardScaler", "LinearRegression", "Ridge", "Lasso", "LogisticRegression, 2 classes", "LogisticRegression, 4 classes", "GaussianNB",
+    "LinearDiscriminantAnalysis", "KNeighborsClassifier, 2000 rows", "DecisionTreeClassifier", "DecisionTreeRegressor", "RandomForestClassifier, 20 trees",
+    "GradientBoostingRegressor, 20 trees", "SVC, 2000 rows", "SVR, 2000 rows", "KMeans, 4 clusters", "DBSCAN, 2000 rows", "AgglomerativeClustering, 2000 rows",
+    "GaussianMixture, 4 components", "PCA", "roc_auc_score", "silhouette_score, 2000 rows",
+]
+fn sum_of(v: [f64]) -> f64 { let s: f64 = 0.0; for x in v { s += x }; s }
+fn most(v: [f64]) -> f64 { let m = v[0]; for x in v { m = std.f64.max(m, x) }; m }
+fn count_of(v: [i64]) -> f64 { let s: i64 = 0; for x in v { s += x }; s.to_f64() }
+
+fn run_model(which: u64, d: Table) -> f64 fails { learn.Error } {
+    match which {
+        0 => learn.StandardScaler {}.fit(d.x)?.transform(d.x)?.values()[101],
+        1 => learn.LinearRegression {}.fit(d.x, d.t)?.coef[0],
+        2 => learn.Ridge {}.fit(d.x, d.t)?.coef[0],
+        3 => learn.Lasso { alpha: 0.1 }.fit(d.x, d.t)?.coef[0],
+        4 => learn.LogisticRegression {}.fit(d.x, d.b)?.linear.coef[0][0],
+        5 => learn.LogisticRegression {}.fit(d.x, d.y)?.linear.coef[0][0],
+        6 => count_of(learn.GaussianNB {}.fit(d.x, d.y)?.predict(d.x)?),
+        7 => count_of(learn.fit_lda(d.x, d.y)?.predict(d.x)?),
+        8 => count_of(learn.KNeighborsClassifier {}.fit(d.x, d.y)?.predict(d.q)?),
+        9 => count_of(learn.DecisionTreeClassifier { max_depth: 8, min_samples_leaf: 5 }.fit(d.x, d.y)?.predict(d.x)?),
+        10 => sum_of(learn.DecisionTreeRegressor { max_depth: 8, min_samples_leaf: 5 }.fit(d.x, d.t)?.predict(d.x)?),
+        11 => learn.accuracy_score(d.qy, learn.RandomForestClassifier { n_estimators: 20 }.fit(d.x, d.y)?.predict(d.q)?)?,
+        12 => sum_of(learn.GradientBoostingRegressor { n_estimators: 20 }.fit(d.x, d.t)?.predict(d.q)?),
+        13 => count_of(learn.SVC {}.fit(d.sx, d.sb)?.predict(d.q)?),
+        14 => sum_of(learn.SVR {}.fit(d.sx, d.st)?.predict(d.q)?),
+        15 => learn.KMeans { n_clusters: 4, init: .Some(d.start.clone()) }.fit(d.x)?.inertia,
+        16 => count_of(learn.DBSCAN { eps: 7.0 }.fit_predict(d.sx)?),
+        17 => { let n: Vec<f64> = [0.0 for _ in 0u64..4]; let ls = learn.AgglomerativeClustering { n_clusters: 4 }.fit_predict(d.sx)?; for l in ls { n[l.to_u64()] += 1.0 }; most(n) }
+        18 => { let m = learn.GaussianMixture { n_components: 4, means_init: .Some(d.start.clone()), max_iter: 10 }.fit(d.x)?; most(m.weights) }
+        19 => learn.PCA { n_components: 5 }.fit(d.x)?.explained_variance[0],
+        20 => { let c: Vec<f64> = [d.x.values()[i * 20] for i in 0..d.b.len()]; learn.roc_auc_score(d.b, c)? }
+        _ => learn.silhouette_score(d.sx, d.sy)?,
+    }
+}
+
+/// `bench models DIR [CASE..]`
+fn time_models(args: [str]) needs { std.sys.Stdio, std.sys.Fs } fails { learn.Error, df.Error, csv.Error, nd.Error, std.sys.IoError, std.Malformed } {
+    let f = df.read_csv(std.sys.Fs.read_text("${args[0]}/x.csv")?)?
+    let names = ["c$i" for i in 0u64..20]
+    let x = f.to_array(names)?
+    let n = f.rows()
+    let y: Vec<i64> = [v.to_i64() for v in f.numbers("y")?]
+    let t = f.numbers("t")?
+    let head = [i for i in 0u64..2000]
+    let tail = [i for i in n - 2000..n]
+    let b: Vec<i64> = [if c > 1 { 1 } else { 0 } for c in y]
+    let d = Table { sx: learn.take_rows(x, head)?, sy: learn.take(y, head), sb: learn.take(b, head), st: learn.take(t, head), q: learn.take_rows(x, tail)?, qy: learn.take(y, tail), start: learn.take_rows(x, [0, 1, 2, 3])?, x, y, b, t }
+    for which in 0..MODEL_CASES.len() {
+        if args.len() > 1 && !args[1..args.len()].to_vec().contains("$which") { continue }
+        let times: Vec<u64> = []
+        let total: u64 = 0
+        let r: f64 = 0.0
+        for _ in 0u64..7 {
+            let start = std.perf.now_ns()
+            r = run_model(which, d)?.black_box()
+            times.push(std.perf.now_ns() - start)
+            total += times[times.len() - 1]
+            if total > 2000000000 && times.len() >= 3 { break }
+        }
+        times.sort()
+        std.sys.Stdio.write_out("${MODEL_CASES[which]}\t${times[times.len() / 2].to_f64() / 1000000.0}\t$r\n")?
+    }
+}

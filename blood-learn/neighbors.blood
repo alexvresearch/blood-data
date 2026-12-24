@@ -149,7 +149,7 @@ pub struct ScoreClassifier { pub classes: Vec<i64>, priv kind: Scorer, priv cols
 priv enum Scorer {
     /// `const + sum over j of (weight * x)`
     Linear { weight: Vec<f64>, start: Vec<f64> },
-    /// Means, variances, priors
+    /// Means, one over twice each variance, and the rest of the log density
     Gauss { mean: Vec<f64>, var: Vec<f64>, start: Vec<f64> },
     /// Means, and matrices that turn a row's offset into independent parts of size 1.
     Curved { mean: Vec<f64>, turn: Vec<Vec<f64>>, start: Vec<f64> },
@@ -165,7 +165,7 @@ priv fn joint(m: ScoreClassifier, x: nd.Array<f64>) -> Vec<f64> fails { Error } 
                 .Linear { weight, start } => start[c] + dot(row, weight[c * n..c * n + n]),
                 .Gauss { mean, var, start } => {
                     let s = start[c]
-                    for j in 0..n { let d = row[j] - mean[c * n + j]; let q = var[c * n + j]; s -= 0.5 * ((2.0 * std.f64.PI * q).ln() + d * d / q) }
+                    for j in 0..n { let d = row[j] - mean[c * n + j]; s -= d * d * var[c * n + j] }
                     s
                 }
                 .Curved { mean, turn, start } => {
@@ -207,7 +207,9 @@ pub fn GaussianNB.fit(o: GaussianNB, x: nd.Array<f64>, y: [i64]) -> ScoreClassif
     let widest: f64 = 0.0
     for j in 0..n { let s: f64 = 0.0; for i in 0..rows { let d = v[i * n + j] - all[j]; s += d * d }; widest = std.f64.max(widest, s / rows.to_f64()) }
     for i in 0..var.len() { var[i] += o.var_smoothing * widest }
-    ScoreClassifier { classes: move classes, kind: .Gauss { mean: move mean, var: move var, start: [p.ln() for p in shares(codes, k)] }, cols: n }
+    let start: Vec<f64> = [p.ln() for p in shares(codes, k)]
+    for i in 0..var.len() { start[i / n] -= 0.5 * (2.0 * std.f64.PI * var[i]).ln(); var[i] = 0.5 / var[i] }
+    ScoreClassifier { classes: move classes, kind: .Gauss { mean: move mean, var: move var, start: move start }, cols: n }
 }
 priv fn class_sums(x: nd.Array<f64>, codes: [u64], k: u64) -> Vec<f64> fails { Error } {
     let n = x.shape()[1]
