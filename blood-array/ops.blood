@@ -1,0 +1,218 @@
+/// Elementwise operations, reductions and matrix multiplication.
+namespace nd
+
+/// The shape two operands broadcast to, following NumPy's rules.
+pub fn broadcast_shape(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let x = if i + a.len() < n { 1 } else { a[i + a.len() - n] }
+        let y = if i + b.len() < n { 1 } else { b[i + b.len() - n] }
+        if x != y && x != 1 && y != 1 {
+            fail Error.ShapeMismatch { left: a.to_vec(), right: b.to_vec() }
+        }
+        out.push(if x == 1 { y } else { x })
+    }
+    move out
+}
+
+/// Advances `index` over every axis but the last; false once all rows are visited.
+priv fn next_row(mut index: [u64], dims: [u64]) -> bool {
+    let axis = dims.len() - 1
+    while axis > 0 {
+        axis = axis - 1
+        index[axis] = index[axis] + 1
+        if index[axis] < dims[axis] { return true }
+        index[axis] = 0
+    }
+    false
+}
+
+priv fn row_start(v: View, index: [u64]) -> u64 {
+    let at = v.offset
+    for i in 0..index.len() { at = at + index[i] * v.strides[i] }
+    at
+}
+
+/// Applies `f` to every element.
+pub fn View.map(v: View, f: f64 -> f64) -> Array fails { Error } {
+    let total = count(v.dims)?
+    let out: Vec<f64> = Vec.with_capacity<f64>(total)
+    let n = v.dims.len()
+    if n == 0 {
+        out.push(f(v.data[v.offset]))
+    } else if total > 0 {
+        let index: Vec<u64> = [0u64 for _ in 0..n]
+        let step = v.strides[n - 1]
+        loop {
+            let at = row_start(v, index)
+            for j in 0..v.dims[n - 1] { out.push(f(v.data[at + j * step])) }
+            if !next_row(mut index, v.dims) { break }
+        }
+    }
+    Array { data: move out, dims: v.dims.clone() }
+}
+
+/// Combines two views elementwise after broadcasting them together.
+pub fn View.zip(a: View, b: View, f: (f64, f64) -> f64) -> Array fails { Error } {
+    let shape = broadcast_shape(a.dims, b.dims)?
+    let x = a.broadcast_to(shape)?
+    let y = b.broadcast_to(shape)?
+    let total = count(shape)?
+    let out: Vec<f64> = Vec.with_capacity<f64>(total)
+    let n = shape.len()
+    if n == 0 {
+        out.push(f(x.data[x.offset], y.data[y.offset]))
+    } else if total > 0 {
+        let index: Vec<u64> = [0u64 for _ in 0..n]
+        let sx = x.strides[n - 1]
+        let sy = y.strides[n - 1]
+        loop {
+            let ax = row_start(x, index)
+            let ay = row_start(y, index)
+            for j in 0..shape[n - 1] { out.push(f(x.data[ax + j * sx], y.data[ay + j * sy])) }
+            if !next_row(mut index, shape) { break }
+        }
+    }
+    Array { data: move out, dims: move shape }
+}
+
+pub fn View.add(a: View, b: View) -> Array fails { Error } { a.zip(b) { x, y => x + y }? }
+pub fn View.sub(a: View, b: View) -> Array fails { Error } { a.zip(b) { x, y => x - y }? }
+pub fn View.mul(a: View, b: View) -> Array fails { Error } { a.zip(b) { x, y => x * y }? }
+pub fn View.div(a: View, b: View) -> Array fails { Error } { a.zip(b) { x, y => x / y }? }
+
+pub fn Array.map(a: Array, f: f64 -> f64) -> Array fails { Error } { a.view().map(f)? }
+pub fn Array.add(a: Array, b: Array) -> Array fails { Error } { a.view().add(b.view())? }
+pub fn Array.sub(a: Array, b: Array) -> Array fails { Error } { a.view().sub(b.view())? }
+pub fn Array.mul(a: Array, b: Array) -> Array fails { Error } { a.view().mul(b.view())? }
+pub fn Array.div(a: Array, b: Array) -> Array fails { Error } { a.view().div(b.view())? }
+pub fn Array.scale(a: Array, k: f64) -> Array fails { Error } { a.map { x => x * k }? }
+
+// --- Reductions ---
+
+pub fn Array.sum(a: Array) -> f64 {
+    let acc: f64 = 0.0
+    for x in a.data { acc = acc + x }
+    acc
+}
+
+pub fn Array.mean(a: Array) -> f64 fails { Error } {
+    if a.data.is_empty() { fail Error.Empty }
+    a.sum() / a.data.len().to_f64()
+}
+
+// NaN wins in both directions, as in NumPy.
+priv fn lesser(x: f64, y: f64) -> f64 { if x != x || x < y { x } else { y } }
+priv fn greater(x: f64, y: f64) -> f64 { if x != x || x > y { x } else { y } }
+
+/// Smallest element, or NaN if there is one.
+pub fn Array.min(a: Array) -> f64 fails { Error } {
+    if a.data.is_empty() { fail Error.Empty }
+    let acc = a.data[0]
+    for x in a.data { acc = lesser(acc, x) }
+    acc
+}
+
+/// Largest element, or NaN if there is one.
+pub fn Array.max(a: Array) -> f64 fails { Error } {
+    if a.data.is_empty() { fail Error.Empty }
+    let acc = a.data[0]
+    for x in a.data { acc = greater(acc, x) }
+    acc
+}
+
+/// Folds `axis` away, starting each output element from `init`.
+pub fn View.fold_axis(v: View, axis: u64, init: f64, f: (f64, f64) -> f64) -> Array
+    fails { Error }
+{
+    check_axis(axis, v.dims.len())?
+    let n = v.dims.len()
+    // Put `axis` last so each innermost row folds into one output element.
+    let order = [i for i in 0..n if i != axis]
+    order.push(axis)
+    let p = v.permute(order)?
+    let rest = [p.dims[i] for i in 0..n - 1]
+    let total = count(rest)?
+    let out: Vec<f64> = Vec.with_capacity<f64>(total)
+    if total > 0 {
+        let index: Vec<u64> = [0u64 for _ in 0..n]
+        let step = p.strides[n - 1]
+        loop {
+            let at = row_start(p, index)
+            let acc = init
+            for j in 0..p.dims[n - 1] { acc = f(acc, p.data[at + j * step]) }
+            out.push(acc)
+            if !next_row(mut index, p.dims) { break }
+        }
+    }
+    Array { data: move out, dims: move rest }
+}
+
+pub fn Array.sum_axis(a: Array, axis: u64) -> Array fails { Error } {
+    a.view().fold_axis(axis, 0.0) { x, y => x + y }?
+}
+
+pub fn Array.mean_axis(a: Array, axis: u64) -> Array fails { Error } {
+    let total = a.sum_axis(axis)?
+    let n = a.dims[axis]
+    if n == 0 { fail Error.Empty }
+    total.scale(1.0 / n.to_f64())?
+}
+
+pub fn Array.min_axis(a: Array, axis: u64) -> Array fails { Error } {
+    check_axis(axis, a.dims.len())?
+    if a.dims[axis] == 0 { fail Error.Empty }
+    a.view().fold_axis(axis, std.f64.INFINITY) { x, y => lesser(x, y) }?
+}
+
+pub fn Array.max_axis(a: Array, axis: u64) -> Array fails { Error } {
+    check_axis(axis, a.dims.len())?
+    if a.dims[axis] == 0 { fail Error.Empty }
+    a.view().fold_axis(axis, -std.f64.INFINITY) { x, y => greater(x, y) }?
+}
+
+// --- Linear algebra ---
+
+/// Matrix product of two 2-D views through whichever `blas.Blas` is provided. Plain and
+/// transposed matrices are passed to BLAS in place; other layouts are copied first.
+pub fn View.matmul(a: View, b: View) -> Array needs { blas.Blas } fails { Error, blas.Error } {
+    if a.dims.len() != 2 || b.dims.len() != 2 || a.dims[1] != b.dims[0] {
+        fail Error.ShapeMismatch { left: a.dims.clone(), right: b.dims.clone() }
+    }
+    let .Some((ta, lda)) = a.blas_layout() else {
+        let packed = a.to_array()?
+        return packed.view().matmul(b)?
+    }
+    let .Some((tb, ldb)) = b.blas_layout() else {
+        let packed = b.to_array()?
+        return a.matmul(packed.view())?
+    }
+    let m = a.dims[0]
+    let k = a.dims[1]
+    let n = b.dims[1]
+    let out = zeros([m, n])?
+    if m == 0 || k == 0 || n == 0 { return move out }
+    let x = a.data[a.offset..a.data.len()]
+    let y = b.data[b.offset..b.data.len()]
+    blas.Blas.dgemm(ta, tb, m, n, k, 1.0, x, lda, y, ldb, 0.0, mut out.data, n)?
+    move out
+}
+
+/// How BLAS can read a 2-D view in place, as `(transpose, leading dimension)`.
+priv fn View.blas_layout(v: View) -> Option<(blas.Transpose, u64)> {
+    let rows = v.dims[0]
+    let cols = v.dims[1]
+    if rows == 0 || cols == 0 { return .Some((blas.Transpose.NoTrans, std.num.max(cols, 1))) }
+    if v.strides[1] == 1 && v.strides[0] >= cols {
+        return .Some((blas.Transpose.NoTrans, v.strides[0]))
+    }
+    if v.strides[0] == 1 && v.strides[1] >= rows {
+        return .Some((blas.Transpose.Trans, v.strides[1]))
+    }
+    .None
+}
+
+pub fn Array.matmul(a: Array, b: Array) -> Array needs { blas.Blas } fails { Error, blas.Error } {
+    a.view().matmul(b.view())?
+}

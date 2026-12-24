@@ -1,0 +1,232 @@
+/// N-dimensional `f64` arrays. `Array` owns row-major data; `View` borrows it with its own
+/// shape and strides, so transposing, slicing and broadcasting never copy elements.
+namespace nd
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// The element count does not match the shape.
+    BadLength { expected: u64, actual: u64 },
+    /// Two shapes cannot be broadcast or multiplied together.
+    ShapeMismatch { left: Vec<u64>, right: Vec<u64> },
+    /// An axis was outside `0..ndim`.
+    BadAxis { axis: u64, ndim: u64 },
+    /// An index or slice bound was outside its axis, or the index had the wrong rank.
+    OutOfBounds { index: u64, len: u64 },
+    /// A slice step was zero.
+    ZeroStep,
+    /// `permute` was not given each axis exactly once.
+    BadPermutation,
+    /// The reduction has no value for zero elements.
+    Empty,
+    /// The element count does not fit in `u64`.
+    TooLarge,
+}
+
+/// An owned, contiguous, row-major array.
+@derive(std.Eq, std.Show)
+pub struct Array {
+    priv data: Vec<f64>,
+    priv dims: Vec<u64>,
+}
+
+/// A borrowed window onto an `Array`.
+pub struct View {
+    priv data: [f64],
+    priv dims: Vec<u64>,
+    priv strides: Vec<u64>,
+    priv offset: u64,
+}
+
+/// Number of elements in `shape` (1 for a zero-dimensional shape).
+pub fn count(shape: [u64]) -> u64 fails { Error } {
+    for d in shape { if d == 0 { return 0 } }
+    let n: u64 = 1
+    for d in shape {
+        n = try { n.checked_mul(d)? } catch { std.Overflow {} => fail Error.TooLarge }
+    }
+    n
+}
+
+priv fn row_major(shape: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [1u64 for _ in 0..shape.len()]
+    // Strides of an array with a zero-length axis are never followed.
+    for d in shape { if d == 0 { return move out } }
+    let step: u64 = 1
+    for k in 0..shape.len() {
+        let i = shape.len() - 1 - k
+        out[i] = step
+        step = step * shape[i]
+    }
+    move out
+}
+
+// --- Construction ---
+
+pub fn from_vec(move data: Vec<f64>, shape: [u64]) -> Array fails { Error } {
+    let expected = count(shape)?
+    if data.len() != expected { fail Error.BadLength { expected, actual: data.len() } }
+    Array { data: move data, dims: shape.to_vec() }
+}
+
+pub fn full(shape: [u64], value: f64) -> Array fails { Error } {
+    let n = count(shape)?
+    Array { data: [value for _ in 0..n], dims: shape.to_vec() }
+}
+
+pub fn zeros(shape: [u64]) -> Array fails { Error } { full(shape, 0.0)? }
+
+pub fn ones(shape: [u64]) -> Array fails { Error } { full(shape, 1.0)? }
+
+/// `[0, 1, .., n - 1]`.
+pub fn arange(n: u64) -> Array {
+    Array { data: [i.to_f64() for i in 0..n], dims: [n] }
+}
+
+/// The `n x n` identity matrix.
+pub fn eye(n: u64) -> Array fails { Error } {
+    let out = zeros([n, n])?
+    for i in 0..n { out.data[i * n + i] = 1.0 }
+    move out
+}
+
+// --- Array ---
+
+pub fn Array.shape(a: Array) -> [u64] { a.dims.view_of() }
+pub fn Array.ndim(a: Array) -> u64 { a.dims.len() }
+pub fn Array.size(a: Array) -> u64 { a.data.len() }
+/// The elements in row-major order.
+pub fn Array.values(a: Array) -> [f64] { a.data.view_of() }
+
+pub fn Array.view(a: Array) -> View {
+    View {
+        data: a.data.view_of(),
+        dims: a.dims.clone(),
+        strides: row_major(a.dims),
+        offset: 0,
+    }
+}
+
+pub fn Array.get(a: Array, index: [u64]) -> f64 fails { Error } {
+    let v = a.view()
+    v.get(index)?
+}
+
+pub fn Array.set(mut a: Array, index: [u64], value: f64) fails { Error } {
+    let strides = row_major(a.dims)
+    let at = locate(a.dims, strides, index)?
+    a.data[at] = value
+}
+
+/// Reinterprets the same elements under a new shape, without copying.
+pub fn Array.reshape(move a: Array, shape: [u64]) -> Array fails { Error } {
+    let expected = count(shape)?
+    if a.data.len() != expected { fail Error.BadLength { expected, actual: a.data.len() } }
+    a.dims = shape.to_vec()
+    move a
+}
+
+// --- View ---
+
+priv fn locate(dims: [u64], strides: [u64], index: [u64]) -> u64 fails { Error } {
+    if index.len() != dims.len() {
+        fail Error.OutOfBounds { index: index.len(), len: dims.len() }
+    }
+    let at: u64 = 0
+    for i in 0..dims.len() {
+        if index[i] >= dims[i] { fail Error.OutOfBounds { index: index[i], len: dims[i] } }
+        at = at + index[i] * strides[i]
+    }
+    at
+}
+
+priv fn check_axis(axis: u64, ndim: u64) fails { Error } {
+    if axis >= ndim { fail Error.BadAxis { axis, ndim } }
+}
+
+pub fn View.shape(v: View) -> [u64] { v.dims.view_of() }
+pub fn View.ndim(v: View) -> u64 { v.dims.len() }
+
+pub fn View.get(v: View, index: [u64]) -> f64 fails { Error } {
+    let at = locate(v.dims, v.strides, index)?
+    v.data[v.offset + at]
+}
+
+/// Reorders the axes: `axes[i]` is the old axis that becomes axis `i`.
+pub fn View.permute(v: View, axes: [u64]) -> View fails { Error } {
+    let n = v.dims.len()
+    if axes.len() != n { fail Error.BadPermutation }
+    let seen = [false for _ in 0..n]
+    for a in axes {
+        if a >= n || seen[a] { fail Error.BadPermutation }
+        seen[a] = true
+    }
+    View {
+        data: v.data,
+        dims: [v.dims[a] for a in axes],
+        strides: [v.strides[a] for a in axes],
+        offset: v.offset,
+    }
+}
+
+/// Reverses the axes (the matrix transpose for two dimensions).
+pub fn View.transpose(v: View) -> View {
+    let n = v.dims.len()
+    View {
+        data: v.data,
+        dims: [v.dims[n - 1 - i] for i in 0..n],
+        strides: [v.strides[n - 1 - i] for i in 0..n],
+        offset: v.offset,
+    }
+}
+
+/// Keeps `start, start + step, ..` below `stop` along `axis`.
+pub fn View.slice(v: View, axis: u64, start: u64, stop: u64, step: u64 = 1) -> View
+    fails { Error }
+{
+    check_axis(axis, v.dims.len())?
+    let len = v.dims[axis]
+    if step == 0 { fail Error.ZeroStep }
+    if stop > len { fail Error.OutOfBounds { index: stop, len } }
+    if start > stop { fail Error.OutOfBounds { index: start, len: stop } }
+    let dims = v.dims.clone()
+    let strides = v.strides.clone()
+    let kept = if start == stop { 0 } else { (stop - start - 1) / step + 1 }
+    dims[axis] = kept
+    let offset = if kept == 0 { v.offset } else { v.offset + start * v.strides[axis] }
+    // A stride is only followed when two or more elements are kept.
+    if kept > 1 { strides[axis] = strides[axis] * step }
+    View { data: v.data, dims: move dims, strides: move strides, offset }
+}
+
+/// Fixes `axis` at `index` and drops that axis.
+pub fn View.select(v: View, axis: u64, index: u64) -> View fails { Error } {
+    check_axis(axis, v.dims.len())?
+    if index >= v.dims[axis] { fail Error.OutOfBounds { index, len: v.dims[axis] } }
+    View {
+        data: v.data,
+        dims: [v.dims[i] for i in 0..v.dims.len() if i != axis],
+        strides: [v.strides[i] for i in 0..v.dims.len() if i != axis],
+        offset: v.offset + index * v.strides[axis],
+    }
+}
+
+/// Repeats length-1 and missing leading axes to fill `shape`, without copying.
+pub fn View.broadcast_to(v: View, shape: [u64]) -> View fails { Error } {
+    let n = shape.len()
+    let m = v.dims.len()
+    if m > n { fail Error.ShapeMismatch { left: v.dims.clone(), right: shape.to_vec() } }
+    let strides: Vec<u64> = [0u64 for _ in 0..n]
+    for i in 0..m {
+        let at = n - m + i
+        if v.dims[i] == shape[at] {
+            strides[at] = v.strides[i]
+        } else if v.dims[i] != 1 {
+            fail Error.ShapeMismatch { left: v.dims.clone(), right: shape.to_vec() }
+        }
+    }
+    let _ = count(shape)?
+    View { data: v.data, dims: shape.to_vec(), strides: move strides, offset: v.offset }
+}
+
+/// Copies the viewed elements into a new contiguous array.
+pub fn View.to_array(v: View) -> Array fails { Error } { v.map { x => x }? }

@@ -1,0 +1,132 @@
+namespace nd
+
+// Expected values in the tables below were computed with plain Python loops.
+
+test "reshape indexes in row-major order" {
+    let a = arange(6).reshape([2, 3])?
+    assert a.shape() == [2u64, 3u64]
+    assert a.get([1, 2])? == 5.0
+    assert a.get([0, 1])? == 1.0
+}
+
+test "set changes one element" {
+    let a = zeros([2, 2])?
+    a.set([1, 0], 7.0)?
+    assert a.values() == [0.0f64, 0.0, 7.0, 0.0]
+}
+
+test "zero-dimensional arrays hold one element" {
+    let a = full([], 3.0)?
+    assert a.size() == 1 && a.ndim() == 0
+    assert a.add(a)?.get([])? == 6.0
+    assert a.add(arange(2))?.values() == [3.0f64, 4.0]
+}
+
+test "eye is the matmul identity" {
+    provide { blas.Ref } {
+        let a = arange(9).reshape([3, 3])?
+        assert a.matmul(eye(3)?)? == a
+        assert eye(3)?.matmul(a)? == a
+    }
+}
+
+test "permute then slice twice" {
+    let a = arange(24).reshape([2, 3, 4])?
+    let v = a.view().permute([1, 2, 0])?.slice(0, 1, 3)?.slice(1, 0, 4, 2)?
+    assert v.shape() == [2u64, 2u64, 2u64]
+    assert v.to_array()?.values() == [4.0f64, 16.0, 6.0, 18.0, 8.0, 20.0, 10.0, 22.0]
+}
+
+test "sum along each axis" {
+    let a = arange(24).reshape([2, 3, 4])?
+    assert a.sum_axis(0)?.values() == [12.0f64, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 30.0, 32.0, 34.0]
+    assert a.sum_axis(1)?.values() == [12.0f64, 15.0, 18.0, 21.0, 48.0, 51.0, 54.0, 57.0]
+    assert a.sum_axis(2)?.values() == [6.0f64, 22.0, 38.0, 54.0, 70.0, 86.0]
+    assert a.sum_axis(1)?.shape() == [2u64, 4u64]
+}
+
+test "matmul reads transposed views in place" {
+    provide { blas.Ref } {
+        let m = arange(12).reshape([3, 4])?
+        let out = m.view().transpose().matmul(m.view())?
+        assert out.shape() == [4u64, 4u64]
+        assert out.values() == [80.0f64, 92.0, 104.0, 116.0, 92.0, 107.0, 122.0, 137.0, 104.0, 122.0, 140.0, 158.0, 116.0, 137.0, 158.0, 179.0]
+    }
+}
+
+test "matmul packs views BLAS cannot read" {
+    provide { blas.Ref } {
+        let m = arange(12).reshape([3, 4])?
+        let left = m.view().slice(1, 0, 4, 2)?
+        let right = m.view().slice(0, 0, 2)?.slice(1, 1, 4)?
+        assert left.matmul(right)?.values() == [10.0f64, 12.0, 14.0, 34.0, 44.0, 54.0, 58.0, 76.0, 94.0]
+    }
+}
+
+test "column minus row broadcasts to a table" {
+    let out = arange(3).reshape([3, 1])?.sub(arange(4))?
+    assert out.shape() == [3u64, 4u64]
+    assert out.values() == [0.0f64, -1.0, -2.0, -3.0, 1.0, 0.0, -1.0, -2.0, 2.0, 1.0, 0.0, -1.0]
+}
+
+test "matmul with a zero inner dimension is zero" {
+    provide { blas.Ref } {
+        let out = zeros([2, 0])?.matmul(zeros([0, 3])?)?
+        assert out == zeros([2, 3])?
+    }
+}
+
+test "min max mean and their axis forms" {
+    let a = from_vec([3.0, -1.0, 2.0, 5.0, 0.0, -4.0], [2, 3])?
+    assert a.min()? == -4.0 && a.max()? == 5.0
+    assert a.sum() == 5.0
+    assert a.min_axis(0)?.values() == [3.0f64, -1.0, -4.0]
+    assert a.max_axis(1)?.values() == [3.0f64, 5.0]
+    assert arange(4).mean()? == 1.5
+    assert arange(4).reshape([2, 2])?.mean_axis(0)?.values() == [1.0f64, 2.0]
+}
+
+test "min and max return NaN when one is present" {
+    for at in 0u64..3 {
+        let a = arange(3)
+        a.set([at], std.f64.NAN)?
+        let lo = a.min()?
+        let hi = a.max()?
+        assert lo != lo && hi != hi
+        let axis_hi = a.reshape([1, 3])?.max_axis(1)?.get([0])?
+        assert axis_hi != axis_hi
+    }
+}
+
+test "empty arrays sum to zero but have no mean or min" {
+    let a = zeros([0, 3])?
+    assert a.sum() == 0.0
+    assert a.sum_axis(0)? == zeros([3])?
+    assert a.sum_axis(1)?.size() == 0
+    assert (try a.mean()) is .Err(.Empty)
+    assert (try a.min()) is .Err(.Empty)
+    assert (try a.max_axis(0)) is .Err(.Empty)
+}
+
+test "bad arguments fail instead of trapping" {
+    let a = arange(6).reshape([2, 3])?
+    let v = a.view()
+    assert (try a.get([2, 0])) is .Err(.OutOfBounds { .. })
+    assert (try a.get([0])) is .Err(.OutOfBounds { .. })
+    assert (try a.add(arange(2))) is .Err(.ShapeMismatch { .. })
+    assert (try a.sum_axis(2)) is .Err(.BadAxis { .. })
+    assert (try from_vec([1.0], [2])) is .Err(.BadLength { .. })
+    assert (try count([u64.MAX, 2])) is .Err(.TooLarge)
+    assert (try count([u64.MAX, 2, 0])) is .Ok(0)
+    assert (try v.permute([0, 0])) is .Err(.BadPermutation)
+    assert (try v.slice(1, 0, 4)) is .Err(.OutOfBounds { .. })
+    assert (try v.slice(1, 2, 1)) is .Err(.OutOfBounds { .. })
+    assert (try v.slice(1, 0, 3, 0)) is .Err(.ZeroStep)
+    assert (try v.broadcast_to([3])) is .Err(.ShapeMismatch { .. })
+}
+
+test "transposing twice gives the array back" (seed: u64) {
+    let a = arange((seed + 1) * 6).reshape([seed + 1, 2, 3])?
+    let t = a.view().transpose()
+    assert t.transpose().to_array()? == a
+}
