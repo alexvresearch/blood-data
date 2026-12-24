@@ -1,0 +1,131 @@
+/// Dense solvers the models share. Matrices are row-major slices.
+namespace learn
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// `x` must be a non-empty `rows x columns` array.
+    BadShape,
+    /// Labels, weights or columns do not match what the model expects.
+    BadLength { expected: u64, actual: u64 },
+    /// NaN or infinity in the input.
+    NotFinite,
+    /// Columns are linearly dependent, so the coefficients are not unique. Try `ridge`.
+    Singular,
+    BadOption { name: str },
+    NotConverged,
+}
+
+/// The `(rows, columns)` of a non-empty, finite 2-D array.
+priv fn table(x: nd.Array) -> (u64, u64) fails { Error } {
+    let s = x.shape()
+    if s.len() != 2 || s[0] == 0 || s[1] == 0 { fail Error.BadShape }
+    all_finite(x.values())?
+    (s[0], s[1])
+}
+
+priv fn all_finite(xs: [f64]) fails { Error } {
+    // `v - v` is 0 for finite numbers and NaN otherwise.
+    for v in xs { if v - v != 0.0 { fail Error.NotFinite } }
+}
+
+/// Euclidean length of each column.
+priv fn column_sizes(a: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let sizes: Vec<f64> = [0.0 for _ in 0..cols]
+    for i in 0..rows { for j in 0..cols { sizes[j] = sizes[j] + a[i * cols + j] * a[i * cols + j] } }
+    [s.sqrt() for s in sizes]
+}
+
+/// Least-squares solution of `a * w = b` for a `rows x cols` matrix by Householder QR.
+/// A column counts as dependent when what is left of it is tiny next to its entry in `sizes`,
+/// which should be its length before any centering.
+priv fn least_squares(
+    move a: Vec<f64>,
+    move b: Vec<f64>,
+    rows: u64,
+    cols: u64,
+    sizes: [f64],
+) -> Vec<f64> fails { Error } {
+    if rows < cols { fail Error.Singular }
+    let diag: Vec<f64> = [0.0 for _ in 0..cols]
+    for k in 0..cols {
+        let sq: f64 = 0.0
+        for i in k..rows { sq = sq + a[i * cols + k] * a[i * cols + k] }
+        let norm = sq.sqrt()
+        if !(norm > 1e-12 * sizes[k]) { fail Error.Singular }
+        let head = a[k * cols + k]
+        let pivot = if head > 0.0 { -norm } else { norm }
+        diag[k] = pivot
+        a[k * cols + k] = head - pivot
+        // Half the squared length of the reflector now stored in column k.
+        let half = norm * (norm + head.abs())
+        for j in k + 1..cols {
+            let dot: f64 = 0.0
+            for i in k..rows { dot = dot + a[i * cols + k] * a[i * cols + j] }
+            let t = dot / half
+            for i in k..rows { a[i * cols + j] = a[i * cols + j] - t * a[i * cols + k] }
+        }
+        let dot: f64 = 0.0
+        for i in k..rows { dot = dot + a[i * cols + k] * b[i] }
+        let t = dot / half
+        for i in k..rows { b[i] = b[i] - t * a[i * cols + k] }
+    }
+    let w: Vec<f64> = [0.0 for _ in 0..cols]
+    for back in 0..cols {
+        let k = cols - 1 - back
+        let acc = b[k]
+        for j in k + 1..cols { acc = acc - a[k * cols + j] * w[j] }
+        w[k] = acc / diag[k]
+    }
+    move w
+}
+
+/// Eigenvalues (largest first) and matching unit eigenvectors, as rows, of a symmetric matrix.
+priv fn symmetric_eigen(move a: Vec<f64>, n: u64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let v: Vec<f64> = [if i / n == i % n { 1.0 } else { 0.0 } for i in 0..n * n]
+    let total: f64 = 0.0
+    for x in a { total = total + x * x }
+    let done = false
+    for _ in 0u64..100 {
+        let off: f64 = 0.0
+        for p in 0..n { for q in 0..n { if p != q { off = off + a[p * n + q] * a[p * n + q] } } }
+        if off <= 1e-30 * total { done = true; break }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = a[p * n + q]
+                if apq == 0.0 { continue }
+                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq)
+                let sign = if theta < 0.0 { -1.0 } else { 1.0 }
+                let t = sign / (theta.abs() + (theta * theta + 1.0).sqrt())
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                for k in 0..n {
+                    let x = a[k * n + p]
+                    let y = a[k * n + q]
+                    a[k * n + p] = c * x - s * y
+                    a[k * n + q] = s * x + c * y
+                }
+                for k in 0..n {
+                    let x = a[p * n + k]
+                    let y = a[q * n + k]
+                    a[p * n + k] = c * x - s * y
+                    a[q * n + k] = s * x + c * y
+                    let vx = v[p * n + k]
+                    let vy = v[q * n + k]
+                    v[p * n + k] = c * vx - s * vy
+                    v[q * n + k] = s * vx + c * vy
+                }
+            }
+        }
+    }
+    if !done { fail Error.NotConverged }
+    let order = [i for i in 0..n]
+    std.slice.sort_by(mut order) { i, j =>
+        let x = a[i * n + i]
+        let y = a[j * n + j]
+        if x > y { Ordering.Less } else if x < y { Ordering.Greater } else { i.cmp(j) }
+    }
+    let values = [a[i * n + i] for i in order]
+    let vectors: Vec<f64> = []
+    for i in order { for k in 0..n { vectors.push(v[i * n + k]) } }
+    (move values, move vectors)
+}

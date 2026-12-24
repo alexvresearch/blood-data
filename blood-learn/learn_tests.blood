@@ -1,0 +1,120 @@
+namespace learn
+
+// Reference numbers come from separate Python code: Gaussian elimination on the normal
+// equations, 400,000 steps of gradient descent, and the closed form for 2 x 2 eigenvalues.
+
+fn near(a: [f64], b: [f64], tol: f64 = 1e-9) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !((a[i] - b[i]).abs() <= tol) { return false } }
+    true
+}
+
+fn points() -> nd.Array fails { nd.Error } {
+    nd.from_vec([1.0, 2.0, 2.0, 1.0, 3.0, 5.0, 4.0, 3.0, 5.0, 8.0, 6.0, 2.0], [6, 2])?
+}
+
+test "least squares and ridge match the normal equations" {
+    let y: Vec<f64> = [3.1, 2.9, 9.2, 6.8, 15.5, 7.7]
+    let m = fit_linear(points()?, y)?
+    assert near(m.coef, [0.8861895161290332, 1.4412298387096776]) && near([m.intercept], [-0.6126344086021547])
+    let r = fit_ridge(points()?, y, 2.0)?
+    assert near(r.coef, [0.8271594684385374, 1.3758305647840532]) && near([r.intercept], [-0.17713178294573162])
+}
+
+test "logistic regression matches gradient descent" {
+    let labels: Vec<bool> = [false, false, true, false, true, true]
+    let m = fit_logistic(points()?, labels)?
+    assert near(m.coef, [0.6720608562153247, 0.6489425562309865], 1e-7) && near([m.intercept], [-4.552427778594076], 1e-7)
+    let p = m.predict_proba(points()?)?
+    let c = m.predict(points()?)?
+    for i in 0..p.len() { assert c[i] == (p[i] > 0.5) }
+}
+
+test "pca matches the closed form" {
+    let p = fit_pca(points()?, 2)?
+    assert near(p.variances, [7.583948469674843, 2.616051530325156])
+    assert near([p.components.get([0, 0])?, p.components.get([0, 1])?], [0.4218200174346995, 0.9066795866740299])
+    let z = p.transform(points()?)?
+    assert near(z.mean_axis(0)?.values(), [0.0, 0.0])
+}
+
+test "dependent and constant columns are refused, and ridge handles them" {
+    let y: Vec<f64> = [1.0, 2.0, 3.0, 5.0]
+    let twins = nd.from_vec([1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 5.0, 10.0], [4, 2])?
+    assert (try fit_linear(twins, y)) is .Err(.Singular)
+    let constant = nd.from_vec([1.0, 0.1, 2.0, 0.1, 3.0, 0.1, 5.0, 0.1], [4, 2])?
+    assert (try fit_linear(constant, y)) is .Err(.Singular)
+    let r = fit_ridge(twins, y, 0.1)?
+    assert near([r.coef[1]], [2.0 * r.coef[0]])
+}
+
+test "column units do not affect whether a fit works" {
+    let y: Vec<f64> = [1.0, 2.0, 2.0, 5.0]
+    let x = nd.from_vec([1.0, 3e-9, 2.0, 1e-9, 3.0, 4e-9, 5.0, 2e-9], [4, 2])?
+    let m = fit_linear(x, y)?
+    assert m.predict(x)?.len() == 4
+}
+
+test "random planted lines are recovered" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let want = [rng.range_f64(-5.0, 5.0) for _ in 0u64..4]
+    let v = [rng.normal() for _ in 0u64..120]
+    let x = nd.from_vec(move v, [30, 4])?
+    let y = Linear { coef: want.clone(), intercept: 7.0 }.predict(x)?
+    let m = fit_linear(x, y)?
+    assert near(m.coef, want) && near([m.intercept], [7.0])
+    assert r2_score(y, m.predict(x)?)? > 0.999999
+}
+
+test "separable classes still converge" {
+    let x = nd.from_vec([-1000.0, -1.0, 1.0, 1000.0], [4, 1])?
+    let labels: Vec<bool> = [false, false, true, true]
+    assert fit_logistic(x, labels, 0.001)?.predict(x)? == labels
+}
+
+test "pca components are orthonormal and rebuild the data" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let x = nd.from_vec([rng.normal() for _ in 0u64..60], [12, 5])?
+    let p = fit_pca(x, 5)?
+    provide { blas.Ref } {
+        let gram = p.components.matmul(p.components.view().transpose().to_array()?)?
+        assert near(gram.values(), nd.eye(5)?.values())
+        let back = p.transform(x)?.matmul(p.components)?.add(nd.from_vec(p.means.clone(), [5])?)?
+        assert near(back.values(), x.values())
+    }
+    for i in 1..5u64 { assert p.variances[i - 1] >= p.variances[i] }
+}
+
+test "scaler gives mean 0 and deviation 1, leaving constants alone" {
+    let x = nd.from_vec([1.0, 0.1, 3.0, 0.1, 5.0, 0.1], [3, 2])?
+    let z = fit_scaler(x)?.transform(x)?
+    assert near(z.values(), [-1.224744871391589, 0.0, 0.0, 0.0, 1.224744871391589, 0.0])
+}
+
+test "knn votes and breaks ties" {
+    let x = nd.from_vec([0.0, 1.0, 10.0, 11.0], [4, 1])?
+    let q = nd.from_vec([0.4, 10.6, 5.5], [3, 1])?
+    assert fit_knn(x, [7, 7, 3, 3], 2)?.predict(q)? == [7u64, 3, 3]
+    assert fit_knn(x, [7, 7, 3, 3], 1)?.predict(q)? == [7u64, 3, 7]
+}
+
+test "split covers every row once and repeats with its seed" (seed: u64) {
+    let (train, held) = split_rows(20, 0.25, seed)?
+    assert held.len() == 5 && train.len() == 15
+    let all = train.clone()
+    for r in held { all.push(r) }
+    all.sort()
+    assert all == [i for i in 0u64..20]
+    let (again, _) = split_rows(20, 0.25, seed)?
+    assert again == train
+}
+
+test "metrics and bad input" {
+    assert mean_squared_error([1.0, 2.0], [1.0, 4.0])? == 2.0
+    assert r2_score([1.0, 2.0, 3.0], [2.0, 2.0, 2.0])? == 0.0
+    assert accuracy<u64>([1, 2, 3, 4], [1, 2, 0, 4])? == 0.75
+    let nan = nd.from_vec([1.0, std.f64.NAN], [2, 1])?
+    assert (try fit_linear(nan, [1.0, 2.0])) is .Err(.NotFinite)
+    assert (try fit_linear(points()?, [1.0])) is .Err(.BadLength { .. })
+    assert (try fit_logistic(points()?, [true, true, true, true, true, true])) is .Err(.BadOption { .. })
+}

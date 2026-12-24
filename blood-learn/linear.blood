@@ -1,0 +1,151 @@
+/// Linear, ridge and logistic regression.
+namespace learn
+
+@derive(std.Eq, std.Show)
+pub struct Linear { pub coef: Vec<f64>, pub intercept: f64 }
+
+/// Ordinary least squares with an intercept.
+pub fn fit_linear(x: nd.Array, y: [f64]) -> Linear fails { Error } { fit_ridge(x, y, 0.0)? }
+
+/// Least squares plus `alpha * sum(coef^2)`; the intercept is not penalized.
+pub fn fit_ridge(x: nd.Array, y: [f64], alpha: f64) -> Linear fails { Error } {
+    let (rows, cols) = table(x)?
+    if y.len() != rows { fail Error.BadLength { expected: rows, actual: y.len() } }
+    all_finite(y)?
+    if !(alpha >= 0.0) || alpha == std.f64.INFINITY { fail Error.BadOption { name: "alpha" } }
+    let v = x.values()
+    // Centering both sides solves for the intercept separately.
+    let means = column_means(v, rows, cols)
+    let y_mean: f64 = 0.0
+    for t in y { y_mean = y_mean + t / rows.to_f64() }
+    let extra = if alpha > 0.0 { cols } else { 0 }
+    let a: Vec<f64> = Vec.with_capacity<f64>((rows + extra) * cols)
+    let b: Vec<f64> = Vec.with_capacity<f64>(rows + extra)
+    for i in 0..rows {
+        for j in 0..cols { a.push(v[i * cols + j] - means[j]) }
+        b.push(y[i] - y_mean)
+    }
+    for i in 0..extra {
+        for j in 0..cols { a.push(if i == j { alpha.sqrt() } else { 0.0 }) }
+        b.push(0.0)
+    }
+    let coef = least_squares(move a, move b, rows + extra, cols, column_sizes(v, rows, cols))?
+    let intercept = y_mean
+    for j in 0..cols { intercept = intercept - coef[j] * means[j] }
+    Linear { coef: move coef, intercept }
+}
+
+priv fn column_means(v: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0 for _ in 0..cols]
+    for i in 0..rows { for j in 0..cols { out[j] = out[j] + v[i * cols + j] } }
+    [s / rows.to_f64() for s in out]
+}
+
+priv fn scores(x: nd.Array, coef: [f64], intercept: f64) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    if cols != coef.len() { fail Error.BadLength { expected: coef.len(), actual: cols } }
+    let v = x.values()
+    let out: Vec<f64> = Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        let acc = intercept
+        for j in 0..cols { acc = acc + v[i * cols + j] * coef[j] }
+        out.push(acc)
+    }
+    move out
+}
+
+pub fn Linear.predict(m: Linear, x: nd.Array) -> Vec<f64> fails { Error } {
+    scores(x, m.coef, m.intercept)?
+}
+
+@derive(std.Eq, std.Show)
+pub struct Logistic { pub coef: Vec<f64>, pub intercept: f64 }
+
+priv fn sigmoid(z: f64) -> f64 {
+    if z >= 0.0 { 1.0 / (1.0 + (-z).exp()) } else { let e = z.exp(); e / (1.0 + e) }
+}
+
+/// `log(1 + e^z)` without overflow.
+priv fn softplus(z: f64) -> f64 {
+    if z > 0.0 { z + (1.0 + (-z).exp()).ln() } else { (1.0 + z.exp()).ln() }
+}
+
+priv fn logistic_loss(v: [f64], y: [bool], w: [f64], cols: u64, l2: f64) -> f64 {
+    let loss: f64 = 0.0
+    for j in 0..cols { loss = loss + 0.5 * l2 * w[j] * w[j] }
+    for i in 0..y.len() {
+        let z = w[cols]
+        for j in 0..cols { z = z + v[i * cols + j] * w[j] }
+        loss = loss + softplus(if y[i] { -z } else { z })
+    }
+    loss
+}
+
+/// Two-class logistic regression minimizing `log loss + l2/2 * sum(coef^2)` by Newton's method.
+/// `l2` must be positive: without it, separable classes have no finite solution.
+pub fn fit_logistic(x: nd.Array, y: [bool], l2: f64 = 1.0) -> Logistic fails { Error } {
+    let (rows, cols) = table(x)?
+    if y.len() != rows { fail Error.BadLength { expected: rows, actual: y.len() } }
+    if !(l2 > 0.0) || l2 == std.f64.INFINITY { fail Error.BadOption { name: "l2" } }
+    let positives: u64 = 0
+    for t in y { if t { positives = positives + 1 } }
+    if positives == 0 || positives == rows { fail Error.BadOption { name: "y needs both classes" } }
+    let v = x.values()
+    let n = cols + 1
+    let w: Vec<f64> = [0.0 for _ in 0..n]
+    let loss = logistic_loss(v, y, w, cols, l2)
+    for _ in 0u64..100 {
+        let grad: Vec<f64> = [if j < cols { l2 * w[j] } else { 0.0 } for j in 0..n]
+        let hess: Vec<f64> = [if k / n == k % n && k % n < cols { l2 } else { 0.0 } for k in 0..n * n]
+        for i in 0..rows {
+            let z = w[cols]
+            for j in 0..cols { z = z + v[i * cols + j] * w[j] }
+            let p = sigmoid(z)
+            let miss = p - (if y[i] { 1.0 } else { 0.0 })
+            for j in 0..n {
+                let xj = if j < cols { v[i * cols + j] } else { 1.0 }
+                grad[j] = grad[j] + miss * xj
+                for k in 0..n {
+                    let xk = if k < cols { v[i * cols + k] } else { 1.0 }
+                    hess[j * n + k] = hess[j * n + k] + p * (1.0 - p) * xj * xk
+                }
+            }
+        }
+        let sizes = column_sizes(hess, n, n)
+        let step = least_squares(move hess, grad.clone(), n, n, sizes)?
+        let slope: f64 = 0.0
+        for j in 0..n { slope = slope + grad[j] * step[j] }
+        if slope <= 1e-18 * (1.0 + loss) {
+            let intercept = w[cols]
+            w.truncate(cols)
+            return Logistic { coef: move w, intercept }
+        }
+        // Halve the step until the loss drops enough, so a bad start cannot diverge.
+        let scale: f64 = 1.0
+        let moved = false
+        for _ in 0u64..60 {
+            let next = [w[j] - scale * step[j] for j in 0..n]
+            let next_loss = logistic_loss(v, y, next, cols, l2)
+            if next_loss <= loss - 1e-4 * scale * slope || (slope <= 1e-12 * (1.0 + loss) && next_loss <= loss + 1e-14 * (1.0 + loss)) {
+                w = move next
+                loss = next_loss
+                moved = true
+                break
+            }
+            scale = scale * 0.5
+        }
+        if !moved { fail Error.NotConverged }
+    }
+    fail Error.NotConverged
+}
+
+/// Probability that each row is `true`.
+pub fn Logistic.predict_proba(m: Logistic, x: nd.Array) -> Vec<f64> fails { Error } {
+    let z = scores(x, m.coef, m.intercept)?
+    [sigmoid(t) for t in z]
+}
+
+pub fn Logistic.predict(m: Logistic, x: nd.Array) -> Vec<bool> fails { Error } {
+    let z = scores(x, m.coef, m.intercept)?
+    [t > 0.0 for t in z]
+}

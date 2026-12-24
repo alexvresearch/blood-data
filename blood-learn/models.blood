@@ -1,0 +1,193 @@
+/// Scaling, PCA, nearest neighbours, splitting and metrics.
+namespace learn
+
+/// Shifts each column to mean 0 and scales it to standard deviation 1.
+@derive(std.Eq, std.Show)
+pub struct Scaler { pub means: Vec<f64>, pub scales: Vec<f64> }
+
+/// Learns the means and population standard deviations. Constant columns are only shifted.
+pub fn fit_scaler(x: nd.Array) -> Scaler fails { Error } {
+    let (rows, cols) = table(x)?
+    let v = x.values()
+    let means = column_means(v, rows, cols)
+    let scales: Vec<f64> = []
+    for j in 0..cols {
+        let sq: f64 = 0.0
+        let varies = false
+        for i in 0..rows {
+            let d = v[i * cols + j] - means[j]
+            sq = sq + d * d
+            if v[i * cols + j] != v[j] { varies = true }
+        }
+        let sd = (sq / rows.to_f64()).sqrt()
+        scales.push(if varies && sd > 0.0 { sd } else { 1.0 })
+    }
+    Scaler { means: move means, scales: move scales }
+}
+
+pub fn Scaler.transform(s: Scaler, x: nd.Array) -> nd.Array fails { Error, nd.Error } {
+    let (rows, cols) = table(x)?
+    if cols != s.means.len() { fail Error.BadLength { expected: s.means.len(), actual: cols } }
+    let v = x.values()
+    let out = [(v[i] - s.means[i % cols]) / s.scales[i % cols] for i in 0..rows * cols]
+    nd.from_vec(move out, [rows, cols])?
+}
+
+@derive(std.Eq, std.Show)
+pub struct Pca {
+    pub means: Vec<f64>,
+    /// `k x columns`; each row is a unit direction, largest variance first.
+    pub components: nd.Array,
+    /// Sample variance along each component.
+    pub variances: Vec<f64>,
+}
+
+/// Principal component analysis keeping `k` components. Each component's sign makes its largest
+/// entry positive.
+pub fn fit_pca(x: nd.Array, k: u64) -> Pca fails { Error, nd.Error } {
+    let (rows, cols) = table(x)?
+    if rows < 2 { fail Error.BadShape }
+    if k == 0 || k > cols { fail Error.BadOption { name: "k" } }
+    let v = x.values()
+    let means = column_means(v, rows, cols)
+    let cov: Vec<f64> = [0.0 for _ in 0..cols * cols]
+    for i in 0..rows {
+        for a in 0..cols {
+            let da = v[i * cols + a] - means[a]
+            for b in 0..cols {
+                cov[a * cols + b] = cov[a * cols + b] + da * (v[i * cols + b] - means[b]) / (rows - 1).to_f64()
+            }
+        }
+    }
+    let (values, vectors) = symmetric_eigen(move cov, cols)?
+    let parts: Vec<f64> = []
+    for c in 0..k {
+        let top: f64 = 0.0
+        for j in 0..cols { if vectors[c * cols + j].abs() > top.abs() { top = vectors[c * cols + j] } }
+        for j in 0..cols { parts.push(if top < 0.0 { -vectors[c * cols + j] } else { vectors[c * cols + j] }) }
+    }
+    Pca {
+        means: move means,
+        components: nd.from_vec(move parts, [k, cols])?,
+        variances: [std.num.max(values[i], 0.0) for i in 0..k],
+    }
+}
+
+pub fn Pca.transform(p: Pca, x: nd.Array) -> nd.Array fails { Error, nd.Error } {
+    let (rows, cols) = table(x)?
+    if cols != p.means.len() { fail Error.BadLength { expected: p.means.len(), actual: cols } }
+    let k = p.variances.len()
+    let v = x.values()
+    let dirs = p.components.values()
+    let out: Vec<f64> = Vec.with_capacity<f64>(rows * k)
+    for i in 0..rows {
+        for c in 0..k {
+            let acc: f64 = 0.0
+            for j in 0..cols { acc = acc + (v[i * cols + j] - p.means[j]) * dirs[c * cols + j] }
+            out.push(acc)
+        }
+    }
+    nd.from_vec(move out, [rows, k])?
+}
+
+/// Nearest-neighbour classifier. It keeps a copy of the training data.
+pub struct Knn { priv x: nd.Array, priv labels: Vec<u64>, priv k: u64 }
+
+pub fn fit_knn(x: nd.Array, labels: [u64], k: u64) -> Knn fails { Error } {
+    let (rows, _) = table(x)?
+    if labels.len() != rows { fail Error.BadLength { expected: rows, actual: labels.len() } }
+    if k == 0 || k > rows { fail Error.BadOption { name: "k" } }
+    Knn { x: x.clone(), labels: labels.to_vec(), k }
+}
+
+/// The most common label among the `k` closest rows. Equal distances prefer the earlier
+/// training row, and tied votes the smaller label.
+pub fn Knn.predict(m: Knn, x: nd.Array) -> Vec<u64> fails { Error } {
+    let (rows, cols) = table(x)?
+    let (known, width) = table(m.x)?
+    if cols != width { fail Error.BadLength { expected: width, actual: cols } }
+    let v = x.values()
+    let t = m.x.values()
+    let out: Vec<u64> = []
+    for i in 0..rows {
+        let dist: Vec<f64> = []
+        for r in 0..known {
+            let d: f64 = 0.0
+            for j in 0..cols {
+                let e = v[i * cols + j] - t[r * cols + j]
+                d = d + e * e
+            }
+            dist.push(d)
+        }
+        let order = [r for r in 0..known]
+        std.slice.sort_by(mut order) { a, b =>
+            if dist[a] < dist[b] { Ordering.Less } else if dist[a] > dist[b] { Ordering.Greater } else { a.cmp(b) }
+        }
+        let votes = [m.labels[order[n]] for n in 0..m.k]
+        votes.sort()
+        let best = votes[0]
+        let best_run: u64 = 0
+        let run: u64 = 0
+        for n in 0..votes.len() {
+            run = if n > 0 && votes[n] == votes[n - 1] { run + 1 } else { 1 }
+            if run > best_run { best = votes[n]; best_run = run }
+        }
+        out.push(best)
+    }
+    move out
+}
+
+/// Shuffles `0..rows` with `seed` and returns `(train, test)` row indices. The test share is
+/// rounded, and both sides get at least one row.
+pub fn split_rows(rows: u64, test_share: f64, seed: u64) -> (Vec<u64>, Vec<u64>) fails { Error } {
+    if rows < 2 { fail Error.BadShape }
+    if !(test_share > 0.0 && test_share < 1.0) { fail Error.BadOption { name: "test_share" } }
+    let order = [i for i in 0..rows]
+    let rng = std.rand.seeded(seed)
+    rng.shuffle(mut order)
+    let n = std.num.clamp((rows.to_f64() * test_share + 0.5).to_u64(), 1, rows - 1)
+    ([order[i] for i in n..rows], [order[i] for i in 0..n])
+}
+
+/// The chosen rows of a 2-D array.
+pub fn take_rows(x: nd.Array, rows: [u64]) -> nd.Array fails { Error, nd.Error } {
+    let (n, cols) = table(x)?
+    let v = x.values()
+    let out: Vec<f64> = []
+    for r in rows {
+        if r >= n { fail Error.BadLength { expected: n, actual: r } }
+        for j in 0..cols { out.push(v[r * cols + j]) }
+    }
+    nd.from_vec(move out, [rows.len(), cols])?
+}
+
+priv fn paired(a: u64, b: u64) fails { Error } {
+    if a != b { fail Error.BadLength { expected: a, actual: b } }
+    if a == 0 { fail Error.BadShape }
+}
+
+pub fn mean_squared_error(want: [f64], got: [f64]) -> f64 fails { Error } {
+    paired(want.len(), got.len())?
+    let acc: f64 = 0.0
+    for i in 0..want.len() { acc = acc + (want[i] - got[i]) * (want[i] - got[i]) }
+    acc / want.len().to_f64()
+}
+
+/// Share of variance explained: 1 is perfect, 0 is no better than the mean. For constant
+/// `want` it is 1 on an exact match and 0 otherwise.
+pub fn r2_score(want: [f64], got: [f64]) -> f64 fails { Error } {
+    let miss = mean_squared_error(want, got)?
+    let mean: f64 = 0.0
+    for t in want { mean = mean + t / want.len().to_f64() }
+    let spread: f64 = 0.0
+    for t in want { spread = spread + (t - mean) * (t - mean) / want.len().to_f64() }
+    if spread == 0.0 { return if miss == 0.0 { 1.0 } else { 0.0 } }
+    1.0 - miss / spread
+}
+
+pub fn accuracy<T: std.Eq>(want: [T], got: [T]) -> f64 fails { Error } {
+    paired(want.len(), got.len())?
+    let hits: u64 = 0
+    for i in 0..want.len() { if want[i] == got[i] { hits = hits + 1 } }
+    hits.to_f64() / want.len().to_f64()
+}
