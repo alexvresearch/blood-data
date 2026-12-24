@@ -1,0 +1,299 @@
+/// Covariance, and layouts that keep rows close that were close.
+namespace learn
+
+/// `covariance` divides by the number of rows; `shrinkage` is how far it was pulled towards a
+/// round shape.
+pub struct ShapeModel { pub location: Vec<f64>, pub covariance: nd.Array<f64>, pub shrinkage: f64 }
+@derive(Copy, std.Eq)
+pub enum Shrink { Empirical, Fixed(f64), LedoitWolf, Oas }
+/// `EmpiricalCovariance`, `ShrunkCovariance`, `LedoitWolf` and `OAS`.
+pub fn fit_covariance(x: nd.Array<f64>, shrink: Shrink = .Empirical) -> ShapeModel fails { Error } {
+    let (rows, p) = table(x)?
+    let v = x.values()
+    let mean = column_means(v, rows, p)
+    let n = rows.to_f64()
+    let s = [t / n for t in cross(v, p, mean, nums([1.0 for _ in 0..rows]))]
+    let trace: f64 = 0.0
+    let squares: f64 = 0.0
+    for i in 0..p { trace += s[i * p + i] }
+    for t in s { squares += t * t }
+    let d = p.to_f64()
+    let mu = trace / d
+    let k = match shrink {
+        .Empirical => 0.0,
+        .Fixed(k) => k,
+        .LedoitWolf => {
+            let fourth: f64 = 0.0
+            for i in 0..rows { let q: f64 = 0.0; for j in 0..p { let t = v[i * p + j] - mean[j]; q += t * t }; fourth += q * q }
+            let spread = (squares - 2.0 * mu * trace + d * mu * mu) / d
+            let noise = std.f64.min((fourth / n - squares) / (d * n), spread)
+            if noise == 0.0 { 0.0 } else { noise / spread }
+        }
+        .Oas => {
+            let a = squares / (d * d)
+            let below = (n + 1.0) * (a - mu * mu / d)
+            if below == 0.0 { 1.0 } else { std.f64.min((a + mu * mu) / below, 1.0) }
+        }
+    }
+    need(k >= 0.0 && k <= 1.0, "shrink")?
+    for i in 0..p * p { s[i] = (1.0 - k) * s[i] + (if i / p == i % p { k * mu } else { 0.0 }) }
+    ShapeModel { location: move mean, covariance: grid(move s, p, p)?, shrinkage: k }
+}
+/// Squared distance of each row from the middle, in units of the spread.
+pub fn ShapeModel.mahalanobis(c: ShapeModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, p) = table_like(x, c.location.len())?
+    let l = cholesky(c.covariance.values().to_vec(), p)?
+    let out: Vec<f64> = []
+    for i in 0..rows { let z = forward(l, p, [x.values()[i * p + j] - c.location[j] for j in 0..p]); out.push(dot(z, z)) }
+    move out
+}
+
+/// Classical scaling of a table of distances.
+pub fn classical_mds(distances: nd.Array<f64>, n_components: u64 = 2) -> nd.Array<f64> fails { Error } {
+    let (n, _) = table_like(distances, distances.shape()[0])?
+    embed([-0.5 * d * d for d in distances.values()], n, n_components)?
+}
+/// Lays rows out by their distance along the paths between near neighbours. Refuses rows that
+/// fall into separate groups; more neighbours join them.
+pub fn isomap(x: nd.Array<f64>, n_neighbors: u64 = 5, n_components: u64 = 2) -> nd.Array<f64> fails { Error } {
+    let (n, cols) = table(x)?
+    need(n_neighbors > 0 && n_neighbors < n, "n_neighbors")?
+    let v = x.values()
+    let d: Vec<f64> = [if i / n == i % n { 0.0 } else { std.f64.INFINITY } for i in 0..n * n]
+    for i in 0..n { for q in closest(v, cols, v[i * cols..i * cols + cols], n_neighbors, .Euclidean, i) { d[i * n + q.1] = q.0.sqrt(); d[q.1 * n + i] = q.0.sqrt() } }
+    for k in 0..n {
+        let via = d[k * n..k * n + n].to_vec()
+        for i in 0..n { let a = via[i]; if a < std.f64.INFINITY { let line = d.slice_mut(i * n, i * n + n); for j in 0..n { if a + via[j] < line[j] { line[j] = a + via[j] } } } }
+    }
+    for t in d { need(t < std.f64.INFINITY, "n_neighbors")? }
+    embed([-0.5 * t * t for t in d], n, n_components)?
+}
+/// Lays rows out by the slowest ways that heat spreads over their `Rbf` similarities.
+pub fn spectral_embedding(x: nd.Array<f64>, n_components: u64 = 2, gamma: f64 = 1.0) -> nd.Array<f64> fails { Error } {
+    let (n, _) = table(x)?
+    need(n_components > 0 && n_components < n, "n_components")?
+    let (s, root) = spread_matrix(x, gamma)?
+    let (_, vectors) = symmetric_eigen(move s, n)?
+    let out: Vec<f64> = [0.0 for _ in 0..n * n_components]
+    for c in 0..n_components {
+        let line: Vec<f64> = [vectors[(c + 1) * n + i] / root[i] for i in 0..n]
+        let t = turn_of(line)
+        for i in 0..n { out[i * n_components + c] = t * line[i] }
+    }
+    grid(move out, n, n_components)?
+}
+/// `D^-1/2 K D^-1/2` for the similarities between different rows, and the diagonal of `D^1/2`.
+priv fn spread_matrix(x: nd.Array<f64>, gamma: f64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let n = x.shape()[0]
+    let k = kernel_matrix(x, x, .Rbf { gamma })?.values().to_vec()
+    for i in 0..n { k[i * n + i] = 0.0 }
+    let root: Vec<f64> = []
+    for i in 0..n { let s: f64 = 0.0; for j in 0..n { s += k[i * n + j] }; root.push(or_one(s.sqrt())) }
+    for i in 0..n * n { k[i] /= root[i / n] * root[i % n] }
+    (move k, move root)
+}
+/// How well a layout keeps each row's neighbours: 1 if no stranger moved in.
+pub fn trustworthiness(x: nd.Array<f64>, layout: nd.Array<f64>, n_neighbors: u64 = 5) -> f64 fails { Error } {
+    let (n, cols) = table(x)?
+    let (m, wide) = table(layout)?
+    same_len(n, m)?
+    need(n_neighbors > 0 && 2 * n_neighbors < n, "n_neighbors")?
+    let s: f64 = 0.0
+    for i in 0..n {
+        let rank: Vec<u64> = [0u64 for _ in 0..n]
+        let line = closest(x.values(), cols, x.values()[i * cols..i * cols + cols], n - 1, .Euclidean, i)
+        for r in 0..line.len() { rank[line[r].1] = r + 1 }
+        for q in closest(layout.values(), wide, layout.values()[i * wide..i * wide + wide], n_neighbors, .Euclidean, i) { if rank[q.1] > n_neighbors { s += (rank[q.1] - n_neighbors).to_f64() } }
+    }
+    let a = n.to_f64()
+    let k = n_neighbors.to_f64()
+    1.0 - 2.0 / (a * k * (2.0 * a - 3.0 * k - 1.0)) * s
+}
+
+/// Lets known labels flow to rows marked -1 along `Rbf` similarities. `spread` lets known
+/// labels change too (`LabelSpreading`); without it they stay (`LabelPropagation`).
+@derive(Copy)
+pub struct LabelPropagation { pub gamma: f64 = 20.0, pub spread: bool = false, pub alpha: f64 = 0.2, pub max_iter: u64 = 1000, pub tol: f64 = 0.001 }
+/// The label of every row, and the share of each known class.
+pub fn LabelPropagation.fit(o: LabelPropagation, x: nd.Array<f64>, y: [i64]) -> (Vec<i64>, nd.Array<f64>) fails { Error } {
+    let (n, _) = table(x)?
+    same_len(n, y.len())?
+    need(o.alpha > 0.0 && o.alpha < 1.0, "alpha")?
+    let known = [l for l in y if l != -1]
+    let (classes, _) = classes_of(known)
+    let k = classes.len()
+    need(k > 0, "y")?
+    let g: Vec<f64> = if o.spread { spread_matrix(x, o.gamma)?.0.clone() } else { kernel_matrix(x, x, .Rbf { gamma: o.gamma })?.values().to_vec() }
+    if !o.spread { for i in 0..n { let s: f64 = 0.0; for j in 0..n { s += g[i * n + j] }; for j in 0..n { g[i * n + j] /= s } } }
+    let fixed: Vec<f64> = [if y[i / k] == classes[i % k] { 1.0 } else { 0.0 } for i in 0..n * k]
+    let l = fixed.clone()
+    let old: Vec<f64> = [0.0 for _ in 0..n * k]
+    for _ in 0..o.max_iter {
+        let change: f64 = 0.0
+        for i in 0..n * k { change += (l[i] - old[i]).abs() }
+        if change < o.tol { break }
+        let next: Vec<f64> = [0.0 for _ in 0..n * k]
+        for i in 0..n { let line = next.slice_mut(i * k, i * k + k); for j in 0..n { let t = g[i * n + j]; for c in 0..k { line[c] = line[c] + t * l[j * k + c] } } }
+        for i in 0..n {
+            if o.spread { for c in 0..k { next[i * k + c] = o.alpha * next[i * k + c] + (1.0 - o.alpha) * fixed[i * k + c] }; continue }
+            let s: f64 = 0.0
+            for c in 0..k { s += next[i * k + c] }
+            for c in 0..k { next[i * k + c] = if y[i] == -1 { next[i * k + c] / or_one(s) } else { fixed[i * k + c] } }
+        }
+        old = move l
+        l = move next
+    }
+    for i in 0..n { let s: f64 = 0.0; for c in 0..k { s += l[i * k + c] }; for c in 0..k { l[i * k + c] /= or_one(s) } }
+    let share = grid(move l, n, k)?
+    (pick(classes, share), move share)
+}
+
+/// Regression on a few directions chosen to follow `y` (`PLSRegression` with one answer).
+pub fn fit_pls(x: nd.Array<f64>, y: [f64], n_components: u64 = 2) -> LinearModel fails { Error } {
+    let c = centre(x, y, true)?
+    need(n_components > 0 && n_components <= std.num.min(c.rows, c.cols), "n_components")?
+    let n = c.cols
+    let free = (c.rows - 1).to_f64().sqrt()
+    let size: Vec<f64> = [or_one(s / free) for s in column_sizes(c.a, c.rows, n)]
+    let y_size = or_one(dot(c.b, c.b).sqrt() / free)
+    let a: Vec<f64> = [c.a[i] / size[i % n] for i in 0..c.a.len()]
+    let b: Vec<f64> = [t / y_size for t in c.b]
+    let coef: Vec<f64> = [0.0 for _ in 0..n]
+    // Each direction in terms of the columns before anything was taken off them.
+    let turns: Vec<Vec<f64>> = []
+    let loads: Vec<Vec<f64>> = []
+    for _ in 0..n_components {
+        let w: Vec<f64> = [0.0 for _ in 0..n]
+        for i in 0..c.rows { for j in 0..n { w[j] += a[i * n + j] * b[i] } }
+        let s = dot(w, w).sqrt()
+        if s < 1e-14 { break }
+        for j in 0..n { w[j] /= s }
+        let t: Vec<f64> = [dot(a[i * n..i * n + n], w) for i in 0..c.rows]
+        let tt = dot(t, t)
+        let p: Vec<f64> = [0.0 for _ in 0..n]
+        for i in 0..c.rows { for j in 0..n { p[j] += a[i * n + j] * t[i] / tt } }
+        let q = dot(b, t) / tt
+        for i in 0..c.rows { for j in 0..n { a[i * n + j] -= t[i] * p[j] }; b[i] -= q * t[i] }
+        let r = w.clone()
+        for k in 0..turns.len() { let h = dot(loads[k], w); for j in 0..n { r[j] -= h * turns[k][j] } }
+        for j in 0..n { coef[j] += r[j] * q }
+        turns.push(move r)
+        loads.push(move p)
+    }
+    for j in 0..n { coef[j] *= y_size / size[j] }
+    finish(c, move coef)
+}
+
+/// Splits mixed signals into independent ones, each of variance 1, starting from the square
+/// table `start`.
+pub fn fast_ica(x: nd.Array<f64>, start: nd.Array<f64>, max_iter: u64 = 200, tol: f64 = 0.0001) -> nd.Array<f64> fails { Error } {
+    let (rows, n) = table(x)?
+    let (k, _) = table_like(start, start.shape()[0])?
+    need(k <= n && rows > 1, "start")?
+    let mean = column_means(x.values(), rows, n)
+    let (values, vectors) = symmetric_eigen(cross(x.values(), n, mean, nums([1.0 for _ in 0..rows])), n)?
+    need(values[k - 1] > 0.0, "start")?
+    let z: Vec<f64> = []
+    let m = rows.to_f64()
+    let d: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..rows {
+        center(mut d, x.values()[i * n..i * n + n], mean)
+        for c in 0..k { let u = vectors[c * n..c * n + n]; z.push(dot(d, u) / values[c].sqrt() * m.sqrt() * (if u[0] < 0.0 { -1.0 } else { 1.0 })) }
+    }
+    let w = untangle(start.values().to_vec(), k)?
+    for _ in 0..max_iter {
+        let next: Vec<f64> = [0.0 for _ in 0..k * k]
+        for c in 0..k {
+            let slope: f64 = 0.0
+            for i in 0..rows { let row = z[i * k..i * k + k]; let g = dot(w[c * k..c * k + k], row).tanh(); slope += 1.0 - g * g; for j in 0..k { next[c * k + j] += g * row[j] / m } }
+            for j in 0..k { next[c * k + j] -= slope / m * w[c * k + j] }
+        }
+        next = untangle(move next, k)?
+        let off: f64 = 0.0
+        for c in 0..k { off = std.f64.max(off, (dot(next[c * k..c * k + k], w[c * k..c * k + k]).abs() - 1.0).abs()) }
+        w = move next
+        if off < tol { break }
+    }
+    let out: Vec<f64> = []
+    for i in 0..rows { for c in 0..k { out.push(dot(w[c * k..c * k + k], z[i * k..i * k + k])) } }
+    let signals = grid(move out, rows, k)?
+    StandardScaler { with_mean: false }.fit(signals)?.transform(signals)?
+}
+/// The closest table to `w` whose rows are independent directions: `(w w^T)^-1/2 w`.
+priv fn untangle(move w: Vec<f64>, k: u64) -> Vec<f64> fails { Error } {
+    let (e, q) = symmetric_eigen([dot(w[(i / k) * k..(i / k) * k + k], w[(i % k) * k..(i % k) * k + k]) for i in 0..k * k], k)?
+    let out: Vec<f64> = [0.0 for _ in 0..k * k]
+    for a in 0..k {
+        if !(e[a] > 0.0) { fail Error.Singular }
+        for j in 0..k {
+            let s: f64 = 0.0
+            for b in 0..k { s += q[a * k + b] * w[b * k + j] }
+            for i in 0..k { out[i * k + j] += q[a * k + i] * s / e[a].sqrt() }
+        }
+    }
+    move out
+}
+
+/// Neighbours within a distance instead of a fixed number of them. A row with none is an error.
+@derive(Copy)
+pub struct RadiusNeighbors { pub radius: f64 = 1.0, pub weights: Weights = .Uniform, pub metric: Metric = .Euclidean }
+priv fn within(o: RadiusNeighbors, known: nd.Array<f64>, q: [f64]) -> Vec<(f64, f64, u64)> fails { Error } {
+    let n = q.len()
+    let near: Vec<(f64, f64, u64)> = []
+    let spot = false
+    for r in 0..known.shape()[0] { let d = distance(q, known.values()[r * n..r * n + n], o.metric); if d <= o.radius { near.push((d, 1.0, r)); if d == 0.0 { spot = true } } }
+    need(!near.is_empty(), "radius")?
+    if o.weights == .Distance { for i in 0..near.len() { let d = near[i].0; near[i] = (d, if spot { if d == 0.0 { 1.0 } else { 0.0 } } else { 1.0 / d }, near[i].2) } }
+    move near
+}
+/// Predictions of `RadiusNeighborsClassifier` for the rows of `q`.
+pub fn RadiusNeighbors.classify(o: RadiusNeighbors, x: nd.Array<f64>, y: [i64], q: nd.Array<f64>) -> Vec<i64> fails { Error } {
+    let (n, cols) = table(x)?
+    same_len(n, y.len())?
+    let (rows, _) = table_like(q, cols)?
+    let (classes, codes) = classes_of(y)
+    let out: Vec<i64> = []
+    for i in 0..rows { let votes: Vec<f64> = [0.0 for _ in classes]; for p in within(o, x, q.values()[i * cols..i * cols + cols])? { votes[codes[p.2]] += p.1 }; out.push(classes[argmax(votes)]) }
+    move out
+}
+/// Predictions of `RadiusNeighborsRegressor` for the rows of `q`.
+pub fn RadiusNeighbors.regress(o: RadiusNeighbors, x: nd.Array<f64>, y: [f64], q: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (n, cols) = table(x)?
+    same_len(n, y.len())?
+    let (rows, _) = table_like(q, cols)?
+    let out: Vec<f64> = []
+    for i in 0..rows { let s: f64 = 0.0; let w: f64 = 0.0; for p in within(o, x, q.values()[i * cols..i * cols + cols])? { s += p.1 * y[p.2]; w += p.1 }; out.push(s / w) }
+    move out
+}
+/// Naive Bayes for columns of category numbers 0, 1, 2 and up.
+pub struct CategoricalNB { pub classes: Vec<i64>, priv start: Vec<f64>, priv tables: Vec<Vec<f64>> }
+pub fn fit_categorical_nb(x: nd.Array<f64>, y: [i64], alpha: f64 = 1.0) -> CategoricalNB fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = classes.len()
+    for t in x.values() { need(t >= 0.0 && t < 1e6 && t.floor() == t, "x")? }
+    let share = shares(codes, k)
+    let tables: Vec<Vec<f64>> = []
+    for j in 0..cols {
+        let c = column(x, j)
+        let many: u64 = 0
+        for t in c { many = std.num.max(many, t.to_u64() + 1) }
+        let s: Vec<f64> = [alpha for _ in 0..k * many]
+        for i in 0..rows { s[codes[i] * many + c[i].to_u64()] += 1.0 }
+        tables.push([(s[i] / (share[i / many] * rows.to_f64() + alpha * many.to_f64())).ln() for i in 0..k * many])
+    }
+    CategoricalNB { classes: move classes, start: [p.ln() for p in share], tables: move tables }
+}
+pub fn CategoricalNB.predict_proba(m: CategoricalNB, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.tables.len())?
+    let k = m.classes.len()
+    let out: Vec<f64> = []
+    for i in 0..rows { for c in 0..k {
+        let s = m.start[c]
+        for j in 0..cols { let many = m.tables[j].len() / k; let t = x.values()[i * cols + j]; need(t >= 0.0 && t < many.to_f64(), "x")?; s += m.tables[j][c * many + t.to_u64()] }
+        out.push(s)
+    } }
+    soften(mut out, k)
+    grid(move out, rows, k)?
+}
+pub fn CategoricalNB.predict(m: CategoricalNB, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }

@@ -37,10 +37,12 @@ pub fn kernel_matrix(a: nd.Array<f64>, b: nd.Array<f64>, kernel: Kernel) -> nd.A
 /// Finds the `a` in `0..=c` with `sum(s * a) = 0` that minimises `a Q a / 2 + p a`, moving
 /// the two entries that promise most at each step. `q(i, j)` is without the signs. Also gives
 /// the offset.
-priv fn smo(q: (u64, u64) -> f64 from {}, s: [f64], p: [f64], c: f64, tol: f64) -> (Vec<f64>, f64) fails { Error } {
+priv fn smo(q: (u64, u64) -> f64 from {}, s: [f64], p: [f64], c: f64, tol: f64, start: f64 = 0.0) -> (Vec<f64>, f64) fails { Error } {
     let n = s.len()
-    let a: Vec<f64> = [0.0 for _ in 0..n]
+    // `start` is the wanted sum, spread over the first entries.
+    let a: Vec<f64> = [std.f64.clamp(start - i.to_f64(), 0.0, c) for i in 0..n]
     let g = p.to_vec()
+    if start > 0.0 { for i in 0..n { for j in 0..n { if a[j] != 0.0 { g[i] += s[i] * s[j] * a[j] * q(i, j) } } } }
     let own: Vec<f64> = [q(i, i) for i in 0..n]
     for _ in 0..std.num.max(10000000u64, 100 * n) {
         let i = NOWHERE
@@ -174,6 +176,19 @@ pub fn SVR.fit(o: SVR, x: nd.Array<f64>, y: [f64]) -> KernelModel fails { Error 
     let p: Vec<f64> = [if i < n { o.epsilon - y[i] } else { o.epsilon + y[i - n] } for i in 0..2 * n]
     let (a, offset) = smo({ i, j => g[(i % n) * n + j % n] }, s, p, o.c, o.tol)?
     KernelModel { x: x.clone(), kernel, dual: [a[i] - a[i + n] for i in 0..n], intercept: offset }
+}
+/// Finds the region that holds most rows: `nu` bounds the share left outside. `predict` is
+/// positive inside.
+@derive(Copy)
+pub struct OneClassSVM { pub nu: f64 = 0.5, pub kernel: Option<Kernel> = .None, pub tol: f64 = 0.001 }
+pub fn OneClassSVM.fit(o: OneClassSVM, x: nd.Array<f64>) -> KernelModel fails { Error } {
+    need(o.nu > 0.0 && o.nu <= 1.0, "nu")?
+    let (n, _) = table(x)?
+    let kernel = if o.kernel is .Some(k) { k } else { Kernel.Rbf { gamma: gamma_scale(x)? } }
+    let all = kernel_matrix(x, x, kernel)?
+    let g = all.values()
+    let (a, offset) = smo({ i, j => g[i * n + j] }, nums([1.0 for _ in 0..n]), nums([0.0 for _ in 0..n]), 1.0, o.tol, o.nu * n.to_f64())?
+    KernelModel { x: x.clone(), kernel, dual: move a, intercept: offset }
 }
 /// Ridge regression in the space of a kernel.
 @derive(Copy)

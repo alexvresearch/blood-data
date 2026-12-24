@@ -285,3 +285,43 @@ priv fn beta_below(a: f64, b: f64, x: f64) -> f64 {
     }
     front * h
 }
+
+/// Columns whose p-value is below `alpha` (`SelectFpr`).
+pub fn select_fpr(p: [f64], alpha: f64 = 0.05) -> Vec<u64> { [i for i in 0..p.len() if p[i] < alpha] }
+/// Columns kept when the chance of even one false pick is below `alpha` (`SelectFwe`).
+pub fn select_fwe(p: [f64], alpha: f64 = 0.05) -> Vec<u64> { [i for i in 0..p.len() if p[i] < alpha / p.len().to_f64()] }
+/// Columns kept when at most the share `alpha` of the picks is false (`SelectFdr`).
+pub fn select_fdr(p: [f64], alpha: f64 = 0.05) -> Vec<u64> {
+    let s = sorted(p)
+    let limit = -1.0
+    for i in 0..s.len() { if s[i] <= alpha / s.len().to_f64() * (i + 1).to_f64() { limit = s[i] } }
+    [i for i in 0..p.len() if p[i] <= limit]
+}
+/// The place of the best setting, and the mean score of each over the folds. `score` gets a
+/// setting and what `cross_val_score` gives.
+pub fn grid_search<P, T: nd.Elem + std.Copy>(grid: [P], x: nd.Array<f64>, y: [T], folds: [Fold], score: (P, nd.Array<f64>, [T], nd.Array<f64>, [T]) -> f64 fails E) -> (u64, Vec<f64>) fails { Error, E } {
+    need(grid.len() > 0, "grid")?
+    let out: Vec<f64> = []
+    for p in grid { out.push(mean_of(cross_val_score(x, y, folds) { a, b, c, d => score(p, a, b, c, d)? }?)) }
+    (argmax(out), move out)
+}
+/// How much `score` drops when each column is shuffled, on average over `repeats`.
+pub fn permutation_importance(x: nd.Array<f64>, score: nd.Array<f64> -> f64 fails E, repeats: u64 = 5, seed: u64 = 0) -> Vec<f64> fails { Error, E } {
+    let (rows, cols) = table(x)?
+    let base = score(x)?
+    let r = std.rand.seeded(seed)
+    let out: Vec<f64> = []
+    for j in 0..cols {
+        let s: f64 = 0.0
+        for _ in 0..repeats {
+            let c = column(x, j)
+            r.shuffle(mut c)
+            let v = x.values().to_vec()
+            for i in 0..rows { v[i * cols + j] = c[i] }
+            s += base - score(grid_of(move v, rows, cols)?)?
+        }
+        out.push(s / repeats.to_f64())
+    }
+    move out
+}
+priv fn grid_of(move v: Vec<f64>, rows: u64, cols: u64) -> nd.Array<f64> fails { Error } { grid(move v, rows, cols)? }

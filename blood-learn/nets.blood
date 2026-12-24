@@ -1,0 +1,242 @@
+/// Neural networks, outlier search by random cuts, and made-up data.
+namespace learn
+
+@derive(Copy, std.Eq)
+pub enum Activation { Identity, Logistic, Tanh, Relu }
+/// A network of fully connected layers trained by Adam on small batches. Its random start
+/// differs from scikit-learn's, so weights do not match; use scaled columns.
+pub struct MLP {
+    pub hidden_layer_sizes: Vec<u64> = [100], pub activation: Activation = .Relu, pub alpha: f64 = 0.0001, pub batch_size: u64 = 200,
+    pub learning_rate_init: f64 = 0.001, pub max_iter: u64 = 200, pub tol: f64 = 0.0001, pub n_iter_no_change: u64 = 10, pub seed: u64 = 0,
+}
+/// Weights of layer `l` are `sizes[l + 1]` rows of `sizes[l]` numbers and an intercept.
+priv struct Net { sizes: Vec<u64>, w: Vec<Vec<f64>>, act: Activation }
+pub struct MlpClassifier { pub classes: Vec<i64>, priv net: Net, pub loss_curve: Vec<f64> }
+pub struct MlpRegressor { priv net: Net, pub loss_curve: Vec<f64> }
+
+priv fn bend(z: f64, a: Activation) -> f64 { match a { .Identity => z, .Logistic => sigmoid(z), .Tanh => z.tanh(), .Relu => if z > 0.0 { z } else { 0.0 } } }
+/// The slope of an activation, from its output.
+priv fn slope_at(o: f64, a: Activation) -> f64 { match a { .Identity => 1.0, .Logistic => o * (1.0 - o), .Tanh => 1.0 - o * o, .Relu => if o > 0.0 { 1.0 } else { 0.0 } } }
+/// The output of every layer for one row; the last is without activation.
+priv fn through(net: Net, row: [f64]) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = [row.to_vec()]
+    for l in 0..net.w.len() {
+        let n = net.sizes[l]
+        let w = net.w[l][0..net.w[l].len()]
+        let last = l + 1 == net.w.len()
+        let next: Vec<f64> = []
+        for u in 0..net.sizes[l + 1] { let z = dot(w[u * (n + 1)..u * (n + 1) + n], out[l]) + w[u * (n + 1) + n]; next.push(if last { z } else { bend(z, net.act) }) }
+        out.push(move next)
+    }
+    move out
+}
+/// Trains towards `goal`: `k` numbers per row. With `classes` the outputs are class scores.
+priv fn train(o: MLP, x: nd.Array<f64>, goal: [f64], k: u64, classes: bool) -> (Net, Vec<f64>) fails { Error } {
+    let (rows, cols) = table(x)?
+    need(o.batch_size > 0, "batch_size")?
+    need(o.learning_rate_init > 0.0, "learning_rate_init")?
+    need(o.alpha >= 0.0, "alpha")?
+    let sizes: Vec<u64> = [cols]
+    for h in o.hidden_layer_sizes { need(h > 0, "hidden_layer_sizes")?; sizes.push(h) }
+    sizes.push(k)
+    let r = std.rand.seeded(o.seed)
+    let net = Net { sizes: move sizes, w: [], act: o.activation }
+    for l in 0..net.sizes.len() - 1 {
+        let n = net.sizes[l]
+        let m = net.sizes[l + 1]
+        let wide = ((if o.activation == .Logistic { 2.0 } else { 6.0 }) / (n + m).to_f64()).sqrt()
+        net.w.push([r.range_f64(-wide, wide) for _ in 0..m * (n + 1)])
+    }
+    let first: Vec<Vec<f64>> = [[0.0 for _ in w] for w in net.w]
+    let second: Vec<Vec<f64>> = [[0.0 for _ in w] for w in net.w]
+    let line = [i for i in 0..rows]
+    let batch = std.num.min(o.batch_size, rows)
+    let curve: Vec<f64> = []
+    let best = std.f64.INFINITY
+    let stuck: u64 = 0
+    let t: f64 = 0.0
+    for _ in 0..o.max_iter {
+        r.shuffle(mut line)
+        let total: f64 = 0.0
+        let from: u64 = 0
+        while from < rows {
+            let to = std.num.min(from + batch, rows)
+            let size = (to - from).to_f64()
+            let g: Vec<Vec<f64>> = [[0.0 for _ in w] for w in net.w]
+            for i in line[from..to] {
+                let out = through(net, x.values()[i * cols..i * cols + cols])
+                let (loss, miss) = loss_of(out[out.len() - 1], goal[i * k..i * k + k], classes)
+                total += loss
+                for back in 0..net.w.len() {
+                    let l = net.w.len() - 1 - back
+                    let n = net.sizes[l]
+                    let below: Vec<f64> = [0.0 for _ in 0..n]
+                    for u in 0..miss.len() {
+                        if miss[u] == 0.0 { continue }
+                        let d = miss[u]
+                        let w = net.w[l][u * (n + 1)..u * (n + 1) + n]
+                        for j in 0..n { below[j] += d * w[j] }
+                        let slot = g[l].slice_mut(u * (n + 1), u * (n + 1) + n + 1)
+                        for j in 0..n { slot[j] = slot[j] + d * out[l][j] }
+                        slot[n] = slot[n] + d
+                    }
+                    if l > 0 { for j in 0..n { below[j] *= slope_at(out[l][j], o.activation) } }
+                    miss = move below
+                }
+            }
+            t += 1.0
+            let rate = o.learning_rate_init * (1.0 - 0.999f64.pow(t)).sqrt() / (1.0 - 0.9f64.pow(t))
+            for l in 0..net.w.len() {
+                let n = net.sizes[l] + 1
+                for j in 0..net.w[l].len() {
+                    let d = (g[l][j] + (if j % n + 1 == n { 0.0 } else { o.alpha * net.w[l][j] })) / size
+                    first[l][j] = 0.9 * first[l][j] + 0.1 * d
+                    second[l][j] = 0.999 * second[l][j] + 0.001 * d * d
+                    net.w[l][j] -= rate * first[l][j] / (second[l][j].sqrt() + 1e-8)
+                }
+            }
+            from = to
+        }
+        total /= rows.to_f64()
+        if !total.is_finite() { fail Error.NotConverged }
+        curve.push(total)
+        if total > best - o.tol { stuck += 1 } else { stuck = 0 }
+        best = std.f64.min(best, total)
+        if stuck > o.n_iter_no_change { break }
+    }
+    (move net, move curve)
+}
+/// The loss of one row, and its slope by each output.
+priv fn loss_of(z: [f64], goal: [f64], classes: bool) -> (f64, Vec<f64>) {
+    let k = z.len()
+    if !classes { let s: f64 = 0.0; for c in 0..k { s += 0.5 * (z[c] - goal[c]) * (z[c] - goal[c]) }; return (s, [z[c] - goal[c] for c in 0..k]) }
+    if k == 1 { return (softplus(if goal[0] > 0.5 { -z[0] } else { z[0] }), [sigmoid(z[0]) - goal[0]]) }
+    let all = log_sum(z)
+    let s: f64 = 0.0
+    for c in 0..k { s -= goal[c] * (z[c] - all) }
+    (s, [(z[c] - all).exp() - goal[c] for c in 0..k])
+}
+pub fn MLP.fit_classifier(o: MLP, x: nd.Array<f64>, y: [i64]) -> MlpClassifier fails { Error } {
+    let (rows, _) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = if classes.len() == 2 { 1 } else { classes.len() }
+    let goal: Vec<f64> = [if codes[i / k] == (if k == 1 { 1 } else { i % k }) { 1.0 } else { 0.0 } for i in 0..rows * k]
+    let (net, loss_curve) = train(o, x, goal, k, true)?
+    MlpClassifier { classes: move classes, net: move net, loss_curve: move loss_curve }
+}
+pub fn MLP.fit_regressor(o: MLP, x: nd.Array<f64>, y: [f64]) -> MlpRegressor fails { Error } {
+    let (rows, _) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let (net, loss_curve) = train(o, x, y, 1, false)?
+    MlpRegressor { net: move net, loss_curve: move loss_curve }
+}
+pub fn MlpClassifier.predict_proba(m: MlpClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.net.sizes[0])?
+    let k = m.classes.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let layers = through(m.net, x.values()[i * cols..i * cols + cols])
+        let z = layers[layers.len() - 1][0..layers[layers.len() - 1].len()]
+        if k == 2 { out.push(sigmoid(-z[0])); out.push(sigmoid(z[0])) } else { for c in z { out.push(c) } }
+    }
+    if k > 2 { soften(mut out, k) }
+    grid(move out, rows, k)?
+}
+pub fn MlpClassifier.predict(m: MlpClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn MlpRegressor.predict(m: MlpRegressor, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.net.sizes[0])?
+    let out: Vec<f64> = []
+    for i in 0..rows { let layers = through(m.net, x.values()[i * cols..i * cols + cols]); out.push(layers[layers.len() - 1][0]) }
+    move out
+}
+
+/// Finds outliers: rows that random cuts separate from the rest quickly.
+@derive(Copy)
+pub struct IsolationForest { pub n_estimators: u64 = 100, pub max_samples: u64 = 256, pub seed: u64 = 0 }
+pub struct IsolationModel { priv trees: Vec<Tree>, priv size: f64 }
+pub fn IsolationForest.fit(o: IsolationForest, x: nd.Array<f64>) -> IsolationModel fails { Error } {
+    let (rows, cols) = table(x)?
+    need(o.n_estimators > 0, "n_estimators")?
+    let m = std.num.min(o.max_samples, rows)
+    need(m > 1, "max_samples")?
+    let r = std.rand.seeded(o.seed)
+    let ones: Vec<f64> = [1.0 for _ in 0..rows]
+    // Random answers keep every node mixed, so that only depth and size stop the cuts.
+    let noise: Vec<f64> = [r.range_f64(-1.0, 1.0) for _ in 0..rows]
+    let lim = Limits { depth: m.to_f64().log2().ceil().to_u64(), split: 2, leaf: 1, features: 1, gain: 0.0, random_cuts: true }
+    let trees: Vec<Tree> = []
+    for _ in 0..o.n_estimators {
+        let line = [i for i in 0..rows]
+        r.shuffle(mut line)
+        line.truncate(m)
+        trees.push(grow(x.values(), cols, noise, ones, move line, 3, .None, lim, mut r))
+    }
+    IsolationModel { trees: move trees, size: usual_depth(m.to_f64()) }
+}
+/// Mean depth at which a row is alone in a random tree over `n` rows.
+priv fn usual_depth(n: f64) -> f64 { if n <= 1.0 { 0.0 } else if n <= 2.0 { 1.0 } else { 2.0 * ((n - 1.0).ln() + 0.5772156649015329) - 2.0 * (n - 1.0) / n } }
+/// From 0 to -1, lowest for outliers. Below -0.5 counts as one.
+pub fn IsolationModel.score_samples(m: IsolationModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.trees[0].cols)?
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let row = x.values()[i * cols..i * cols + cols]
+        let s: f64 = 0.0
+        for t in m.trees {
+            let at: u64 = 0
+            while t.nodes[at].left != NOWHERE { let n = t.nodes[at]; at = if row[n.feature] <= n.cut { n.left } else { n.right }; s += 1.0 }
+            s += usual_depth(t.nodes[at].size)
+        }
+        out.push(-(2.0f64.pow(-s / m.trees.len().to_f64() / m.size)))
+    }
+    move out
+}
+/// 1 for ordinary rows and -1 for outliers.
+pub fn IsolationModel.predict(m: IsolationModel, x: nd.Array<f64>) -> Vec<i64> fails { Error } { [if s < -0.5 { -1 } else { 1 } for s in m.score_samples(x)?] }
+
+// --- Made-up data ---
+
+priv fn normal(mut r: std.rand.Rng) -> f64 { (-2.0 * (1.0 - r.range_f64(0.0, 1.0)).ln()).sqrt() * (2.0 * std.f64.PI * r.range_f64(0.0, 1.0)).cos() }
+/// Round clouds of rows around `centers` random points, and the cloud of each row.
+pub fn make_blobs(n_samples: u64 = 100, n_features: u64 = 2, centers: u64 = 3, cluster_std: f64 = 1.0, seed: u64 = 0) -> (nd.Array<f64>, Vec<i64>) fails { Error } {
+    need(centers > 0, "centers")?
+    let r = std.rand.seeded(seed)
+    let c: Vec<f64> = [r.range_f64(-10.0, 10.0) for _ in 0..centers * n_features]
+    let line = [i for i in 0..n_samples]
+    r.shuffle(mut line)
+    let v: Vec<f64> = []
+    for i in line { for j in 0..n_features { v.push(c[i % centers * n_features + j] + cluster_std * normal(mut r)) } }
+    (grid(move v, n_samples, n_features)?, [(i % centers).to_i64() for i in line])
+}
+/// Two half circles that hook into each other.
+pub fn make_moons(n_samples: u64 = 100, noise: f64 = 0.0, seed: u64 = 0) -> (nd.Array<f64>, Vec<i64>) fails { Error } { curves(n_samples, noise, seed, true, 0.0)? }
+/// A circle inside another, `factor` times its size.
+pub fn make_circles(n_samples: u64 = 100, noise: f64 = 0.0, factor: f64 = 0.8, seed: u64 = 0) -> (nd.Array<f64>, Vec<i64>) fails { Error } { curves(n_samples, noise, seed, false, factor)? }
+priv fn curves(n: u64, noise: f64, seed: u64, moons: bool, factor: f64) -> (nd.Array<f64>, Vec<i64>) fails { Error } {
+    need(n >= 4, "n_samples")?
+    let r = std.rand.seeded(seed)
+    let half = n / 2
+    let line = [i for i in 0..n]
+    r.shuffle(mut line)
+    let v: Vec<f64> = []
+    for i in line {
+        let inner = i >= half
+        let k = if inner { i - half } else { i }.to_f64()
+        let many = if inner { n - half } else { half }.to_f64()
+        let t = if moons { std.f64.PI * k / (many - 1.0) } else { 2.0 * std.f64.PI * k / many }
+        let a = if moons && inner { 1.0 - t.cos() } else if inner { factor * t.cos() } else { t.cos() }
+        let b = if moons && inner { 0.5 - t.sin() } else if inner { factor * t.sin() } else { t.sin() }
+        v.push(a + noise * normal(mut r))
+        v.push(b + noise * normal(mut r))
+    }
+    (grid(move v, n, 2)?, [if i >= half { 1 } else { 0 } for i in line])
+}
+/// Bell-shaped columns, answers on a plane through them plus noise, and the plane.
+pub fn make_regression(n_samples: u64 = 100, n_features: u64 = 100, noise: f64 = 0.0, seed: u64 = 0) -> (nd.Array<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+    let r = std.rand.seeded(seed)
+    let v: Vec<f64> = [normal(mut r) for _ in 0..n_samples * n_features]
+    let coef: Vec<f64> = [r.range_f64(0.0, 100.0) for _ in 0..n_features]
+    let y: Vec<f64> = [dot(v[i * n_features..i * n_features + n_features], coef) + noise * normal(mut r) for i in 0..n_samples]
+    (grid(move v, n_samples, n_features)?, move y, move coef)
+}

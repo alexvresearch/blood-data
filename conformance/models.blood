@@ -91,6 +91,11 @@ fn regress(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> 
         "huber" => line(learn.HuberRegressor { epsilon: n[0], alpha: n[1] }.fit(x, y)?, q)?,
         "poisson" => { let m = learn.GeneralizedLinear { family: .Poisson, alpha: n[0] }.fit(x, y)?; all_of([m.coef.clone(), [m.intercept], m.predict(q)?]) }
         "gamma" => { let m = learn.GeneralizedLinear { family: .Gamma, alpha: n[0] }.fit(x, y)?; all_of([m.coef.clone(), [m.intercept], m.predict(q)?]) }
+        "tweedie" => { let m = learn.GeneralizedLinear { family: .Tweedie(n[1]), alpha: n[0] }.fit(x, y)?; all_of([m.coef.clone(), [m.intercept], m.predict(q)?]) }
+        "linearsvr" => line(learn.LinearSVR { c: n[0], epsilon: n[1] }.fit(x, y)?, q)?,
+        "omp" => line(learn.orthogonal_matching_pursuit(x, y, n[0].to_u64())?, q)?,
+        "pls" => { let m = learn.fit_pls(x, y, n[0].to_u64())?; let fit = m.predict(x)?; let s: f64 = 0.0; for t in fit { s += t }; all_of([m.coef.clone(), [s / fit.len().to_f64()], m.predict(q)?]) }
+        "radius_reg" => learn.RadiusNeighbors { radius: n[0], weights: weights_of(p[1]) }.regress(x, y, q)?,
         "isotonic" => learn.IsotonicRegression { increasing: n[0] == 1.0 }.fit(x.values(), y)?.predict(q.values()),
         "knn_reg" => learn.KNeighborsRegressor { metric: metric_of(p[0]), n_neighbors: n[1].to_u64(), weights: weights_of(p[2]) }.fit(x, y)?.predict(q)?,
         "tree_reg" => learn.DecisionTreeRegressor { max_depth: n[0].to_u64(), min_samples_split: n[1].to_u64(), min_samples_leaf: n[2].to_u64(), min_impurity_decrease: n[3] }.fit(x, y)?.predict(q)?,
@@ -111,6 +116,9 @@ fn classify(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>>
         "logistic" => { let m = learn.LogisticRegression { c: n[0], fit_intercept: n[1] == 1.0 }.fit(x, y)?; all_of([lines(m.linear), guess(m.predict_proba(q)?, m.predict(q)?)]) }
         "linearsvc" => { let m = learn.LinearSVC { c: n[0], fit_intercept: n[1] == 1.0 }.fit(x, y)?; all_of([lines(m), ints(m.predict(q)?)]) }
         "ridge_class" => { let m = learn.RidgeClassifier { alpha: n[0], fit_intercept: n[1] == 1.0 }.fit(x, y)?; all_of([lines(m), ints(m.predict(q)?)]) }
+        "perceptron" => { let m = learn.Perceptron { max_iter: n[0].to_u64(), tol: n[1] }.fit(x, y)?; all_of([lines(m), ints(m.predict(q)?)]) }
+        "radius" => ints(learn.RadiusNeighbors { radius: n[0], weights: weights_of(p[1]) }.classify(x, y, q)?),
+        "catnb" => { let m = learn.fit_categorical_nb(x, y, n[0])?; guess(m.predict_proba(q)?, m.predict(q)?) }
         "knn" => { let m = learn.KNeighborsClassifier { metric: metric_of(p[0]), n_neighbors: n[1].to_u64(), weights: weights_of(p[2]) }.fit(x, y)?; guess(m.predict_proba(q)?, m.predict(q)?) }
         "centroid" => { let m = learn.fit_nearest_centroid(x, y)?; all_of([m.centroids.values().to_vec(), ints(m.predict(q)?)]) }
         "gnb" => scored(learn.GaussianNB {}.fit(x, y)?, q)?,
@@ -151,6 +159,12 @@ fn measure(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> 
         "msle" => .Some(learn.mean_squared_log_error(u, v)?),
         "poisson_dev" => .Some(learn.mean_poisson_deviance(u, v)?),
         "gamma_dev" => .Some(learn.mean_gamma_deviance(u, v)?),
+        "rmsle" => .Some(learn.root_mean_squared_log_error(u, v)?),
+        "tweedie_dev" => .Some(learn.mean_tweedie_deviance(u, v, n[0])?),
+        "d2_tweedie" => .Some(learn.d2_tweedie_score(u, v, n[0])?),
+        "d2_pinball" => .Some(learn.d2_pinball_score(u, v, n[0])?),
+        "dcg" => .Some(learn.dcg_score(a[0], a[1], n[0].to_u64())?),
+        "ndcg" => .Some(learn.ndcg_score(a[0], a[1], n[0].to_u64())?),
         "pinball" => .Some(learn.mean_pinball_loss(u, v, n[0])?),
         _ => .None,
     }
@@ -162,6 +176,7 @@ fn measure(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> 
         "avg_precision" => .Some(learn.average_precision_score(i, v)?),
         "brier" => .Some(learn.brier_score_loss(i, v)?),
         "hinge" => .Some(learn.hinge_loss(i, v)?),
+        "topk" => .Some(learn.top_k_accuracy_score(i, a[1], n[0].to_u64())?),
         "log_loss" => .Some(learn.log_loss(i, a[1])?),
         "roc_ovr" => .Some(learn.roc_auc_ovr(i, a[1])?),
         _ => .None,
@@ -169,11 +184,15 @@ fn measure(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> 
     if one is .Some(r) { return .Some([r]) }
     match op {
         "roc" => { let r = learn.roc_curve(i, v)?; return .Some(all_of([r.0.clone(), r.1.clone(), r.2.clone()])) }
+        "label_ranking" => { let r = learn.label_ranking(a[0], a[1])?; return .Some([r.0, r.1, r.2]) }
+        "calibration" => { let r = learn.calibration_curve(i, v, n[0].to_u64())?; return .Some(all_of([r.0.clone(), r.1.clone()])) }
         "pr_curve" => { let r = learn.precision_recall_curve(i, v)?; return .Some(all_of([r.0.clone(), r.1.clone(), r.2.clone()])) }
         _ => {}
     }
     let j = labels(a[1])
     .Some(match op {
+        "odds" => { let r = learn.class_likelihood_ratios(i, j)?; [r.0, r.1] }
+        "pairs" => learn.pair_confusion_matrix(i, j)?.to_vec(),
         "accuracy" => [learn.accuracy_score(i, j)?],
         "zero_one" => [learn.zero_one_loss(i, j)?],
         "balanced" => [learn.balanced_accuracy_score(i, j)?],
@@ -208,6 +227,8 @@ fn measure(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> 
     })
 }
 
+fn guess_first(l: [i64], p: nd.Array<f64>) -> Vec<f64> { all_of([ints(l), p.values().to_vec()]) }
+
 /// Clusterings, splits and other operations with inputs of their own.
 fn group(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> fails { learn.Error } {
     if a.is_empty() { return .None }
@@ -220,6 +241,18 @@ fn group(op: str, p: [str], n: [f64], a: [nd.Array<f64>]) -> Option<Vec<f64>> fa
         "series" => marks(learn.TimeSeriesSplit { n_splits: n[0].to_u64(), gap: n[1].to_u64() }.split(rows)?, rows),
         "loo" => marks(learn.leave_one_out(rows)?, rows),
         "variance" => places(learn.variance_threshold(x, n[0])?),
+        "fpr" => places(learn.select_fpr(x.values(), n[0])),
+        "fwe" => places(learn.select_fwe(x.values(), n[0])),
+        "fdr" => places(learn.select_fdr(x.values(), n[0])),
+        "mds" => learn.classical_mds(x, n[0].to_u64())?.values().to_vec(),
+        "isomap" => learn.isomap(x, n[0].to_u64(), n[1].to_u64())?.values().to_vec(),
+        "spectral" => learn.spectral_embedding(x, n[0].to_u64(), n[1])?.values().to_vec(),
+        "trust" => [learn.trustworthiness(x, a[1], n[0].to_u64())?],
+        "propagate" => { let r = learn.LabelPropagation { gamma: n[0] }.fit(x, labels(a[1]))?; guess_first(r.0, r.1) }
+        "spread" => { let r = learn.LabelPropagation { gamma: n[0], spread: true, max_iter: 30 }.fit(x, labels(a[1]))?; guess_first(r.0, r.1) }
+        "ica" => learn.fast_ica(x, a[1])?.values().to_vec(),
+        "covariance" => { let m = learn.fit_covariance(x, match p[0] { "empirical" => .Empirical, "fixed" => .Fixed(0.2), "lw" => .LedoitWolf, _ => .Oas })?; all_of([m.location.clone(), m.covariance.values().to_vec(), m.mahalanobis(a[1])?]) }
+        "oneclass" => learn.OneClassSVM { nu: n[0], kernel: kernel_of(p, n, 1), tol: 1e-10 }.fit(x)?.predict(a[1])?,
         "lof" => learn.local_outlier_factor(x, n[0].to_u64())?,
         "kernel_pca" => learn.kernel_pca(x, n[0].to_u64(), kernel_of(p, n, 1) ?? .Linear)?.values().to_vec(),
         "dbscan" => ints(learn.DBSCAN { eps: n[0], min_samples: n[1].to_u64() }.fit_predict(x)?),

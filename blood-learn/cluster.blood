@@ -362,21 +362,24 @@ pub fn Projection.inverse_transform(p: Projection, x: nd.Array<f64>) -> nd.Array
 /// PCA in the space of a kernel: the training rows in the new columns.
 pub fn kernel_pca(x: nd.Array<f64>, n_components: u64, kernel: Kernel) -> nd.Array<f64> fails { Error } {
     let (n, _) = table(x)?
+    embed(kernel_matrix(x, x, kernel)?.values().to_vec(), n, n_components)?
+}
+/// The strongest directions of a table of similarities, after centring it.
+priv fn embed(move k: Vec<f64>, n: u64, n_components: u64) -> nd.Array<f64> fails { Error } {
     need(n_components > 0 && n_components <= n, "n_components")?
-    let k = kernel_matrix(x, x, kernel)?.values().to_vec()
     let side = column_means(k, n, n)
     let all = mean_of(side)
     for i in 0..n * n { k[i] += all - side[i / n] - side[i % n] }
     let (values, vectors) = symmetric_eigen(move k, n)?
     let out: Vec<f64> = [0.0 for _ in 0..n * n_components]
     for c in 0..n_components {
-        let top: f64 = 0.0
-        for i in 0..n { if vectors[c * n + i].abs() > top.abs() { top = vectors[c * n + i] } }
-        let s = std.f64.max(values[c], 0.0).sqrt() * (if top < 0.0 { -1.0 } else { 1.0 })
+        let s = std.f64.max(values[c], 0.0).sqrt() * turn_of(vectors[c * n..c * n + n])
         for i in 0..n { out[i * n_components + c] = vectors[c * n + i] * s }
     }
     grid(move out, n, n_components)?
 }
+/// The sign that makes the largest entry positive.
+priv fn turn_of(v: [f64]) -> f64 { let top: f64 = 0.0; for x in v { if x.abs() > top.abs() { top = x } }; if top < 0.0 { -1.0 } else { 1.0 } }
 /// Factors a table without negative numbers into `w * h`, also without, by improving one entry
 /// at a time from the given start.
 pub fn nmf(x: nd.Array<f64>, w: nd.Array<f64>, h: nd.Array<f64>, max_iter: u64 = 200, tol: f64 = 0.0001) -> (nd.Array<f64>, nd.Array<f64>) fails { Error } {

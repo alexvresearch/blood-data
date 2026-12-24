@@ -244,25 +244,36 @@ pub fn HuberRegressor.fit(o: HuberRegressor, x: nd.Array<f64>, y: [f64]) -> Line
 }
 
 @derive(Copy, std.Eq)
-pub enum Family { Poisson, Gamma }
-/// Regression for counts (`Poisson`) or positive amounts (`Gamma`), whose logarithm is linear.
+pub enum Family { Poisson, Gamma, Tweedie(f64) }
+/// Regression for counts (`Poisson`), positive amounts (`Gamma`) or amounts that are often 0
+/// (`Tweedie` with a power between 1 and 2), whose logarithm is linear.
 @derive(Copy)
 pub struct GeneralizedLinear { pub family: Family = .Poisson, pub alpha: f64 = 1.0, pub fit_intercept: bool = true, pub max_iter: u64 = 100 }
-/// `PoissonRegressor` and `GammaRegressor` in scikit-learn.
+/// `PoissonRegressor`, `GammaRegressor` and `TweedieRegressor` in scikit-learn.
 pub fn GeneralizedLinear.fit(o: GeneralizedLinear, x: nd.Array<f64>, y: [f64]) -> LogLinear fails { Error } {
     need(o.alpha >= 0.0, "alpha")?
     let (rows, cols) = table(x)?
     same_len(rows, y.len())?
     all_finite(y)?
+    let power = match o.family { .Poisson => 1.0, .Gamma => 2.0, .Tweedie(p) => p }
+    need(power >= 1.0 && power <= 2.0, "family")?
     let total: f64 = 0.0
-    for t in y { need(if o.family == .Poisson { t >= 0.0 } else { t > 0.0 }, "y")?; total += t }
+    for t in y { need(if power < 2.0 { t >= 0.0 } else { t > 0.0 }, "y")?; total += t }
     need(total > 0.0, "y")?
     let v = x.values()
-    let poisson = o.family == .Poisson
+    let poisson = power == 1.0
+    let gamma = power == 2.0
     let start: Vec<f64> = [if j == cols && o.fit_intercept { mean_of(y).ln() } else { 0.0 } for j in 0..cols + 1]
     let w = newton(v, rows, cols, 1, o.alpha * rows.to_f64(), o.fit_intercept, move start) { i, z, mut out =>
         // Slope and bend of the row's loss, by its linear prediction.
         let m = z[0].exp()
+        if !poisson && !gamma {
+            let a = ((2.0 - power) * z[0]).exp()
+            let b = y[i] * ((1.0 - power) * z[0]).exp()
+            out[0] = a - b
+            out[1] = (2.0 - power) * a - (1.0 - power) * b
+            return a / (2.0 - power) - b / (1.0 - power)
+        }
         let r = y[i] / m
         out[0] = if poisson { m - y[i] } else { 1.0 - r }
         out[1] = if poisson { m } else { r }
@@ -515,4 +526,86 @@ priv fn along(xs: [f64], ys: [f64], t: f64) -> f64 {
     if low == 0 { return ys[0] }
     if low == xs.len() || xs[low - 1] == t { return ys[low - 1] }
     ys[low - 1] + (ys[low] - ys[low - 1]) * (t - xs[low - 1]) / (xs[low] - xs[low - 1])
+}
+
+/// Straight-line support vector regression with the squared loss: misses below `epsilon` cost
+/// nothing. The intercept is penalised, as in liblinear.
+@derive(Copy)
+pub struct LinearSVR { pub c: f64 = 1.0, pub epsilon: f64 = 0.0 }
+pub fn LinearSVR.fit(o: LinearSVR, x: nd.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    need(o.c > 0.0, "c")?
+    need(o.epsilon >= 0.0, "epsilon")?
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let v: Vec<f64> = []
+    for i in 0..rows { for j in 0..cols { v.push(x.values()[i * cols + j]) }; v.push(1.0) }
+    let w = newton(v, rows, cols + 1, 1, 1.0, false, [0.0 for _ in 0..cols + 2]) { i, z, mut s =>
+        let e = z[0] - y[i]
+        let far = e.abs() - o.epsilon
+        s[0] = if far > 0.0 { 2.0 * o.c * far * (if e > 0.0 { 1.0 } else { -1.0 }) } else { 0.0 }
+        s[1] = if far > 0.0 { 2.0 * o.c } else { 0.0 }
+        if far > 0.0 { o.c * far * far } else { 0.0 }
+    }?
+    let intercept = w[cols]
+    w.truncate(cols)
+    LinearModel { coef: move w, intercept }
+}
+/// Adds one column at a time, always the one that explains most of what is left.
+pub fn orthogonal_matching_pursuit(x: nd.Array<f64>, y: [f64], n_nonzero_coefs: u64) -> LinearModel fails { Error } {
+    let c = centre(x, y, true)?
+    need(n_nonzero_coefs > 0 && n_nonzero_coefs <= c.cols, "n_nonzero_coefs")?
+    let g = gram(c, 0.0)
+    let xy = pull(c)
+    let used: Vec<u64> = []
+    let w: Vec<f64> = []
+    for _ in 0..n_nonzero_coefs {
+        let best = NOWHERE
+        let top: f64 = 0.0
+        for j in 0..c.cols {
+            if used.contains(j) { continue }
+            let s = xy[j]
+            for i in 0..used.len() { s -= g[j * c.cols + used[i]] * w[i] }
+            if s.abs() > top { top = s.abs(); best = j }
+        }
+        if best == NOWHERE { break }
+        used.push(best)
+        let k = used.len()
+        w = solve_spd([g[used[i / k] * c.cols + used[i % k]] for i in 0..k * k], k, [xy[u] for u in used])?
+    }
+    let coef: Vec<f64> = [0.0 for _ in 0..c.cols]
+    for i in 0..used.len() { coef[used[i]] = w[i] }
+    finish(c, move coef)
+}
+/// Moves the border by every row it gets wrong, in order, until a pass over the rows helps by
+/// less than `tol` five times in a row. Give shuffled rows.
+@derive(Copy)
+pub struct Perceptron { pub max_iter: u64 = 1000, pub tol: f64 = 0.001 }
+pub fn Perceptron.fit(o: Perceptron, x: nd.Array<f64>, y: [i64]) -> LinearClassifier fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let out = LinearClassifier { classes: move classes, coef: [], intercept: [] }
+    let v = x.values()
+    let first: u64 = if out.classes.len() == 2 { 1 } else { 0 }
+    for k in first..out.classes.len() {
+        let w: Vec<f64> = [0.0 for _ in 0..cols]
+        let b: f64 = 0.0
+        let best = std.f64.INFINITY
+        let stuck: u64 = 0
+        for _ in 0..o.max_iter {
+            let loss: f64 = 0.0
+            for i in 0..rows {
+                let row = v[i * cols..i * cols + cols]
+                let t = if codes[i] == k { 1.0 } else { -1.0 }
+                let p = t * (dot(row, w) + b)
+                if p <= 0.0 { loss -= p; for j in 0..cols { w[j] += t * row[j] }; b += t }
+            }
+            if loss > best - o.tol * rows.to_f64() { stuck += 1 } else { stuck = 0 }
+            best = std.f64.min(best, loss)
+            if stuck >= 5 { break }
+        }
+        out.coef.push(move w)
+        out.intercept.push(b)
+    }
+    move out
 }

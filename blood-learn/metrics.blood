@@ -434,3 +434,145 @@ pub fn davies_bouldin_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { Erro
     }
     s / k.to_f64()
 }
+
+// --- More scores ---
+
+pub fn root_mean_squared_log_error(want: [f64], got: [f64]) -> f64 fails { Error } { mean_squared_log_error(want, got)?.sqrt() }
+/// Deviance of a Tweedie distribution: 0 is the squared error, 1 Poisson and 2 gamma.
+pub fn mean_tweedie_deviance(want: [f64], got: [f64], power: f64 = 0.0) -> f64 fails { Error } {
+    if power == 0.0 { return mean_squared_error(want, got)? }
+    if power == 1.0 { return mean_poisson_deviance(want, got)? }
+    if power == 2.0 { return mean_gamma_deviance(want, got)? }
+    need(power < 0.0 || power > 1.0, "power")?
+    for x in want { need(power < 0.0 || x > 0.0 || (x == 0.0 && power < 2.0), "want")? }
+    for x in got { need(x > 0.0, "got")? }
+    let p = power
+    mean_over(want, got) { a, b => 2.0 * (std.f64.max(a, 0.0).pow(2.0 - p) / ((1.0 - p) * (2.0 - p)) - a * b.pow(1.0 - p) / (1.0 - p) + b.pow(2.0 - p) / (2.0 - p)) }?
+}
+priv fn constant(x: f64, n: u64) -> Vec<f64> { [x for _ in 0..n] }
+/// Share of the deviance explained, next to always answering the mean.
+pub fn d2_tweedie_score(want: [f64], got: [f64], power: f64 = 0.0) -> f64 fails { Error } { 1.0 - mean_tweedie_deviance(want, got, power)? / mean_tweedie_deviance(want, constant(mean_of(want), want.len()), power)? }
+/// Share of the pinball loss explained, next to always answering the `alpha` quantile.
+pub fn d2_pinball_score(want: [f64], got: [f64], alpha: f64 = 0.5) -> f64 fails { Error } {
+    need(want.len() > 1 && alpha >= 0.0 && alpha <= 1.0, "alpha")?
+    1.0 - mean_pinball_loss(want, got, alpha)? / mean_pinball_loss(want, constant(averaged(sorted(want), alpha * 100.0), want.len()), alpha)?
+}
+pub fn d2_absolute_error_score(want: [f64], got: [f64]) -> f64 fails { Error } { d2_pinball_score(want, got, 0.5)? }
+/// How often the right class is among the `k` highest scores of its row.
+pub fn top_k_accuracy_score(want: [i64], score: nd.Array<f64>, k: u64 = 2) -> f64 fails { Error } {
+    let (rows, cols) = table(score)?
+    same_len(rows, want.len())?
+    let (classes, codes) = classes_of(want)
+    same_len(classes.len(), cols)?
+    let hit: u64 = 0
+    for i in 0..rows {
+        let row = score.values()[i * cols..i * cols + cols]
+        let above: u64 = 0
+        for c in 0..cols { if row[c] > row[codes[i]] || (row[c] == row[codes[i]] && c > codes[i]) { above += 1 } }
+        if above < k { hit += 1 }
+    }
+    hit.to_f64() / rows.to_f64()
+}
+/// Gain of one ranking, where equal scores share their places.
+priv fn ranked_gain(gain: [f64], score: [f64], k: u64) -> f64 {
+    let line = [i for i in 0..gain.len()]
+    std.slice.sort_by(mut line) { a, b => order(score[b], score[a]).then(a.cmp(b)) }
+    let s: f64 = 0.0
+    let i: u64 = 0
+    while i < line.len() {
+        let j = i
+        let g: f64 = 0.0
+        let d: f64 = 0.0
+        while j < line.len() && score[line[j]] == score[line[i]] { g += gain[line[j]]; if j < k { d += 1.0 / (j.to_f64() + 2.0).log2() }; j += 1 }
+        s += g / (j - i).to_f64() * d
+        i = j
+    }
+    s
+}
+/// Mean discounted gain of the rankings that `score` gives each row of `gain`.
+pub fn dcg_score(gain: nd.Array<f64>, score: nd.Array<f64>, k: u64 = u64.MAX) -> f64 fails { Error } {
+    let (rows, n) = table(gain)?
+    let _ = table_like(score, n)?
+    same_len(rows, score.shape()[0])?
+    mean_of(nums([ranked_gain(gain.values()[i * n..i * n + n], score.values()[i * n..i * n + n], k) for i in 0..rows]))
+}
+/// `dcg_score` where 1 is the best possible ranking.
+pub fn ndcg_score(gain: nd.Array<f64>, score: nd.Array<f64>, k: u64 = u64.MAX) -> f64 fails { Error } {
+    let (rows, n) = table(gain)?
+    let _ = table_like(score, n)?
+    same_len(rows, score.shape()[0])?
+    for g in gain.values() { need(g >= 0.0, "gain")? }
+    let s: f64 = 0.0
+    for i in 0..rows {
+        let g = gain.values()[i * n..i * n + n]
+        let best = ranked_gain(g, g, k)
+        if best > 0.0 { s += ranked_gain(g, score.values()[i * n..i * n + n], k) / best }
+    }
+    s / rows.to_f64()
+}
+/// For rows with several right labels (1 in `want`): how far down the ranking one must go to
+/// find them all, the precision at each of them, and the share of wrongly ordered pairs.
+pub fn label_ranking(want: nd.Array<f64>, score: nd.Array<f64>) -> (f64, f64, f64) fails { Error } {
+    let (rows, n) = table(want)?
+    let _ = table_like(score, n)?
+    same_len(rows, score.shape()[0])?
+    let cover: f64 = 0.0
+    let precise: f64 = 0.0
+    let wrong: f64 = 0.0
+    for i in 0..rows {
+        let y = want.values()[i * n..i * n + n]
+        let s = score.values()[i * n..i * n + n]
+        let deepest: f64 = 0.0
+        let sum: f64 = 0.0
+        let right: f64 = 0.0
+        let bad: f64 = 0.0
+        for a in 0..n {
+            if y[a] == 0.0 { continue }
+            right += 1.0
+            let all: f64 = 0.0
+            let good: f64 = 0.0
+            for b in 0..n { if s[b] >= s[a] { all += 1.0; if y[b] != 0.0 { good += 1.0 } else { bad += 1.0 } } }
+            deepest = std.f64.max(deepest, all)
+            sum += good / all
+        }
+        cover += deepest
+        precise += if right == 0.0 || right == n.to_f64() { 1.0 } else { sum / right }
+        wrong += if right == 0.0 || right == n.to_f64() { 0.0 } else { bad / (right * (n.to_f64() - right)) }
+    }
+    let r = rows.to_f64()
+    (cover / r, precise / r, wrong / r)
+}
+/// How much a positive and a negative answer change the odds of the larger label.
+pub fn class_likelihood_ratios(want: [i64], got: [i64]) -> (f64, f64) fails { Error } {
+    let (labels, t) = tally(want, got)?
+    need(labels.len() == 2, "want")?
+    let yes = t[2] + t[3]
+    let no = t[0] + t[1]
+    (if t[1] == 0.0 { std.f64.NAN } else { (t[3] / yes) / (t[1] / no) }, if t[0] == 0.0 { std.f64.NAN } else { (t[2] / yes) / (t[0] / no) })
+}
+/// Ordered pairs of rows: apart in both, joined only in `got`, only in `want`, and in both.
+pub fn pair_confusion_matrix(want: [i64], got: [i64]) -> [f64; 4] fails { Error } { let p = pairs(want, got)?; [p.3, p.2, p.1, p.0] }
+/// How often the larger label happens, against the mean chance given for it, in equal bins.
+pub fn calibration_curve(want: [i64], p: [f64], n_bins: u64 = 5) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    paired(want.len(), p.len())?
+    let (classes, codes) = classes_of(want)
+    need(classes.len() == 2, "want")?
+    need(n_bins > 0, "n_bins")?
+    let n: Vec<f64> = [0.0 for _ in 0..n_bins]
+    let yes = n.clone()
+    let said = n.clone()
+    for i in 0..p.len() {
+        need(p[i] >= 0.0 && p[i] <= 1.0, "p")?
+        let b: u64 = 0
+        while b + 1 < n_bins && p[i] > (b + 1).to_f64() * (1.0 / n_bins.to_f64()) { b += 1 }
+        n[b] += 1.0
+        yes[b] += codes[i].to_f64()
+        said[b] += p[i]
+    }
+    ([yes[b] / n[b] for b in 0..n_bins if n[b] > 0.0], [said[b] / n[b] for b in 0..n_bins if n[b] > 0.0])
+}
+/// Weights that make every class count the same: `rows / (classes * rows in the class)`.
+pub fn balanced_class_weights(y: [i64]) -> Vec<f64> {
+    let (classes, codes) = classes_of(y)
+    [1.0 / (classes.len().to_f64() * p) for p in shares(codes, classes.len())]
+}

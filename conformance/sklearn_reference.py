@@ -5,7 +5,7 @@ the expected numbers in one flat list or `!` for an error, relative tolerance.
 """
 import warnings
 import numpy as np
-from sklearn import cluster, decomposition, discriminant_analysis as da, ensemble, feature_extraction as fe
+from sklearn import calibration, cluster, covariance, cross_decomposition, manifold, semi_supervised, decomposition, discriminant_analysis as da, ensemble, feature_extraction as fe
 from sklearn import feature_selection as fs, gaussian_process as gp, impute, isotonic, kernel_ridge, linear_model as lm, metrics as M
 from sklearn import mixture, model_selection as ms, naive_bayes as nb, neighbors as ne, preprocessing as pp, svm, tree
 
@@ -438,6 +438,93 @@ def words():
                 case("tfidf", [norm, idf, smooth, sub], [c], lambda: fe.text.TfidfTransformer(norm=None if norm == "none" else norm, use_idf=bool(idf), smooth_idf=bool(smooth), sublinear_tf=bool(sub)).fit_transform(c).toarray())
 
 
-for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words):
+def more():
+    for t in range(12):
+        d = int(rng.integers(2, 6))
+        n = int(rng.integers(2 * d + 6, 50))
+        k = 2 + t % 3
+        x, y = blobs(n, d, k, 1.5)
+        q = rng.normal(0, 3, (4, d))
+        xx, r = line(n, d)
+        qq = rng.normal(0, 3, (4, d))
+        amt = np.exp(0.3 * (xx[:, 0] - xx[:, 0].mean())).clip(0.01, 50) * rng.gamma(2, 0.5, n) * (rng.random(n) < 0.8)
+        s = (xx - xx.mean(0)) / xx.std(0)
+        for p in (1.2, 1.5, 1.9):
+            case("tweedie", [0.1, p], [s, amt, s[:4]], lambda: fitted(lm.TweedieRegressor(power=p, alpha=0.1, link="log", tol=1e-11, max_iter=10000, solver="newton-cholesky"), s, amt, s[:4]), 1e-5)
+        for e in (0.0, 0.5):
+            case("linearsvr", [1.0, e], [s, r, s[:4]], lambda: fitted(svm.LinearSVR(C=1.0, epsilon=e, loss="squared_epsilon_insensitive", dual=False, tol=1e-12, max_iter=1000000), s, r, s[:4]), 1e-5)
+        for m in range(1, d + 1):
+            case("omp", [m], [xx, r, qq], lambda: fitted(lm.OrthogonalMatchingPursuit(n_nonzero_coefs=m), xx, r, qq), 1e-7)
+            case("pls", [m], [xx, r, qq], lambda: (lambda f: (f.coef_, f.intercept_, f.predict(qq)))(cross_decomposition.PLSRegression(m, tol=1e-12).fit(xx, r)), 1e-7)
+        for it, tol in ((1, 0.001), (7, 0.001), (1000, 0.001)):
+            case("perceptron", [it, tol], [x, y, q], lambda: (lambda m: (m.coef_, m.intercept_, m.predict(q)))(lm.Perceptron(max_iter=it, tol=tol, shuffle=False).fit(x, y)), 1e-8)
+        for nu in (0.1, 0.5):
+            case("oneclass", [nu, "rbf", 0.2, 3, 0], [x, q], lambda: svm.OneClassSVM(nu=nu, gamma=0.2, tol=1e-10).fit(x).decision_function(q), 1e-4)
+        for how, est in (("empirical", covariance.EmpiricalCovariance()), ("fixed", covariance.ShrunkCovariance(shrinkage=0.2)), ("lw", covariance.LedoitWolf()), ("oas", covariance.OAS())):
+            case("covariance", [how], [x, q], lambda: (lambda m: (m.location_, m.covariance_, m.mahalanobis(q)))(est.fit(x)), 1e-8)
+        dist = M.pairwise_distances(x + rng.normal(0, 0.01, x.shape))
+        np.fill_diagonal(dist, 0)
+        case("mds", [2], [dist], lambda: facing(manifold.ClassicalMDS(2, metric="precomputed").fit_transform(dist)), 1e-6)
+        one = rng.normal(0, 1, (n, d))
+        nn = int(n // 2)
+        case("isomap", [nn, 2], [one], lambda: facing(manifold.Isomap(n_neighbors=nn, n_components=2, eigen_solver="dense").fit_transform(one)), 1e-5)
+        case("spectral", [2, 0.1], [one], lambda: facing(manifold.SpectralEmbedding(2, affinity="rbf", gamma=0.1, eigen_solver="arpack", random_state=0).fit_transform(one)), 1e-5)
+        for nk in (3, 5):
+            case("trust", [nk], [one, one[:, :1]], lambda: manifold.trustworthiness(one, one[:, :1], n_neighbors=nk))
+        part = np.where(rng.random(n) < 0.6, -1, y)
+        part[:k] = y[:k]
+        for g in (0.3, 2.0):
+            case("propagate", [g], [x, part], lambda: (lambda m: (m.transduction_, m.label_distributions_))(semi_supervised.LabelPropagation(gamma=g).fit(x, part)), 1e-7)
+            case("spread", [g], [x, part], lambda: (lambda m: (m.transduction_, m.label_distributions_))(semi_supervised.LabelSpreading(gamma=g).fit(x, part)), 1e-7)
+        w0 = rng.normal(0, 1, (d, d))
+        u = rng.uniform(-1, 1, (n, d)) @ rng.normal(0, 1, (d, d))
+        ica = decomposition.FastICA(d, w_init=w0, whiten="unit-variance", whiten_solver="svd").fit(u)
+        if ica.n_iter_ < 200:  # Otherwise it stopped short of an answer.
+            case("ica", [], [u, w0], lambda: ica.transform(u), 1e-5)
+        for w in ("uniform", "distance"):
+            for rad in (4.0, 30.0):
+                case("radius", [rad, w], [x, y, q], lambda: ne.RadiusNeighborsClassifier(rad, weights=w).fit(x, y).predict(q))
+                if rad == 30.0:
+                    case("radius_reg", [rad, w], [x, r, q], lambda: ne.RadiusNeighborsRegressor(rad, weights=w).fit(x, r).predict(q))
+        c = rng.integers(0, 4, (n, d))
+        case("catnb", [1.0], [c, y, c[:5]], lambda: near(nb.CategoricalNB(), c, y, c[:5]))
+        # scores
+        a, b = np.abs(r) + 0.1, np.abs(r + rng.normal(0, 1, n)) + 0.1
+        case("rmsle", [], [a, b], lambda: M.root_mean_squared_log_error(a, b))
+        for p in (-1.0, 0.0, 1.0, 1.5, 2.0, 3.0, 0.5):
+            case("tweedie_dev", [p], [a, b], lambda: M.mean_tweedie_deviance(a, b, power=p))
+            case("d2_tweedie", [p], [a, b], lambda: M.d2_tweedie_score(a, b, power=p))
+        for al in (0.1, 0.5, 0.9):
+            case("d2_pinball", [al], [a, b], lambda: M.d2_pinball_score(a, b, alpha=al))
+        if k > 2:
+            pr = rng.dirichlet(np.ones(k), n)
+            for top in (1, 2):
+                case("topk", [top], [y, pr], lambda: M.top_k_accuracy_score(y, pr, k=top))
+        gain, sc = rng.integers(0, 4, (5, d)).astype(float), np.round(rng.normal(0, 1, (5, d)), 1)
+        for top in (2, 100):
+            case("dcg", [top], [gain, sc], lambda: M.dcg_score(gain, sc, k=top))
+            case("ndcg", [top], [gain, sc], lambda: M.ndcg_score(gain, sc, k=top))
+        hot = rng.integers(0, 2, (6, d))
+        sc = np.round(rng.normal(0, 1, (6, d)), 1)
+        case("label_ranking", [], [hot, sc], lambda: (M.coverage_error(hot, sc), M.label_ranking_average_precision_score(hot, sc), M.label_ranking_loss(hot, sc)))
+        w = np.r_[0, 1, rng.integers(0, 2, n - 2)]
+        g = np.where(rng.random(n) < 0.7, w, 1 - w)
+        case("odds", [], [w, g], lambda: M.class_likelihood_ratios(w, g))
+        case("pairs", [], [y, g], lambda: M.pair_confusion_matrix(y, g))
+        pr = np.round(rng.random(n), 2)
+        for bins in (3, 5):
+            case("calibration", [bins], [w, pr], lambda: calibration.calibration_curve(w, pr, n_bins=bins))
+        pv = np.round(rng.random(12) ** 4, 4)
+        for al in (0.05, 0.3):
+            f = lambda ps: (lambda X, y: ps)
+            for op, cls in (("fpr", fs.SelectFpr), ("fwe", fs.SelectFwe), ("fdr", fs.SelectFdr)):
+                case(op, [al], [pv], lambda: cls(lambda X, y: (1 - pv, pv), alpha=al).fit(np.zeros((3, 12)), [0, 1, 1]).get_support(indices=True))
+
+
+def facing(e):
+    return e * np.sign(e[np.argmax(np.abs(e), axis=0), np.arange(e.shape[1])])
+
+
+for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words, more):
     part()
 print("\n".join(OUT))
