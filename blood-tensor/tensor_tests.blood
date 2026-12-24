@@ -1,0 +1,164 @@
+namespace tensor
+
+fn random(mut rng: std.rand.Rng, shape: [u64], lo: f64, hi: f64) -> nd.Array fails { nd.Error } {
+    let n = nd.count(shape)?
+    nd.from_vec([rng.range_f64(lo, hi) for _ in 0..n], shape)?
+}
+
+/// Runs case `which` on `x` and `y`, ending in a scalar that weights elements unequally.
+fn run_case(mut t: Tape, which: u64, x: Var, y: Var) -> Var
+    needs { blas.Blas } fails { Error, nd.Error, blas.Error }
+{
+    let out = match which {
+        0 => t.add(x, y)?,
+        1 => t.sub(x, y)?,
+        2 => t.mul(x, y)?,
+        3 => t.div(x, y)?,
+        4 => t.matmul(x, y)?,
+        5 => t.relu(x)?,
+        6 => t.tanh(x)?,
+        7 => t.exp(x)?,
+        8 => t.log(y)?,
+        9 => { let m = t.mean(x)?; t.mul(m, y)? }
+        10 => { let s = t.mul(x, x)?; t.scale(s, 3.0)? }
+        _ => return t.cross_entropy(x, [2, 0])?,
+    }
+    let curved = t.mul(out, out)?
+    let w = t.leaf(nd.arange(t.value(out).size()).reshape(t.value(out).shape())?)
+    let weighted = t.mul(curved, w)?
+    t.sum(weighted)?
+}
+
+fn loss_at(which: u64, x: nd.Array, y: nd.Array) -> f64
+    needs { blas.Blas } fails { Error, nd.Error, blas.Error }
+{
+    let t = Tape.new()
+    let a = t.leaf(x.clone())
+    let b = t.leaf(y.clone())
+    let l = run_case(mut t, which, a, b)?
+    t.value(l).sum()
+}
+
+fn check_slope(which: u64, x: nd.Array, y: nd.Array, on_x: bool, got: Option<nd.Array>)
+    needs { blas.Blas } fails { Error, nd.Error, blas.Error }
+{
+    let base = if on_x { x.clone() } else { y.clone() }
+    let h = 1e-5
+    for i in 0..base.size() {
+        let up = base.values().to_vec()
+        let down = base.values().to_vec()
+        up[i] = up[i] + h
+        down[i] = down[i] - h
+        let hi = nd.from_vec(move up, base.shape())?
+        let lo = nd.from_vec(move down, base.shape())?
+        let rise = if on_x { loss_at(which, hi, y)? - loss_at(which, lo, y)? } else { loss_at(which, x, hi)? - loss_at(which, x, lo)? }
+        let want = rise / (2.0 * h)
+        let have = if got is .Some(g) { g.values()[i] } else { 0.0 }
+        assert (have - want).abs() <= 1e-5 * (1.0 + want.abs())
+    }
+}
+
+test "gradients match finite differences for every operation" (seed: u64) {
+    provide { blas.Ref } {
+        let rng = std.rand.seeded(seed)
+        for which in 0u64..12 {
+            let x = random(mut rng, [2, 3], -2.0, 2.0)?
+            // Case 4 multiplies matrices; the rest broadcast a stretched and a missing axis.
+            let shapes: Vec<Vec<u64>> = if which == 4 { [[3, 2]] } else { [[2, 1], [3], [1, 3], [2, 3], []] }
+            for s in shapes {
+                let y = random(mut rng, s, 0.5, 2.0)?
+                let t = Tape.new()
+                let a = t.leaf(x.clone())
+                let b = t.leaf(y.clone())
+                let l = run_case(mut t, which, a, b)?
+                let g = t.backward(l)?
+                check_slope(which, x, y, true, g.get(a))?
+                check_slope(which, x, y, false, g.get(b))?
+            }
+        }
+    }
+}
+
+test "a value used twice adds up its gradients" {
+    provide { blas.Ref } {
+        let t = Tape.new()
+        let x = t.leaf(nd.full([], 3.0)?)
+        let unused = t.leaf(nd.full([], 1.0)?)
+        let sq = t.mul(x, x)?
+        let y = t.add(sq, x)?
+        let g = t.backward(y)?
+        assert g.get(x) == .Some(nd.full([], 7.0)?)
+        assert g.get(unused) == .None
+        let wide = t.leaf(nd.zeros([2])?)
+        assert (try { let _ = t.backward(wide)?; 0u64 } catch { Error.NotScalar { size } => size, _ => ? }) == 2
+    }
+}
+
+test "cross entropy survives huge logits" {
+    let t = Tape.new()
+    let x = t.leaf(nd.from_vec([1000.0, 0.0, 0.0, 1000.0], [2, 2])?)
+    let l = t.cross_entropy(x, [0, 0])?
+    assert t.value(l).get([])? == 500.0
+}
+
+test "first Adam step moves by the learning rate" {
+    provide { blas.Ref } {
+        let params = [nd.from_vec([1.0, 1.0], [2])?]
+        let opt = Adam.new(params, 0.1)?
+        let t = Tape.new()
+        let p = t.leaf(params[0].clone())
+        let w = t.leaf(nd.from_vec([5.0, -0.01], [2])?)
+        let m = t.mul(p, w)?
+        let l = t.sum(m)?
+        opt.step(mut params, [p], t.backward(l)?)?
+        let v = params[0].values()
+        assert (v[0] - 0.9).abs() < 1e-6 && (v[1] - 1.1).abs() < 1e-6
+    }
+}
+
+test "a small network learns xor" {
+    provide { blas.Ref } {
+        let x = nd.from_vec([0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], [4, 2])?
+        let labels: Vec<u64> = [0, 1, 1, 0]
+        let rng = std.rand.seeded(1)
+        let params = [
+            random(mut rng, [2, 8], -1.0, 1.0)?,
+            nd.zeros([8])?,
+            random(mut rng, [8, 2], -1.0, 1.0)?,
+            nd.zeros([2])?,
+        ]
+        let opt = Adam.new(params, 0.05)?
+        let last: f64 = 0.0
+        for _ in 0u64..300 {
+            let t = Tape.new()
+            let vars: Vec<Var> = []
+            for p in params { vars.push(t.leaf(p.clone())) }
+            let input = t.leaf(x.clone())
+            let a = t.matmul(input, vars[0])?
+            let b = t.add(a, vars[1])?
+            let hidden = t.tanh(b)?
+            let c = t.matmul(hidden, vars[2])?
+            let logits = t.add(c, vars[3])?
+            let loss = t.cross_entropy(logits, labels)?
+            last = t.value(loss).get([])?
+            let g = t.backward(loss)?
+            opt.step(mut params, vars, g)?
+        }
+        assert last < 0.01
+    }
+}
+
+test "gradient descent finds the minimum of a square" {
+    provide { blas.Ref } {
+        let params = [nd.full([], 0.0)?]
+        for _ in 0u64..100 {
+            let t = Tape.new()
+            let p = t.leaf(params[0].clone())
+            let target = t.leaf(nd.full([], 4.0)?)
+            let d = t.sub(p, target)?
+            let l = t.mul(d, d)?
+            sgd_step(mut params, [p], t.backward(l)?, 0.1)?
+        }
+        assert (params[0].get([])? - 4.0).abs() < 1e-6
+    }
+}

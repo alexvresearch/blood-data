@@ -6,6 +6,9 @@ Early days: Blood is pre-alpha, and so is this.
 | Folder | Package | What it does |
 |---|---|---|
 | `blood-array` | `nd` | N-dimensional `f64` arrays: zero-copy views, broadcasting, reductions, matmul |
+| `blood-frame` | `df` | Typed tables: CSV, filter, sort, group-by, inner join |
+| `blood-learn` | `learn` | Linear, ridge and logistic regression, PCA, nearest neighbours, scaling, metrics |
+| `blood-tensor` | `tensor` | Automatic gradients, cross-entropy, SGD and Adam |
 
 ```sh
 blood check
@@ -13,11 +16,19 @@ blood test
 ```
 
 ```blood
-provide { blas.Ref } {
-    let m = nd.arange(12).reshape([3, 4])?
-    let gram = m.view().transpose().matmul(m.view())?
-    let centered = m.sub(m.mean_axis(0)?)?
-}
+let f = df.read_csv(text)?
+let x = f.to_array(["size", "rooms"])?
+let y = f.numbers("price")?
+let model = learn.fit_linear(x, y)?
+let guesses = model.predict(x)?
 ```
 
 Blood has no operator overloading for library types, so it is `a.add(b)`, not `a + b`.
+
+## Limits
+
+- `f64` on the CPU only. There is no GPU support.
+- Matmul uses whichever `blas.Blas` you provide; `blas.Ref` is a plain reference version.
+- Missing numbers are NaN, so an integer column with gaps becomes `f64`.
+- Joins are inner joins on one column. There are no tree models, and `linalg` is not public.
+- Nothing has been benchmarked or tuned yet.

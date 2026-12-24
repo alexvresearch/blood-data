@@ -1,0 +1,57 @@
+/// Optimizers. Pass parameters and their tape variables in the same order every step.
+namespace tensor
+
+/// Plain gradient descent: `p -= rate * grad`. Parameters the loss ignores stay put.
+pub fn sgd_step(mut params: [nd.Array], vars: [Var], grads: Grads, rate: f64) fails { Error, nd.Error } {
+    if params.len() != vars.len() { fail Error.BadParameters }
+    for i in 0..vars.len() {
+        if grads.get(vars[i]) is .Some(g) { params[i] = params[i].sub(g.scale(rate)?)? }
+    }
+}
+
+/// Adam with bias correction.
+pub struct Adam {
+    pub rate: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub epsilon: f64,
+    priv steps: u64,
+    priv first: Vec<nd.Array>,
+    priv second: Vec<nd.Array>,
+}
+
+pub fn Adam.new(params: [nd.Array], rate: f64 = 0.001) -> Adam fails { nd.Error } {
+    let first: Vec<nd.Array> = []
+    let second: Vec<nd.Array> = []
+    for p in params {
+        first.push(nd.zeros(p.shape())?)
+        second.push(nd.zeros(p.shape())?)
+    }
+    Adam { rate, beta1: 0.9, beta2: 0.999, epsilon: 1e-8, steps: 0, first: move first, second: move second }
+}
+
+pub fn Adam.step(mut o: Adam, mut params: [nd.Array], vars: [Var], grads: Grads) fails { Error, nd.Error } {
+    if params.len() != vars.len() || params.len() != o.first.len() { fail Error.BadParameters }
+    for i in 0..params.len() {
+        if params[i].shape() != o.first[i].shape() { fail Error.BadParameters }
+    }
+    o.steps = o.steps + 1
+    let b1 = o.beta1
+    let b2 = o.beta2
+    let fix1: f64 = 1.0
+    let fix2: f64 = 1.0
+    for _ in 0..o.steps { fix1 = fix1 * b1; fix2 = fix2 * b2 }
+    fix1 = 1.0 - fix1
+    fix2 = 1.0 - fix2
+    let eps = o.epsilon
+    let rate = o.rate
+    for i in 0..vars.len() {
+        let .Some(g) = grads.get(vars[i]) else { continue }
+        o.first[i] = o.first[i].view().zip(g.view()) { m, x => b1 * m + (1.0 - b1) * x }?
+        o.second[i] = o.second[i].view().zip(g.view()) { s, x => b2 * s + (1.0 - b2) * x * x }?
+        let move_by = o.first[i].view().zip(o.second[i].view()) { m, s =>
+            rate * (m / fix1) / ((s / fix2).sqrt() + eps)
+        }?
+        params[i] = params[i].sub(move_by)?
+    }
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["blood-array", "blood-frame", "blood-learn"],
+    members: ["blood-array", "blood-frame", "blood-learn", "blood-tensor"],
     toolchain: "0.0.21",
 }
