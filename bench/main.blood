@@ -11,7 +11,7 @@ struct Data {
     labels: Vec<bool>,
     queries: nd.Array<f64>,
     known: nd.Array<f64>,
-    classes: Vec<u64>,
+    classes: Vec<i64>,
     table: df.Frame,
     lookup: df.Frame,
     csv_text: std.bytes.Bytes,
@@ -19,6 +19,7 @@ struct Data {
     batch: nd.Array<f64>,
 }
 
+fn classes(labels: [bool]) -> Vec<i64> { [if l { 1 } else { 0 } for l in labels] }
 fn noise(mut rng: std.rand.Rng, shape: [u64]) -> nd.Array<f64> fails { nd.Error } {
     let n = nd.count(shape)?
     nd.from_vec<f64>([rng.range_f64(-1.0, 1.0) for _ in 0..n], shape)?
@@ -52,7 +53,7 @@ fn setup() -> Data fails { nd.Error, df.Error } {
         labels: move labels,
         queries: noise(mut rng, [200, 10])?,
         known: noise(mut rng, [10_000, 10])?,
-        classes: [i % 3 for i in 0u64..10_000],
+        classes: [i % 3 for i in 0i64..10_000],
         csv_text: small.to_csv(),
         table: move table,
         lookup: move lookup,
@@ -106,10 +107,10 @@ fn run(which: u64, d: Data) -> f64
         12 => d.table.sort_by("v")?.numbers("v")?[12],
         13 => d.table.merge(d.lookup, ["k"])?.numbers("w")?[12],
         14 => d.table.where_num("v") { x => x > 0.5 }?.rows().to_f64(),
-        15 => learn.fit_linear(d.wide, d.target)?.coef[0],
-        16 => learn.fit_logistic(d.wide, d.labels)?.coef[0],
-        17 => learn.fit_pca(d.wide, 3)?.variances[0],
-        18 => learn.fit_knn(d.known, d.classes, 5)?.predict(d.queries)?[3].to_f64(),
+        15 => learn.LinearRegression {}.fit(d.wide, d.target)?.coef[0],
+        16 => learn.LogisticRegression {}.fit(d.wide, classes(d.labels))?.linear.coef[0][0],
+        17 => learn.PCA { n_components: 3 }.fit(d.wide)?.explained_variance[0],
+        18 => learn.KNeighborsClassifier {}.fit(d.known, d.classes)?.predict(d.queries)?[3].to_f64(),
         _ => {
             let t = tensor.Tape.new()
             let x = t.leaf(d.batch.clone())

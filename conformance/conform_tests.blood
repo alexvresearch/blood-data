@@ -47,3 +47,26 @@ test "wrong tables are noticed" {
     assert check_table("dt_year\t\tx:f:1.0\t\t!\t0.0")? == Verdict.Same
     assert check_table("nothing\t\tx:f:1.0\t\t!\t0.0")? == Verdict.Unknown
 }
+
+test "every recorded scikit-learn result is reproduced" {
+    provide { std.sys.Host } {
+        let same: u64 = 0
+        for line in std.text.split(std.sys.Fs.read_text("conformance/sklearn_cases.txt")?, "\n") {
+            if line.is_empty() { continue }
+            if check_model(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
+            same = same + 1
+        }
+        assert same == 6633
+    }
+}
+
+test "wrong models are noticed" {
+    let ask = "mse\t\t2x1:1.0 2.0;2x1:1.0 4.0\t"
+    assert check_model("${ask}2.0\t1e-09")? == Verdict.Same
+    assert check_model("${ask}2.0001\t1e-09")? == Verdict.Different
+    assert check_model("${ask}2.0 2.0\t1e-09")? == Verdict.Different
+    assert check_model("${ask}nan\t1e-09")? == Verdict.Different
+    assert check_model("${ask}!\t1e-09")? == Verdict.Different
+    assert check_model("mse\t\t2x1:1.0 2.0;1x1:1.0\t!\t1e-09")? == Verdict.Same
+    assert check_model("nothing\t\t1x1:1.0;1x1:1.0\t!\t1e-09")? == Verdict.Unknown
+}

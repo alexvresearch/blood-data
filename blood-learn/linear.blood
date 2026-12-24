@@ -1,155 +1,511 @@
-/// Linear, ridge and logistic regression.
+/// Linear models for numbers and for classes. Options and names follow scikit-learn.
 namespace learn
 
+/// A fitted model `x * coef + intercept`.
 @derive(std.Eq, std.Show)
-pub struct Linear { pub coef: Vec<f64>, pub intercept: f64 }
-
-/// Ordinary least squares with an intercept.
-pub fn fit_linear(x: nd.Array<f64>, y: [f64]) -> Linear fails { Error } { fit_ridge(x, y, 0.0)? }
-
-/// Least squares plus `alpha * sum(coef^2)`; the intercept is not penalized.
-pub fn fit_ridge(x: nd.Array<f64>, y: [f64], alpha: f64) -> Linear fails { Error } {
-    let (rows, cols) = table(x)?
-    if y.len() != rows { fail Error.BadLength { expected: rows, actual: y.len() } }
-    all_finite(y)?
-    if !(alpha >= 0.0) || alpha == std.f64.INFINITY { fail Error.BadOption { name: "alpha" } }
-    let v = x.values()
-    // Centering both sides solves for the intercept separately.
-    let means = column_means(v, rows, cols)
-    let y_mean: f64 = 0.0
-    for t in y { y_mean = y_mean + t / rows.to_f64() }
-    let extra = if alpha > 0.0 { cols } else { 0 }
-    let a: Vec<f64> = Vec.with_capacity<f64>((rows + extra) * cols)
-    let b: Vec<f64> = Vec.with_capacity<f64>(rows + extra)
-    for i in 0..rows {
-        for j in 0..cols { a.push(v[i * cols + j] - means[j]) }
-        b.push(y[i] - y_mean)
-    }
-    for i in 0..extra {
-        for j in 0..cols { a.push(if i == j { alpha.sqrt() } else { 0.0 }) }
-        b.push(0.0)
-    }
-    let coef = least_squares(move a, move b, rows + extra, cols, column_sizes(v, rows, cols))?
-    let intercept = y_mean
-    for j in 0..cols { intercept = intercept - coef[j] * means[j] }
-    Linear { coef: move coef, intercept }
-}
-
-priv fn column_means(v: [f64], rows: u64, cols: u64) -> Vec<f64> {
-    let out: Vec<f64> = [0.0 for _ in 0..cols]
-    for i in 0..rows { for j in 0..cols { out[j] = out[j] + v[i * cols + j] } }
-    [s / rows.to_f64() for s in out]
-}
+pub struct LinearModel { pub coef: Vec<f64>, pub intercept: f64 }
+pub fn LinearModel.predict(m: LinearModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } { scores(x, m.coef, m.intercept)? }
 
 priv fn scores(x: nd.Array<f64>, coef: [f64], intercept: f64) -> Vec<f64> fails { Error } {
-    let (rows, cols) = table(x)?
-    if cols != coef.len() { fail Error.BadLength { expected: coef.len(), actual: cols } }
+    let (rows, cols) = table_like(x, coef.len())?
     let v = x.values()
-    let out: Vec<f64> = Vec.with_capacity<f64>(rows)
-    for i in 0..rows {
-        let acc = intercept
-        for j in 0..cols { acc = acc + v[i * cols + j] * coef[j] }
-        out.push(acc)
+    [dot(v[i * cols..i * cols + cols], coef) + intercept for i in 0..rows]
+}
+priv fn column_means(v: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0 for _ in 0..cols]
+    for i in 0..rows { let row = v[i * cols..i * cols + cols]; for j in 0..cols { out[j] += row[j] } }
+    [s / rows.to_f64() for s in out]
+}
+/// `x` and `y` moved to mean 0, if an intercept is wanted, and what was taken off.
+priv struct Centred { a: Vec<f64>, b: Vec<f64>, means: Vec<f64>, y_mean: f64, rows: u64, cols: u64 }
+priv fn centre(x: nd.Array<f64>, y: [f64], fit_intercept: bool) -> Centred fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let v = x.values()
+    let means: Vec<f64> = if fit_intercept { column_means(v, rows, cols) } else { [0.0 for _ in 0..cols] }
+    let y_mean = if fit_intercept { mean_of(y) } else { 0.0 }
+    Centred { a: [v[i] - means[i % cols] for i in 0..v.len()], b: [t - y_mean for t in y], means: move means, y_mean, rows, cols }
+}
+priv fn finish(c: Centred, move coef: Vec<f64>) -> LinearModel { let intercept = c.y_mean - dot(c.means, coef); LinearModel { coef: move coef, intercept } }
+
+/// Ordinary least squares. When the columns are dependent it gives the smallest coefficients
+/// that fit, as scikit-learn does.
+@derive(Copy)
+pub struct LinearRegression { pub fit_intercept: bool = true }
+pub fn LinearRegression.fit(o: LinearRegression, x: nd.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    let c = centre(x, y, o.fit_intercept)?
+    let quick: Option<Vec<f64>> = try { Option.Some(least_squares(c.a.clone(), c.b.clone(), c.rows, c.cols, column_sizes(x.values(), c.rows, c.cols))?) } catch { _ => Option.None }
+    if quick is .Some(w) { return finish(c, w.clone()) }
+    let w = try { nd.lstsq(nd.from_vec<f64>(c.a.clone(), [c.rows, c.cols])?, nd.from_vec<f64>(c.b.clone(), [c.rows])?)?.x.values().to_vec() } catch { _ => fail Error.NotConverged }
+    finish(c, move w)
+}
+
+/// Least squares plus `alpha * sum(coef^2)`; the intercept is not penalised.
+@derive(Copy)
+pub struct Ridge { pub alpha: f64 = 1.0, pub fit_intercept: bool = true }
+pub fn Ridge.fit(o: Ridge, x: nd.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    need(o.alpha >= 0.0 && o.alpha < std.f64.INFINITY, "alpha")?
+    if o.alpha == 0.0 { return LinearRegression { fit_intercept: o.fit_intercept }.fit(x, y)? }
+    let c = centre(x, y, o.fit_intercept)?
+    // Rows holding sqrt(alpha) on the diagonal add the penalty without squaring the matrix.
+    let a = c.a.clone()
+    let b = c.b.clone()
+    for i in 0..c.cols { for j in 0..c.cols { a.push(if i == j { o.alpha.sqrt() } else { 0.0 }) }; b.push(0.0) }
+    let sizes = column_sizes(a, c.rows + c.cols, c.cols)
+    let w = least_squares(move a, move b, c.rows + c.cols, c.cols, sizes)?
+    finish(c, move w)
+}
+
+/// Ridge with the `alpha` that best predicts each row from the others.
+pub struct RidgeCV { pub alphas: Vec<f64> = [0.1, 1.0, 10.0], pub fit_intercept: bool = true }
+/// Gives the model and the chosen `alpha`.
+pub fn RidgeCV.fit(o: RidgeCV, x: nd.Array<f64>, y: [f64]) -> (LinearModel, f64) fails { Error } {
+    let c = centre(x, y, o.fit_intercept)?
+    let n = c.cols
+    let best: Option<(f64, f64)> = .None
+    for alpha in o.alphas {
+        need(alpha > 0.0, "alphas")?
+        let l = cholesky(gram(c, alpha), n)?
+        let w = backward(l, n, forward(l, n, pull(c)))
+        let miss: f64 = 0.0
+        for i in 0..c.rows {
+            let row = c.a[i * n..i * n + n]
+            let z = forward(l, n, row.to_vec())
+            // How much a row's own answer pulls its prediction.
+            let own = dot(z, z) + (if o.fit_intercept { 1.0 / c.rows.to_f64() } else { 0.0 })
+            let e = (c.b[i] - dot(row, w)) / (1.0 - own)
+            miss += e * e
+        }
+        let better = if best is .Some(b) { miss < b.0 } else { true }
+        if better { best = .Some((miss, alpha)) }
     }
+    let .Some(b) = best else { fail Error.BadOption { name: "alphas" } }
+    (Ridge { alpha: b.1, fit_intercept: o.fit_intercept }.fit(x, y)?, b.1)
+}
+/// `a^T a + extra * I`
+priv fn gram(c: Centred, extra: f64) -> Vec<f64> {
+    let n = c.cols
+    let g: Vec<f64> = [if i / n == i % n { extra } else { 0.0 } for i in 0..n * n]
+    for i in 0..c.rows {
+        let row = c.a[i * n..i * n + n]
+        for j in 0..n { let line = g.slice_mut(j * n, j * n + n); let k = row[j]; for m in 0..n { line[m] = line[m] + k * row[m] } }
+    }
+    move g
+}
+/// `a^T b`
+priv fn pull(c: Centred) -> Vec<f64> {
+    let out: Vec<f64> = [0.0 for _ in 0..c.cols]
+    for i in 0..c.rows { for j in 0..c.cols { out[j] += c.a[i * c.cols + j] * c.b[i] } }
     move out
 }
 
-pub fn Linear.predict(m: Linear, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
-    scores(x, m.coef, m.intercept)?
+/// Least squares with a penalty that sets coefficients to exactly 0:
+/// `|y - x w|^2 / (2 n) + alpha * l1_ratio * |w|_1 + alpha * (1 - l1_ratio) / 2 * |w|^2`.
+@derive(Copy)
+pub struct ElasticNet { pub alpha: f64 = 1.0, pub l1_ratio: f64 = 0.5, pub fit_intercept: bool = true, pub max_iter: u64 = 1000, pub tol: f64 = 0.0001 }
+pub fn ElasticNet.fit(o: ElasticNet, x: nd.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    need(o.alpha >= 0.0 && o.alpha < std.f64.INFINITY, "alpha")?
+    need(o.l1_ratio >= 0.0 && o.l1_ratio <= 1.0, "l1_ratio")?
+    let c = centre(x, y, o.fit_intercept)?
+    let w = descend(c, o, [0.0 for _ in 0..c.cols])
+    finish(c, move w)
 }
-
-@derive(std.Eq, std.Show)
-pub struct Logistic { pub coef: Vec<f64>, pub intercept: f64 }
-
-priv fn sigmoid(z: f64) -> f64 {
-    if z >= 0.0 { 1.0 / (1.0 + (-z).exp()) } else { let e = z.exp(); e / (1.0 + e) }
+/// `ElasticNet` with only the first penalty.
+@derive(Copy)
+pub struct Lasso { pub alpha: f64 = 1.0, pub fit_intercept: bool = true, pub max_iter: u64 = 1000, pub tol: f64 = 0.0001 }
+pub fn Lasso.fit(o: Lasso, x: nd.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    ElasticNet { alpha: o.alpha, l1_ratio: 1.0, fit_intercept: o.fit_intercept, max_iter: o.max_iter, tol: o.tol }.fit(x, y)?
 }
-
-/// `log(1 + e^z)` without overflow.
-priv fn softplus(z: f64) -> f64 {
-    if z > 0.0 { z + (1.0 + (-z).exp()).ln() } else { (1.0 + z.exp()).ln() }
-}
-
-priv fn logistic_loss(v: [f64], y: [bool], w: [f64], cols: u64, l2: f64) -> f64 {
-    let loss: f64 = 0.0
-    for j in 0..cols { loss = loss + 0.5 * l2 * w[j] * w[j] }
-    for i in 0..y.len() {
-        let z = w[cols]
-        for j in 0..cols { z = z + v[i * cols + j] * w[j] }
-        loss = loss + softplus(if y[i] { -z } else { z })
+/// Coordinate descent: improves one coefficient at a time until the duality gap is small.
+priv fn descend(c: Centred, o: ElasticNet, move w: Vec<f64>) -> Vec<f64> {
+    let n = c.cols
+    let l1 = o.alpha * o.l1_ratio * c.rows.to_f64()
+    let l2 = o.alpha * (1.0 - o.l1_ratio) * c.rows.to_f64()
+    // Column by column, so that each step walks through memory in order.
+    let t: Vec<f64> = [c.a[(i % c.rows) * n + i / c.rows] for i in 0..c.rows * n]
+    let size: Vec<f64> = [dot(t[j * c.rows..(j + 1) * c.rows], t[j * c.rows..(j + 1) * c.rows]) for j in 0..n]
+    let rest = c.b.clone()
+    for j in 0..n { if w[j] != 0.0 { for i in 0..c.rows { rest[i] -= w[j] * t[j * c.rows + i] } } }
+    let goal = o.tol * dot(c.b, c.b)
+    for turn in 0..o.max_iter {
+        let most: f64 = 0.0
+        let step: f64 = 0.0
+        for j in 0..n {
+            if size[j] == 0.0 { continue }
+            let col = t[j * c.rows..(j + 1) * c.rows]
+            let old = w[j]
+            let push = dot(col, rest) + old * size[j]
+            let new = (if push > l1 { push - l1 } else if push < -l1 { push + l1 } else { 0.0 }) / (size[j] + l2)
+            if new != old { let d = new - old; for i in 0..c.rows { rest[i] -= d * col[i] } }
+            w[j] = new
+            step = std.f64.max(step, (new - old).abs())
+            most = std.f64.max(most, new.abs())
+        }
+        if most == 0.0 || step / most < o.tol || turn + 1 == o.max_iter { if gap(c, t, rest, w, l1, l2) <= goal { break } }
     }
-    loss
+    move w
+}
+/// How far the objective can still be from its lowest value.
+priv fn gap(c: Centred, t: [f64], rest: [f64], w: [f64], l1: f64, l2: f64) -> f64 {
+    let top: f64 = 0.0
+    let size: f64 = 0.0
+    for j in 0..w.len() { top = std.f64.max(top, (dot(t[j * c.rows..(j + 1) * c.rows], rest) - l2 * w[j]).abs()); size += w[j].abs() }
+    let rr = dot(rest, rest)
+    let k = if top > l1 { l1 / top } else { 1.0 }
+    let half = if top > l1 { 0.5 * rr * (1.0 + k * k) } else { rr }
+    half + l1 * size - k * dot(rest, c.b) + 0.5 * l2 * (1.0 + k * k) * dot(w, w)
+}
+/// The `alpha` among `alphas` with the lowest squared error over `cv` unshuffled folds.
+pub struct LassoCV { pub alphas: Vec<f64>, pub cv: u64 = 5, pub l1_ratio: f64 = 1.0, pub fit_intercept: bool = true, pub max_iter: u64 = 1000, pub tol: f64 = 0.0001 }
+pub fn LassoCV.fit(o: LassoCV, x: nd.Array<f64>, y: [f64]) -> (LinearModel, f64) fails { Error } {
+    let (rows, _) = table(x)?
+    let folds = KFold { n_splits: o.cv }.split(rows)?
+    let best: Option<(f64, f64)> = .None
+    // From the strongest penalty down, so that ties prefer the simpler model.
+    let alphas = sorted(o.alphas)
+    alphas.reverse()
+    for alpha in alphas {
+        let one = ElasticNet { alpha, l1_ratio: o.l1_ratio, fit_intercept: o.fit_intercept, max_iter: o.max_iter, tol: o.tol }
+        let miss: f64 = 0.0
+        for f in folds { miss += mean_squared_error(take(y, f.held), one.fit(take_rows(x, f.train)?, take(y, f.train))?.predict(take_rows(x, f.held)?)?)? }
+        let better = if best is .Some(b) { miss < b.0 } else { true }
+        if better { best = .Some((miss, alpha)) }
+    }
+    let .Some(b) = best else { fail Error.BadOption { name: "alphas" } }
+    (ElasticNet { alpha: b.1, l1_ratio: o.l1_ratio, fit_intercept: o.fit_intercept, max_iter: o.max_iter, tol: o.tol }.fit(x, y)?, b.1)
 }
 
-/// Two-class logistic regression minimizing `log loss + l2/2 * sum(coef^2)` by Newton's method.
-/// `l2` must be positive: without it, separable classes have no finite solution.
-pub fn fit_logistic(x: nd.Array<f64>, y: [bool], l2: f64 = 1.0) -> Logistic fails { Error } {
-    let (rows, cols) = table(x)?
-    if y.len() != rows { fail Error.BadLength { expected: rows, actual: y.len() } }
-    if !(l2 > 0.0) || l2 == std.f64.INFINITY { fail Error.BadOption { name: "l2" } }
-    let positives: u64 = 0
-    for t in y { if t { positives = positives + 1 } }
-    if positives == 0 || positives == rows { fail Error.BadOption { name: "y needs both classes" } }
-    let v = x.values()
-    let n = cols + 1
+/// Ridge that works out its own penalty and the noise from the data.
+@derive(Copy)
+pub struct BayesianRidge { pub max_iter: u64 = 300, pub tol: f64 = 0.001, pub fit_intercept: bool = true }
+pub fn BayesianRidge.fit(o: BayesianRidge, x: nd.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    let c = centre(x, y, o.fit_intercept)?
+    let n = c.cols
+    let rows = c.rows.to_f64()
+    let (values, vectors) = symmetric_eigen(gram(c, 0.0), n)?
+    let q: Vec<f64> = pull(c)
+    let along: Vec<f64> = [dot(vectors[k * n..k * n + n], q) for k in 0..n]
+    let noise = 1.0 / (dot(c.b, c.b) / rows + 2.220446049250313e-16)
+    let ridge: f64 = 1.0
     let w: Vec<f64> = [0.0 for _ in 0..n]
-    let loss = logistic_loss(v, y, w, cols, l2)
-    for _ in 0u64..100 {
-        let grad: Vec<f64> = [if j < cols { l2 * w[j] } else { 0.0 } for j in 0..n]
-        let hess: Vec<f64> = [if k / n == k % n && k % n < cols { l2 } else { 0.0 } for k in 0..n * n]
+    for turn in 0..o.max_iter + 1 {
+        let old = w.clone()
+        w = [0.0 for _ in 0..n]
+        for k in 0..n { let t = along[k] / (std.f64.max(values[k], 0.0) + ridge / noise); for j in 0..n { w[j] += t * vectors[k * n + j] } }
+        let change: f64 = 0.0
+        for j in 0..n { change += (w[j] - old[j]).abs() }
+        if turn == o.max_iter || (turn > 0 && change < o.tol) { break }
+        let used: f64 = 0.0
+        for e in values { let e = std.f64.max(e, 0.0); used += noise * e / (ridge + noise * e) }
+        let miss: f64 = 0.0
+        for i in 0..c.rows { let e = c.b[i] - dot(c.a[i * n..i * n + n], w); miss += e * e }
+        ridge = (used + 2e-6) / (dot(w, w) + 2e-6)
+        noise = (rows - used + 2e-6) / (miss + 2e-6)
+    }
+    finish(c, move w)
+}
+
+/// Least squares that lets rows further than `epsilon` deviations off pull less.
+@derive(Copy)
+pub struct HuberRegressor { pub epsilon: f64 = 1.35, pub alpha: f64 = 0.0001, pub fit_intercept: bool = true }
+pub fn HuberRegressor.fit(o: HuberRegressor, x: nd.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    need(o.epsilon >= 1.0, "epsilon")?
+    need(o.alpha >= 0.0, "alpha")?
+    let (rows, n) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let v = x.values()
+    // Coefficients, the intercept, and the logarithm of the scale.
+    let w = minimize({ w =>
+        let s = w[n + 1].exp()
+        let g: Vec<f64> = [if j < n { 2.0 * o.alpha * w[j] } else { 0.0 } for j in 0..n + 2]
+        let loss = rows.to_f64() * s + o.alpha * dot(w[0..n], w[0..n])
+        let ds = rows.to_f64()
         for i in 0..rows {
-            let z = w[cols]
-            for j in 0..cols { z = z + v[i * cols + j] * w[j] }
-            let p = sigmoid(z)
-            let miss = p - (if y[i] { 1.0 } else { 0.0 })
-            let bend = p * (1.0 - p)
+            let row = v[i * n..i * n + n]
+            let e = y[i] - dot(row, w[0..n]) - (if o.fit_intercept { w[n] } else { 0.0 })
+            let far = e.abs() > o.epsilon * s
+            loss += if far { 2.0 * o.epsilon * e.abs() - s * o.epsilon * o.epsilon } else { e * e / s }
+            ds -= if far { o.epsilon * o.epsilon } else { e * e / (s * s) }
+            let k = if far { if e > 0.0 { -2.0 * o.epsilon } else { 2.0 * o.epsilon } } else { -2.0 * e / s }
+            for j in 0..n { g[j] += k * row[j] }
+            if o.fit_intercept { g[n] += k }
+        }
+        g[n + 1] = ds * s
+        (loss, g)
+    }, [0.0 for _ in 0..n + 2])
+    let intercept = w[n]
+    w.truncate(n)
+    LinearModel { coef: move w, intercept }
+}
+
+@derive(Copy, std.Eq)
+pub enum Family { Poisson, Gamma }
+/// Regression for counts (`Poisson`) or positive amounts (`Gamma`), whose logarithm is linear.
+@derive(Copy)
+pub struct GeneralizedLinear { pub family: Family = .Poisson, pub alpha: f64 = 1.0, pub fit_intercept: bool = true, pub max_iter: u64 = 100 }
+/// `PoissonRegressor` and `GammaRegressor` in scikit-learn.
+pub fn GeneralizedLinear.fit(o: GeneralizedLinear, x: nd.Array<f64>, y: [f64]) -> LogLinear fails { Error } {
+    need(o.alpha >= 0.0, "alpha")?
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let total: f64 = 0.0
+    for t in y { need(if o.family == .Poisson { t >= 0.0 } else { t > 0.0 }, "y")?; total += t }
+    need(total > 0.0, "y")?
+    let v = x.values()
+    let poisson = o.family == .Poisson
+    let start: Vec<f64> = [if j == cols && o.fit_intercept { mean_of(y).ln() } else { 0.0 } for j in 0..cols + 1]
+    let w = newton(v, rows, cols, 1, o.alpha * rows.to_f64(), o.fit_intercept, move start) { i, z, mut out =>
+        // Slope and bend of the row's loss, by its linear prediction.
+        let m = z[0].exp()
+        let r = y[i] / m
+        out[0] = if poisson { m - y[i] } else { 1.0 - r }
+        out[1] = if poisson { m } else { r }
+        if poisson { m - y[i] * z[0] } else { r + z[0] }
+    }?
+    let intercept = if o.fit_intercept { w[cols] } else { 0.0 }
+    w.truncate(cols)
+    LogLinear { coef: move w, intercept }
+}
+pub struct LogLinear { pub coef: Vec<f64>, pub intercept: f64 }
+pub fn LogLinear.predict(m: LogLinear, x: nd.Array<f64>) -> Vec<f64> fails { Error } { [z.exp() for z in scores(x, m.coef, m.intercept)?] }
+
+/// Newton's method for `sum(loss(row)) + l2 / 2 * |coef|^2` with `k` linear predictions per row.
+/// `loss` takes a row number and its predictions, writes the `k` slopes and then the `k x k`
+/// bends, and gives the loss. Weights are laid out per prediction, with the intercept last.
+priv fn newton(
+    v: [f64], rows: u64, cols: u64, k: u64, l2: f64, intercept: bool, move w: Vec<f64>,
+    loss: (u64, [f64], mut [f64]) -> f64 from {},
+) -> Vec<f64> fails { Error } {
+    let m = cols + 1
+    let n = k * m
+    let z: Vec<f64> = [0.0 for _ in 0..k]
+    let out: Vec<f64> = [0.0 for _ in 0..k + k * k]
+    let value = std.f64.INFINITY
+    for turn in 0u64..200 {
+        let g: Vec<f64> = [if j % m == cols { 0.0 } else { l2 * w[j] } for j in 0..n]
+        let h: Vec<f64> = [if i / n == i % n && i % m != cols { l2 } else { 0.0 } for i in 0..n * n]
+        value = 0.0
+        for j in 0..n { if j % m != cols { value += 0.5 * l2 * w[j] * w[j] } }
+        for i in 0..rows {
             let row = v[i * cols..i * cols + cols]
-            for j in 0..n {
-                let xj = if j < cols { row[j] } else { 1.0 }
-                grad[j] = grad[j] + miss * xj
-                // The matrix is symmetric, so only its lower half is added up here.
-                let pull = bend * xj
-                let line = hess.slice_mut(j * n, j * n + j + 1)
-                for k in 0..std.num.min(j + 1, cols) { line[k] = line[k] + pull * row[k] }
-                if j == cols { line[cols] = line[cols] + pull }
+            for a in 0..k { z[a] = dot(row, w[a * m..a * m + cols]) + w[a * m + cols] }
+            value += loss(i, z, mut out)
+            for a in 0..k {
+                for j in 0..cols { g[a * m + j] += out[a] * row[j] }
+                g[a * m + cols] += out[a]
+                for b in 0..a + 1 {
+                    let t = out[k + a * k + b]
+                    if t == 0.0 { continue }
+                    for j in 0..m {
+                        let q = t * (if j < cols { row[j] } else { 1.0 })
+                        let at = (a * m + j) * n + b * m
+                        // Only the lower half is needed.
+                        let wide = if a == b { std.num.min(j + 1, cols) } else { cols }
+                        let line = h.slice_mut(at, at + m)
+                        for c in 0..wide { line[c] = line[c] + q * row[c] }
+                        if a != b || j == cols { line[cols] = line[cols] + q }
+                    }
+                }
             }
         }
-        for j in 0..n { for k in j + 1..n { hess[j * n + k] = hess[k * n + j] } }
-        let sizes = column_sizes(hess, n, n)
-        let step = least_squares(move hess, grad.clone(), n, n, sizes)?
-        let slope: f64 = 0.0
-        for j in 0..n { slope = slope + grad[j] * step[j] }
-        if slope <= 1e-18 * (1.0 + loss) {
-            let intercept = w[cols]
-            w.truncate(cols)
-            return Logistic { coef: move w, intercept }
-        }
-        // Halve the step until the loss drops enough, so a bad start cannot diverge.
+        for j in 0..n { if j % m == cols && !intercept { g[j] = 0.0; for c in 0..n { h[j * n + c] = 0.0; h[c * n + j] = 0.0 }; h[j * n + j] = 1.0 } }
+        // Raising every intercept alike changes nothing, so forbid it.
+        if k > 1 && intercept { for a in 0..k { for b in 0..a + 1 { h[(a * m + cols) * n + b * m + cols] += 1.0 } } }
+        if !value.is_finite() { fail Error.NotConverged }
+        let step = try { solve_spd(h.clone(), n, g.clone())? } catch { _ => {
+            // Dependent columns without a penalty: a little of one settles it.
+            let most: f64 = 0.0
+            for j in 0..n { most = std.f64.max(most, h[j * n + j]) }
+            for j in 0..n { h[j * n + j] += 1e-10 * std.f64.max(most, 1e-10) }
+            solve_spd(move h, n, g.clone())?
+        } }
+        let slope = dot(g, step)
+        if slope <= 1e-22 * (1.0 + value.abs()) { return move w }
         let scale: f64 = 1.0
         let moved = false
-        for _ in 0u64..60 {
-            let next = [w[j] - scale * step[j] for j in 0..n]
-            let next_loss = logistic_loss(v, y, next, cols, l2)
-            if next_loss <= loss - 1e-4 * scale * slope || (slope <= 1e-12 * (1.0 + loss) && next_loss <= loss + 1e-14 * (1.0 + loss)) {
-                w = move next
-                loss = next_loss
-                moved = true
-                break
+        for _ in 0u64..50 {
+            let next: Vec<f64> = [w[j] - scale * step[j] for j in 0..n]
+            let total: f64 = 0.0
+            for j in 0..n { if j % m != cols { total += 0.5 * l2 * next[j] * next[j] } }
+            for i in 0..rows {
+                let row = v[i * cols..i * cols + cols]
+                for a in 0..k { z[a] = dot(row, next[a * m..a * m + cols]) + next[a * m + cols] }
+                total += loss(i, z, mut out)
             }
-            scale = scale * 0.5
+            if total <= value - 1e-4 * scale * slope || (slope <= 1e-10 * (1.0 + value.abs()) && total <= value + 1e-13 * (1.0 + value.abs())) { w = move next; moved = true; break }
+            scale *= 0.5
         }
-        if !moved { fail Error.NotConverged }
+        if !moved { return move w }
+        if turn > 30 && slope <= 1e-14 * (1.0 + value.abs()) { return move w }
     }
     fail Error.NotConverged
 }
 
-/// Probability that each row is `true`.
-pub fn Logistic.predict_proba(m: Logistic, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
-    let z = scores(x, m.coef, m.intercept)?
-    [sigmoid(t) for t in z]
+/// A fitted linear classifier. With two classes there is one set of coefficients, whose score
+/// is positive for the second class; with more, one set per class.
+pub struct LinearClassifier { pub classes: Vec<i64>, pub coef: Vec<Vec<f64>>, pub intercept: Vec<f64> }
+/// Scores by row: one column for two classes, otherwise one per class.
+pub fn LinearClassifier.decision_function(m: LinearClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.coef[0].len())?
+    let v = x.values()
+    let out: Vec<f64> = []
+    for i in 0..rows { for k in 0..m.coef.len() { out.push(dot(v[i * cols..i * cols + cols], m.coef[k]) + m.intercept[k]) } }
+    grid(move out, rows, m.coef.len())?
+}
+pub fn LinearClassifier.predict(m: LinearClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+    let d = m.decision_function(x)?
+    if m.coef.len() > 1 { return pick(m.classes, d) }
+    [if s > 0.0 { m.classes[1] } else { m.classes[0] } for s in d.values()]
+}
+priv fn two_or_more(y: [i64], rows: u64) -> (Vec<i64>, Vec<u64>) fails { Error } {
+    same_len(rows, y.len())?
+    let (classes, codes) = classes_of(y)
+    need(classes.len() > 1, "y")?
+    (move classes, move codes)
 }
 
-pub fn Logistic.predict(m: Logistic, x: nd.Array<f64>) -> Vec<bool> fails { Error } {
-    let z = scores(x, m.coef, m.intercept)?
-    [t > 0.0 for t in z]
+/// Logistic regression, for two or more classes. `c` is the inverse of the penalty's strength.
+@derive(Copy)
+pub struct LogisticRegression { pub c: f64 = 1.0, pub fit_intercept: bool = true }
+pub struct Logistic { pub linear: LinearClassifier }
+pub fn LogisticRegression.fit(o: LogisticRegression, x: nd.Array<f64>, y: [i64]) -> Logistic fails { Error } {
+    need(o.c > 0.0, "c")?
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = if classes.len() == 2 { 1 } else { classes.len() }
+    let l2 = 1.0 / o.c
+    let start: Vec<f64> = [0.0 for _ in 0..k * (cols + 1)]
+    let w = if k == 1 {
+        newton(x.values(), rows, cols, 1, l2, o.fit_intercept, move start) { i, z, mut out =>
+            let p = sigmoid(z[0])
+            out[0] = p - (if codes[i] == 1 { 1.0 } else { 0.0 })
+            out[1] = p * (1.0 - p)
+            softplus(if codes[i] == 1 { -z[0] } else { z[0] })
+        }?
+    } else {
+        newton(x.values(), rows, cols, k, l2, o.fit_intercept, move start) { i, z, mut out =>
+            let t = log_sum(z)
+            for a in 0..k { out[a] = (z[a] - t).exp() }
+            for a in 0..k { for b in 0..k { out[k + a * k + b] = out[a] * ((if a == b { 1.0 } else { 0.0 }) - out[b]) } }
+            out[codes[i]] = out[codes[i]] - 1.0
+            t - z[codes[i]]
+        }?
+    }
+    let m = cols + 1
+    Logistic { linear: LinearClassifier { classes: move classes, coef: [w[a * m..a * m + cols].to_vec() for a in 0..k], intercept: [w[a * m + cols] for a in 0..k] } }
+}
+priv fn sigmoid(z: f64) -> f64 { if z >= 0.0 { 1.0 / (1.0 + (-z).exp()) } else { let e = z.exp(); e / (1.0 + e) } }
+/// `log(1 + e^z)` without overflow.
+priv fn softplus(z: f64) -> f64 { if z > 0.0 { z + (1.0 + (-z).exp()).ln() } else { (1.0 + z.exp()).ln() } }
+/// Probability of every class, one column each.
+pub fn Logistic.predict_proba(m: Logistic, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let d = m.linear.decision_function(x)?
+    let rows = d.shape()[0]
+    let out: Vec<f64> = []
+    if m.linear.coef.len() == 1 {
+        for z in d.values() { out.push(sigmoid(-z)); out.push(sigmoid(z)) }
+    } else {
+        out = d.values().to_vec()
+        soften(mut out, m.linear.classes.len())
+    }
+    grid(move out, rows, m.linear.classes.len())?
+}
+pub fn Logistic.decision_function(m: Logistic, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } { m.linear.decision_function(x)? }
+pub fn Logistic.predict(m: Logistic, x: nd.Array<f64>) -> Vec<i64> fails { Error } { m.linear.predict(x)? }
+
+/// Ridge regression on answers of -1 and 1, one per class.
+@derive(Copy)
+pub struct RidgeClassifier { pub alpha: f64 = 1.0, pub fit_intercept: bool = true }
+pub fn RidgeClassifier.fit(o: RidgeClassifier, x: nd.Array<f64>, y: [i64]) -> LinearClassifier fails { Error } {
+    let (rows, _) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let out = LinearClassifier { classes: move classes, coef: [], intercept: [] }
+    let first: u64 = if out.classes.len() == 2 { 1 } else { 0 }
+    for k in first..out.classes.len() {
+        let t: Vec<f64> = [if c == k { 1.0 } else { -1.0 } for c in codes]
+        let m = Ridge { alpha: o.alpha, fit_intercept: o.fit_intercept }.fit(x, t)?
+        out.intercept.push(m.intercept)
+        out.coef.push(move m.coef)
+    }
+    move out
+}
+
+/// Linear support vector classifier with the squared hinge loss, one class against the rest.
+/// As in liblinear, the intercept is penalised like any other coefficient.
+@derive(Copy)
+pub struct LinearSVC { pub c: f64 = 1.0, pub fit_intercept: bool = true }
+pub fn LinearSVC.fit(o: LinearSVC, x: nd.Array<f64>, y: [i64]) -> LinearClassifier fails { Error } {
+    need(o.c > 0.0, "c")?
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let n = cols + (if o.fit_intercept { 1 } else { 0 })
+    let v: Vec<f64> = []
+    for i in 0..rows { for j in 0..cols { v.push(x.values()[i * cols + j]) }; if o.fit_intercept { v.push(1.0) } }
+    let out = LinearClassifier { classes: move classes, coef: [], intercept: [] }
+    let first: u64 = if out.classes.len() == 2 { 1 } else { 0 }
+    for k in first..out.classes.len() {
+        let t: Vec<f64> = [if c == k { 1.0 } else { -1.0 } for c in codes]
+        // A constant column takes the intercept's place, so `newton` fits none itself.
+        let w = newton(v, rows, n, 1, 1.0, false, [0.0 for _ in 0..n + 1]) { i, z, mut s =>
+            let short = 1.0 - t[i] * z[0]
+            if short > 0.0 { s[0] = -2.0 * o.c * t[i] * short; s[1] = 2.0 * o.c; o.c * short * short } else { s[0] = 0.0; s[1] = 0.0; 0.0 }
+        }?
+        out.intercept.push(if o.fit_intercept { w[cols] } else { 0.0 })
+        w.truncate(cols)
+        out.coef.push(move w)
+    }
+    move out
+}
+
+/// The non-decreasing curve closest to the points.
+@derive(Copy)
+pub struct IsotonicRegression { pub increasing: bool = true }
+pub struct Isotonic { pub x: Vec<f64>, pub y: Vec<f64> }
+pub fn IsotonicRegression.fit(o: IsotonicRegression, x: [f64], y: [f64]) -> Isotonic fails { Error } {
+    same_len(x.len(), y.len())?
+    if x.is_empty() { fail Error.BadShape }
+    all_finite(x)?
+    all_finite(y)?
+    let rows = [i for i in 0..x.len()]
+    std.slice.sort_by(mut rows) { a, b => order(x[a], x[b]).then(a.cmp(b)) }
+    let flip = if o.increasing { 1.0 } else { -1.0 }
+    // Average rows that share an x, then merge neighbours that go the wrong way.
+    let xs: Vec<f64> = []
+    let sums: Vec<f64> = []
+    let sizes: Vec<f64> = []
+    for r in rows {
+        let last = xs.len()
+        if last > 0 && xs[last - 1] == x[r] { sums[last - 1] += flip * y[r]; sizes[last - 1] += 1.0 } else { xs.push(x[r]); sums.push(flip * y[r]); sizes.push(1.0) }
+    }
+    let level: Vec<(f64, f64, u64)> = []
+    for i in 0..xs.len() {
+        level.push((sums[i], sizes[i], 1))
+        while level.len() > 1 {
+            let b = level[level.len() - 1]
+            let a = level[level.len() - 2]
+            if a.0 / a.1 < b.0 / b.1 { break }
+            level.truncate(level.len() - 2)
+            level.push((a.0 + b.0, a.1 + b.1, a.2 + b.2))
+        }
+    }
+    let ys: Vec<f64> = []
+    for l in level { for _ in 0..l.2 { ys.push(flip * l.0 / l.1) } }
+    Isotonic { x: move xs, y: move ys }
+}
+/// Straight lines between the fitted points, and NaN outside them.
+pub fn Isotonic.predict(m: Isotonic, x: [f64]) -> Vec<f64> {
+    let last = m.x.len() - 1
+    [if !(t >= m.x[0] && t <= m.x[last]) { std.f64.NAN } else { along(m.x, m.y, t) } for t in x]
+}
+/// Straight-line interpolation in sorted `xs`; beyond the ends it stays level.
+priv fn along(xs: [f64], ys: [f64], t: f64) -> f64 {
+    let low: u64 = 0
+    let high = xs.len()
+    while low < high { let mid = (low + high) / 2; if xs[mid] <= t { low = mid + 1 } else { high = mid } }
+    if low == 0 { return ys[0] }
+    if low == xs.len() || xs[low - 1] == t { return ys[low - 1] }
+    ys[low - 1] + (ys[low] - ys[low - 1]) * (t - xs[low - 1]) / (xs[low] - xs[low - 1])
 }

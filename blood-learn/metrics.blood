@@ -1,0 +1,419 @@
+/// Scores for predictions, named as in `sklearn.metrics`. The true answers come first.
+namespace learn
+
+priv fn paired(a: u64, b: u64) fails { Error } { same_len(a, b)?; if a == 0 { fail Error.BadShape } }
+priv fn mean_over(want: [f64], got: [f64], f: (f64, f64) -> f64 from {}) -> f64 fails { Error } {
+    paired(want.len(), got.len())?
+    let s: f64 = 0.0
+    for i in 0..want.len() { s += f(want[i], got[i]) }
+    s / want.len().to_f64()
+}
+pub fn mean_squared_error(want: [f64], got: [f64]) -> f64 fails { Error } { mean_over(want, got) { a, b => (a - b) * (a - b) }? }
+pub fn root_mean_squared_error(want: [f64], got: [f64]) -> f64 fails { Error } { mean_squared_error(want, got)?.sqrt() }
+pub fn mean_absolute_error(want: [f64], got: [f64]) -> f64 fails { Error } { mean_over(want, got) { a, b => (a - b).abs() }? }
+pub fn mean_absolute_percentage_error(want: [f64], got: [f64]) -> f64 fails { Error } { mean_over(want, got) { a, b => (a - b).abs() / std.f64.max(a.abs(), 2.220446049250313e-16) }? }
+pub fn mean_squared_log_error(want: [f64], got: [f64]) -> f64 fails { Error } {
+    for x in want { need(x > -1.0, "want")? }
+    for x in got { need(x > -1.0, "got")? }
+    mean_over(want, got) { a, b => let d = (1.0 + a).ln() - (1.0 + b).ln(); d * d }?
+}
+pub fn mean_pinball_loss(want: [f64], got: [f64], alpha: f64 = 0.5) -> f64 fails { Error } { mean_over(want, got) { a, b => if a >= b { alpha * (a - b) } else { (1.0 - alpha) * (b - a) } }? }
+pub fn mean_poisson_deviance(want: [f64], got: [f64]) -> f64 fails { Error } {
+    for x in want { need(x >= 0.0, "want")? }
+    for x in got { need(x > 0.0, "got")? }
+    mean_over(want, got) { a, b => 2.0 * ((if a == 0.0 { 0.0 } else { a * (a / b).ln() }) - a + b) }?
+}
+pub fn mean_gamma_deviance(want: [f64], got: [f64]) -> f64 fails { Error } {
+    for x in want { need(x > 0.0, "want")? }
+    for x in got { need(x > 0.0, "got")? }
+    mean_over(want, got) { a, b => 2.0 * ((b / a).ln() + a / b - 1.0) }?
+}
+pub fn median_absolute_error(want: [f64], got: [f64]) -> f64 fails { Error } { paired(want.len(), got.len())?; median_of(nums([(want[i] - got[i]).abs() for i in 0..want.len()])) }
+pub fn max_error(want: [f64], got: [f64]) -> f64 fails { Error } { paired(want.len(), got.len())?; let m: f64 = 0.0; for i in 0..want.len() { m = std.f64.max(m, (want[i] - got[i]).abs()) }; m }
+/// Share of variance explained: 1 is perfect, 0 no better than the mean. For a constant `want`
+/// it is 1 on an exact match and 0 otherwise.
+pub fn r2_score(want: [f64], got: [f64]) -> f64 fails { Error } { explained(mean_squared_error(want, got)?, want) }
+priv fn explained(miss: f64, want: [f64]) -> f64 {
+    let m = mean_of(want)
+    let s: f64 = 0.0
+    for x in want { s += (x - m) * (x - m) }
+    if s == 0.0 { if miss == 0.0 { 1.0 } else { 0.0 } } else { 1.0 - miss / (s / want.len().to_f64()) }
+}
+/// `r2_score` that forgives a constant offset.
+pub fn explained_variance_score(want: [f64], got: [f64]) -> f64 fails { Error } {
+    paired(want.len(), got.len())?
+    let d: Vec<f64> = [want[i] - got[i] for i in 0..want.len()]
+    let m = mean_of(d)
+    let s: f64 = 0.0
+    for x in d { s += (x - m) * (x - m) }
+    explained(s / d.len().to_f64(), want)
+}
+
+// --- Classes ---
+
+pub fn accuracy_score(want: [i64], got: [i64]) -> f64 fails { Error } {
+    paired(want.len(), got.len())?
+    let n: u64 = 0
+    for i in 0..want.len() { if want[i] == got[i] { n += 1 } }
+    n.to_f64() / want.len().to_f64()
+}
+pub fn zero_one_loss(want: [i64], got: [i64]) -> f64 fails { Error } { 1.0 - accuracy_score(want, got)? }
+/// Counts by true class (rows) and predicted class (columns), over the sorted labels of both.
+pub fn confusion_matrix(want: [i64], got: [i64]) -> nd.Array<i64> fails { Error } {
+    let (labels, t) = tally(want, got)?
+    try { nd.from_vec<i64>([x.to_i64() for x in t], [labels.len(), labels.len()])? } catch { _ => fail Error.BadShape }
+}
+priv fn tally(want: [i64], got: [i64]) -> (Vec<i64>, Vec<f64>) fails { Error } {
+    paired(want.len(), got.len())?
+    let all = want.to_vec()
+    for g in got { all.push(g) }
+    let (labels, codes) = classes_of(all)
+    let k = labels.len()
+    let t: Vec<f64> = [0.0 for _ in 0..k * k]
+    for i in 0..want.len() { t[codes[i] * k + codes[want.len() + i]] += 1.0 }
+    (move labels, move t)
+}
+/// How to combine the classes: one class on its own, all rows together, the plain mean of the
+/// classes, or their mean weighted by size.
+@derive(Copy, std.Eq)
+pub enum Average { Binary(i64), Micro, Macro, Weighted }
+/// Precision, recall and F-beta. A share of nothing is 0.
+pub fn precision_recall_fscore(want: [i64], got: [i64], average: Average = .Binary(1), beta: f64 = 1.0) -> (f64, f64, f64) fails { Error } {
+    let (labels, t) = tally(want, got)?
+    let k = labels.len()
+    let hit: Vec<f64> = [t[c * k + c] for c in 0..k]
+    let real: Vec<f64> = [0.0 for _ in 0..k]
+    let said: Vec<f64> = [0.0 for _ in 0..k]
+    for i in 0..k * k { real[i / k] += t[i]; said[i % k] += t[i] }
+    match average {
+        .Micro => { let h: f64 = 0.0; for x in hit { h += x }; let n = want.len().to_f64(); return three(h, n, n, beta) }
+        .Binary(label) => {
+            need(k <= 2, "average")?
+            for c in 0..k { if labels[c] == label { return three(hit[c], real[c], said[c], beta) } }
+            fail Error.BadOption { name: "average" }
+        }
+        _ => {}
+    }
+    let out: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for c in 0..k {
+        let w = if average == .Macro { 1.0 / k.to_f64() } else { real[c] / want.len().to_f64() }
+        let r = three(hit[c], real[c], said[c], beta)
+        out = (out.0 + w * r.0, out.1 + w * r.1, out.2 + w * r.2)
+    }
+    out
+}
+/// Precision, recall and F-beta from the hits, the true rows and the predicted ones.
+priv fn three(h: f64, r: f64, s: f64, beta: f64) -> (f64, f64, f64) { (share(h, s), share(h, r), share((1.0 + beta * beta) * h, beta * beta * r + s)) }
+priv fn share(a: f64, b: f64) -> f64 { if b == 0.0 { 0.0 } else { a / b } }
+pub fn precision_score(want: [i64], got: [i64], average: Average = .Binary(1)) -> f64 fails { Error } { precision_recall_fscore(want, got, average)?.0 }
+pub fn recall_score(want: [i64], got: [i64], average: Average = .Binary(1)) -> f64 fails { Error } { precision_recall_fscore(want, got, average)?.1 }
+pub fn f1_score(want: [i64], got: [i64], average: Average = .Binary(1)) -> f64 fails { Error } { precision_recall_fscore(want, got, average)?.2 }
+pub fn fbeta_score(want: [i64], got: [i64], beta: f64, average: Average = .Binary(1)) -> f64 fails { Error } { precision_recall_fscore(want, got, average, beta)?.2 }
+pub fn jaccard_score(want: [i64], got: [i64], average: Average = .Binary(1)) -> f64 fails { Error } {
+    if average == .Micro || average is .Binary(_) { let f = f1_score(want, got, average)?; return f / (2.0 - f) }
+    // The mean of the classes' own scores, each of which follows from its F1.
+    let (labels, t) = tally(want, got)?
+    let k = labels.len()
+    let s: f64 = 0.0
+    for c in 0..k {
+        let row: f64 = 0.0
+        let col: f64 = 0.0
+        for j in 0..k { row += t[c * k + j]; col += t[j * k + c] }
+        s += share(t[c * k + c], row + col - t[c * k + c]) * (if average == .Macro { 1.0 / k.to_f64() } else { row / want.len().to_f64() })
+    }
+    s
+}
+/// Mean recall over the classes that occur in `want`.
+pub fn balanced_accuracy_score(want: [i64], got: [i64]) -> f64 fails { Error } {
+    let (labels, t) = tally(want, got)?
+    let k = labels.len()
+    let s: f64 = 0.0
+    let n: f64 = 0.0
+    for c in 0..k { let row: f64 = 0.0; for j in 0..k { row += t[c * k + j] }; if row > 0.0 { s += t[c * k + c] / row; n += 1.0 } }
+    s / n
+}
+pub fn matthews_corrcoef(want: [i64], got: [i64]) -> f64 fails { Error } {
+    let (labels, t) = tally(want, got)?
+    let k = labels.len()
+    let n = want.len().to_f64()
+    let hit: f64 = 0.0
+    let ab: f64 = 0.0
+    let aa: f64 = 0.0
+    let bb: f64 = 0.0
+    for c in 0..k {
+        let row: f64 = 0.0
+        let col: f64 = 0.0
+        for j in 0..k { row += t[c * k + j]; col += t[j * k + c] }
+        hit += t[c * k + c]
+        ab += row * col
+        aa += row * row
+        bb += col * col
+    }
+    let below = (n * n - aa) * (n * n - bb)
+    if below == 0.0 { 0.0 } else { (hit * n - ab) / below.sqrt() }
+}
+pub fn cohen_kappa_score(want: [i64], got: [i64]) -> f64 fails { Error } {
+    let (labels, t) = tally(want, got)?
+    let k = labels.len()
+    let n = want.len().to_f64()
+    let same: f64 = 0.0
+    let luck: f64 = 0.0
+    for c in 0..k {
+        let row: f64 = 0.0
+        let col: f64 = 0.0
+        for j in 0..k { row += t[c * k + j]; col += t[j * k + c] }
+        same += t[c * k + c]
+        luck += row * col / n
+    }
+    (same - luck) / (n - luck)
+}
+/// Mean of `-log(p)` of the right class. `p` has a column per sorted class of `want`.
+pub fn log_loss(want: [i64], p: nd.Array<f64>) -> f64 fails { Error } {
+    let (rows, cols) = table(p)?
+    same_len(rows, want.len())?
+    let (classes, codes) = classes_of(want)
+    same_len(classes.len(), cols)?
+    let s: f64 = 0.0
+    let eps: f64 = 2.220446049250313e-16
+    for i in 0..rows { s -= std.f64.clamp(p.values()[i * cols + codes[i]], eps, 1.0 - eps).ln() }
+    s / rows.to_f64()
+}
+/// Mean squared distance between the chance of the larger label and what happened.
+pub fn brier_score_loss(want: [i64], p: [f64]) -> f64 fails { Error } {
+    let (classes, codes) = classes_of(want)
+    need(classes.len() == 2, "want")?
+    mean_squared_error(nums([c.to_f64() for c in codes]), p)?
+}
+/// Mean hinge loss of two-class scores.
+pub fn hinge_loss(want: [i64], decision: [f64]) -> f64 fails { Error } {
+    let (classes, codes) = classes_of(want)
+    need(classes.len() == 2, "want")?
+    mean_over(nums([if c == 1 { 1.0 } else { -1.0 } for c in codes]), decision) { a, b => std.f64.max(1.0 - a * b, 0.0) }?
+}
+
+/// Rows from the highest score down, cut where the score changes: the thresholds, and how many
+/// rows of the positive and of the negative class lie at or above each.
+priv fn ladder(want: [i64], score: [f64], pos: i64) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+    paired(want.len(), score.len())?
+    all_finite(score)?
+    let line = [i for i in 0..score.len()]
+    std.slice.sort_by(mut line) { a, b => order(score[b], score[a]).then(a.cmp(b)) }
+    let cuts: Vec<f64> = []
+    let yes: Vec<f64> = []
+    let no: Vec<f64> = []
+    let y: f64 = 0.0
+    let n: f64 = 0.0
+    for i in 0..line.len() {
+        if want[line[i]] == pos { y += 1.0 } else { n += 1.0 }
+        if i + 1 == line.len() || score[line[i + 1]] != score[line[i]] { cuts.push(score[line[i]]); yes.push(y); no.push(n) }
+    }
+    (move cuts, move yes, move no)
+}
+/// False and true positive rates and their thresholds, without points on straight stretches.
+pub fn roc_curve(want: [i64], score: [f64], pos: i64 = 1) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+    let (cuts, yes, no) = ladder(want, score, pos)?
+    let n = cuts.len()
+    let keep = [n <= 2 || i == 0 || i == n - 1 || yes[i + 1] - yes[i] != yes[i] - yes[i - 1] || no[i + 1] - no[i] != no[i] - no[i - 1] for i in 0..n]
+    let fpr: Vec<f64> = [0.0]
+    let tpr: Vec<f64> = [0.0]
+    let at: Vec<f64> = [std.f64.INFINITY]
+    for i in 0..n { if keep[i] { fpr.push(no[i] / no[n - 1]); tpr.push(yes[i] / yes[n - 1]); at.push(cuts[i]) } }
+    (move fpr, move tpr, move at)
+}
+/// Area under a curve of points sorted by `x`, by trapezoids.
+pub fn auc(x: [f64], y: [f64]) -> f64 fails { Error } {
+    same_len(x.len(), y.len())?
+    need(x.len() >= 2, "x")?
+    let s: f64 = 0.0
+    for i in 1..x.len() { s += (x[i] - x[i - 1]) * (y[i] + y[i - 1]) / 2.0 }
+    s.abs()
+}
+/// Chance that a positive row scores above a negative one.
+pub fn roc_auc_score(want: [i64], score: [f64], pos: i64 = 1) -> f64 fails { Error } {
+    let (_, yes, no) = ladder(want, score, pos)?
+    let n = yes.len() - 1
+    need(yes[n] > 0.0 && no[n] > 0.0, "want")?
+    let s: f64 = 0.0
+    for i in 0..n + 1 { let a = if i == 0 { 0.0 } else { yes[i - 1] }; let b = if i == 0 { 0.0 } else { no[i - 1] }; s += (no[i] - b) * (yes[i] + a) / 2.0 }
+    s / yes[n] / no[n]
+}
+/// Mean area over the classes, each against the rest (`multi_class="ovr"`).
+pub fn roc_auc_ovr(want: [i64], p: nd.Array<f64>) -> f64 fails { Error } {
+    let (rows, cols) = table(p)?
+    let (classes, _) = classes_of(want)
+    same_len(classes.len(), cols)?
+    let s: f64 = 0.0
+    for c in 0..cols { s += roc_auc_score(want, nums([p.values()[i * cols + c] for i in 0..rows]), classes[c])? }
+    s / cols.to_f64()
+}
+/// Precision and recall at every threshold from the lowest, ending with precision 1 and recall 0.
+pub fn precision_recall_curve(want: [i64], score: [f64], pos: i64 = 1) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+    let (cuts, yes, no) = ladder(want, score, pos)?
+    let n = cuts.len()
+    let p: Vec<f64> = [yes[n - 1 - i] / (yes[n - 1 - i] + no[n - 1 - i]) for i in 0..n]
+    let r: Vec<f64> = [if yes[n - 1] == 0.0 { 1.0 } else { yes[n - 1 - i] / yes[n - 1] } for i in 0..n]
+    p.push(1.0)
+    r.push(0.0)
+    cuts.reverse()
+    (move p, move r, move cuts)
+}
+pub fn average_precision_score(want: [i64], score: [f64], pos: i64 = 1) -> f64 fails { Error } {
+    let (p, r, _) = precision_recall_curve(want, score, pos)?
+    let s: f64 = 0.0
+    for i in 0..p.len() - 1 { s += (r[i] - r[i + 1]) * p[i] }
+    s
+}
+
+// --- Clusterings ---
+
+/// Row pairs: together in both, only in `want`, only in `got`, in neither.
+priv fn pairs(want: [i64], got: [i64]) -> (f64, f64, f64, f64) fails { Error } {
+    let (_, t, a, b) = crossed(want, got)?
+    let n = want.len().to_f64()
+    let both = two(t)
+    let in_a = two(a) - both
+    let in_b = two(b) - both
+    (both, in_a, in_b, n * (n - 1.0) - both - in_a - in_b)
+}
+priv fn two(v: [f64]) -> f64 { let s: f64 = 0.0; for x in v { s += x * (x - 1.0) }; s }
+/// Counts of each pair of labels, and of each label in `want` and in `got`.
+priv fn crossed(want: [i64], got: [i64]) -> (u64, Vec<f64>, Vec<f64>, Vec<f64>) fails { Error } {
+    paired(want.len(), got.len())?
+    let (ca, a) = classes_of(want)
+    let (cb, b) = classes_of(got)
+    let k = cb.len()
+    let t: Vec<f64> = [0.0 for _ in 0..ca.len() * k]
+    let na: Vec<f64> = [0.0 for _ in ca]
+    let nb: Vec<f64> = [0.0 for _ in cb]
+    for i in 0..a.len() { t[a[i] * k + b[i]] += 1.0; na[a[i]] += 1.0; nb[b[i]] += 1.0 }
+    (k, move t, move na, move nb)
+}
+pub fn rand_score(want: [i64], got: [i64]) -> f64 fails { Error } { let p = pairs(want, got)?; let all = p.0 + p.1 + p.2 + p.3; if all == 0.0 { 1.0 } else { (p.0 + p.3) / all } }
+pub fn adjusted_rand_score(want: [i64], got: [i64]) -> f64 fails { Error } {
+    let p = pairs(want, got)?
+    if p.1 == 0.0 && p.2 == 0.0 { return 1.0 }
+    2.0 * (p.0 * p.3 - p.1 * p.2) / ((p.0 + p.1) * (p.1 + p.3) + (p.0 + p.2) * (p.2 + p.3))
+}
+pub fn fowlkes_mallows_score(want: [i64], got: [i64]) -> f64 fails { Error } { let p = pairs(want, got)?; if p.0 == 0.0 { 0.0 } else { (p.0 / (p.0 + p.1)).sqrt() * (p.0 / (p.0 + p.2)).sqrt() } }
+priv fn entropy(v: [f64], n: f64) -> f64 { let s: f64 = 0.0; for x in v { if x > 0.0 { s -= x / n * (x / n).ln() } }; s }
+/// How much knowing one labelling says about the other, in nats.
+pub fn mutual_info_score(want: [i64], got: [i64]) -> f64 fails { Error } {
+    let (k, t, a, b) = crossed(want, got)?
+    let n = want.len().to_f64()
+    let s: f64 = 0.0
+    for i in 0..t.len() { if t[i] > 0.0 { s += t[i] / n * (t[i] * n / (a[i / k] * b[i % k])).ln() } }
+    std.f64.max(s, 0.0)
+}
+/// Homogeneity, completeness and their harmonic mean, the V-measure.
+pub fn homogeneity_completeness_v_measure(want: [i64], got: [i64]) -> (f64, f64, f64) fails { Error } {
+    let (_, _, a, b) = crossed(want, got)?
+    let n = want.len().to_f64()
+    let mi = mutual_info_score(want, got)?
+    let ha = entropy(a, n)
+    let hb = entropy(b, n)
+    let h = if ha == 0.0 { 1.0 } else { mi / ha }
+    let c = if hb == 0.0 { 1.0 } else { mi / hb }
+    (h, c, if h + c == 0.0 { 0.0 } else { 2.0 * h * c / (h + c) })
+}
+pub fn homogeneity_score(want: [i64], got: [i64]) -> f64 fails { Error } { homogeneity_completeness_v_measure(want, got)?.0 }
+pub fn completeness_score(want: [i64], got: [i64]) -> f64 fails { Error } { homogeneity_completeness_v_measure(want, got)?.1 }
+pub fn v_measure_score(want: [i64], got: [i64]) -> f64 fails { Error } { homogeneity_completeness_v_measure(want, got)?.2 }
+/// Mutual information over the mean of the two entropies.
+pub fn normalized_mutual_info_score(want: [i64], got: [i64]) -> f64 fails { Error } {
+    let (_, _, a, b) = crossed(want, got)?
+    let n = want.len().to_f64()
+    let mi = mutual_info_score(want, got)?
+    if a.len() == 1 && b.len() == 1 { return 1.0 }
+    if mi <= 2.220446049250313e-16 { return 0.0 }
+    mi / ((entropy(a, n) + entropy(b, n)) / 2.0)
+}
+/// Logarithm of `x!`
+priv fn lg(x: f64) -> f64 { log_gamma(x + 1.0) }
+/// Mutual information with what luck would give taken off.
+pub fn adjusted_mutual_info_score(want: [i64], got: [i64]) -> f64 fails { Error } {
+    let (_, _, a, b) = crossed(want, got)?
+    let n = want.len().to_f64()
+    if (a.len() == 1 && b.len() == 1) || (a.len() == want.len() && b.len() == want.len()) { return 1.0 }
+    let luck: f64 = 0.0
+    for x in a { for y in b {
+        let m = std.f64.max(1.0, x + y - n)
+        while m <= std.f64.min(x, y) {
+            let p = (lg(x) + lg(y) + lg(n - x) + lg(n - y) - lg(n) - lg(m) - lg(x - m) - lg(y - m) - lg(n - x - y + m)).exp()
+            luck += m / n * (n * m / (x * y)).ln() * p
+            m += 1.0
+        }
+    } }
+    let below = (entropy(a, n) + entropy(b, n)) / 2.0 - luck
+    let eps: f64 = 2.220446049250313e-16
+    (mutual_info_score(want, got)? - luck) / (if below < 0.0 { std.f64.min(below, -eps) } else { std.f64.max(below, eps) })
+}
+/// For each row, how much closer it is to its own cluster than to the next, from -1 to 1.
+pub fn silhouette_samples(x: nd.Array<f64>, labels: [i64]) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(labels, rows)?
+    need(classes.len() < rows, "labels")?
+    let v = x.values()
+    let sizes: Vec<f64> = [0.0 for _ in classes]
+    for c in codes { sizes[c] += 1.0 }
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let far: Vec<f64> = [0.0 for _ in classes]
+        for j in 0..rows { far[codes[j]] += squared(v[i * cols..i * cols + cols], v[j * cols..j * cols + cols]).sqrt() }
+        let own = codes[i]
+        if sizes[own] == 1.0 { out.push(0.0); continue }
+        let a = far[own] / (sizes[own] - 1.0)
+        let b = std.f64.INFINITY
+        for c in 0..far.len() { if c != own { b = std.f64.min(b, far[c] / sizes[c]) } }
+        let top = std.f64.max(a, b)
+        out.push(if top == 0.0 { 0.0 } else { (b - a) / top })
+    }
+    move out
+}
+pub fn silhouette_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { Error } { mean_of(silhouette_samples(x, labels)?) }
+priv fn squared(a: [f64], b: [f64]) -> f64 {
+    let s: f64 = 0.0
+    let b = b[0..a.len()]
+    for j in 0..a.len() { let d = a[j] - b[j]; s += d * d }
+    s
+}
+/// The mean of each cluster, and its size.
+priv fn centres(v: [f64], cols: u64, codes: [u64], k: u64) -> (Vec<f64>, Vec<f64>) {
+    let c: Vec<f64> = [0.0 for _ in 0..k * cols]
+    let n: Vec<f64> = [0.0 for _ in 0..k]
+    for i in 0..codes.len() { n[codes[i]] += 1.0; for j in 0..cols { c[codes[i] * cols + j] += v[i * cols + j] } }
+    for i in 0..c.len() { if n[i / cols] > 0.0 { c[i] /= n[i / cols] } }
+    (move c, move n)
+}
+/// Spread between the clusters over the spread within them.
+pub fn calinski_harabasz_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(labels, rows)?
+    let k = classes.len()
+    need(k < rows, "labels")?
+    let v = x.values()
+    let (c, n) = centres(v, cols, codes, k)
+    let mean = column_means(v, rows, cols)
+    let between: f64 = 0.0
+    let within: f64 = 0.0
+    for g in 0..k { between += n[g] * squared(c[g * cols..g * cols + cols], mean) }
+    for i in 0..rows { within += squared(v[i * cols..i * cols + cols], c[codes[i] * cols..codes[i] * cols + cols]) }
+    if within == 0.0 { 1.0 } else { between * (rows - k).to_f64() / (within * (k - 1).to_f64()) }
+}
+/// Mean over the clusters of how much each overlaps its worst neighbour; lower is better.
+pub fn davies_bouldin_score(x: nd.Array<f64>, labels: [i64]) -> f64 fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(labels, rows)?
+    let k = classes.len()
+    need(k < rows, "labels")?
+    let v = x.values()
+    let (c, n) = centres(v, cols, codes, k)
+    let wide: Vec<f64> = [0.0 for _ in 0..k]
+    for i in 0..rows { wide[codes[i]] += squared(v[i * cols..i * cols + cols], c[codes[i] * cols..codes[i] * cols + cols]).sqrt() / n[codes[i]] }
+    let s: f64 = 0.0
+    for a in 0..k {
+        let worst: f64 = 0.0
+        for b in 0..k { if a != b { let d = squared(c[a * cols..a * cols + cols], c[b * cols..b * cols + cols]).sqrt(); if d > 0.0 { worst = std.f64.max(worst, (wide[a] + wide[b]) / d) } } }
+        s += worst
+    }
+    s / k.to_f64()
+}

@@ -1,146 +1,126 @@
+/// What recorded answers cannot show: models with random draws, seeds, and bad input. The
+/// answers themselves are compared with scikit-learn's in `conformance`.
 namespace learn
 
-// Reference numbers come from separate Python code: Gaussian elimination on the normal
-// equations, 400,000 steps of gradient descent, and the closed form for 2 x 2 eigenvalues.
-
-fn near(a: [f64], b: [f64], tol: f64 = 1e-9) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() { if !((a[i] - b[i]).abs() <= tol) { return false } }
-    true
-}
-
-fn points() -> nd.Array<f64> fails { nd.Error } {
-    nd.from_vec<f64>([1.0, 2.0, 2.0, 1.0, 3.0, 5.0, 4.0, 3.0, 5.0, 8.0, 6.0, 2.0], [6, 2])?
-}
-
-test "least squares and ridge match the normal equations" {
-    let y: Vec<f64> = [3.1, 2.9, 9.2, 6.8, 15.5, 7.7]
-    let m = fit_linear(points()?, y)?
-    assert near(m.coef, [0.8861895161290332, 1.4412298387096776]) && near([m.intercept], [-0.6126344086021547])
-    let r = fit_ridge(points()?, y, 2.0)?
-    assert near(r.coef, [0.8271594684385374, 1.3758305647840532]) && near([r.intercept], [-0.17713178294573162])
-}
-
-test "logistic regression matches gradient descent" {
-    let labels: Vec<bool> = [false, false, true, false, true, true]
-    let m = fit_logistic(points()?, labels)?
-    assert near(m.coef, [0.6720608562153247, 0.6489425562309865], 1e-7) && near([m.intercept], [-4.552427778594076], 1e-7)
-    let p = m.predict_proba(points()?)?
-    let c = m.predict(points()?)?
-    for i in 0..p.len() { assert c[i] == (p[i] > 0.5) }
-}
-
-test "pca matches the closed form" {
-    let p = fit_pca(points()?, 2)?
-    assert near(p.variances, [7.583948469674843, 2.616051530325156])
-    assert near([p.components.get([0, 0])?, p.components.get([0, 1])?], [0.4218200174346995, 0.9066795866740299])
-    let z = p.transform(points()?)?
-    assert near(z.mean_axis(0)?.values(), [0.0, 0.0])
-}
-
-test "dependent and constant columns are refused, and ridge handles them" {
-    let y: Vec<f64> = [1.0, 2.0, 3.0, 5.0]
-    let twins = nd.from_vec<f64>([1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 5.0, 10.0], [4, 2])?
-    assert (try fit_linear(twins, y)) is .Err(.Singular)
-    let constant = nd.from_vec<f64>([1.0, 0.1, 2.0, 0.1, 3.0, 0.1, 5.0, 0.1], [4, 2])?
-    assert (try fit_linear(constant, y)) is .Err(.Singular)
-    let r = fit_ridge(twins, y, 0.1)?
-    assert near([r.coef[1]], [2.0 * r.coef[0]])
-}
-
-test "column units do not affect whether a fit works" {
-    let y: Vec<f64> = [1.0, 2.0, 2.0, 5.0]
-    let x = nd.from_vec<f64>([1.0, 3e-9, 2.0, 1e-9, 3.0, 4e-9, 5.0, 2e-9], [4, 2])?
-    let m = fit_linear(x, y)?
-    assert m.predict(x)?.len() == 4
-}
-
-test "random planted lines are recovered" (seed: u64) {
-    let rng = std.rand.seeded(seed)
-    let want = [rng.range_f64(-5.0, 5.0) for _ in 0u64..4]
-    let v = [rng.normal() for _ in 0u64..120]
-    let x = nd.from_vec(move v, [30, 4])?
-    let y = Linear { coef: want.clone(), intercept: 7.0 }.predict(x)?
-    let m = fit_linear(x, y)?
-    assert near(m.coef, want) && near([m.intercept], [7.0])
-    assert r2_score(y, m.predict(x)?)? > 0.999999
-}
-
-test "separable classes still converge" {
-    let x = nd.from_vec<f64>([-1000.0, -1.0, 1.0, 1000.0], [4, 1])?
-    let labels: Vec<bool> = [false, false, true, true]
-    assert fit_logistic(x, labels, 0.001)?.predict(x)? == labels
-}
-
-test "pca components are orthonormal and rebuild the data" (seed: u64) {
-    let rng = std.rand.seeded(seed)
-    let x = nd.from_vec<f64>([rng.normal() for _ in 0u64..60], [12, 5])?
-    let p = fit_pca(x, 5)?
-    provide { blas.Ref } {
-        let gram = p.components.matmul(p.components.view().transpose().to_array()?)?
-        assert near(gram.values(), nd.eye(5)?.values())
-        let back = p.transform(x)?.matmul(p.components)?.add(nd.from_vec(p.means.clone(), [5])?)?
-        assert near(back.values(), x.values())
+/// Two half circles that no straight line separates.
+fn moons(n: u64, seed: u64) -> (nd.Array<f64>, Vec<i64>) fails { nd.Error } {
+    let r = std.rand.seeded(seed)
+    let v: Vec<f64> = []
+    let y: Vec<i64> = []
+    for i in 0..n {
+        let t = r.range_f64(0.0, std.f64.PI)
+        let up = i % 2 == 0
+        v.push((if up { t.cos() } else { 1.0 - t.cos() }) + r.range_f64(-0.15, 0.15))
+        v.push((if up { t.sin() } else { 0.5 - t.sin() }) + r.range_f64(-0.15, 0.15))
+        y.push(if up { 5 } else { -2 })
     }
-    for i in 1..5u64 { assert p.variances[i - 1] >= p.variances[i] }
+    (nd.from_vec<f64>(move v, [n, 2])?, move y)
 }
-
-test "scaler gives mean 0 and deviation 1, leaving constants alone" {
-    let x = nd.from_vec<f64>([1.0, 0.1, 3.0, 0.1, 5.0, 0.1], [3, 2])?
-    let z = fit_scaler(x)?.transform(x)?
-    assert near(z.values(), [-1.224744871391589, 0.0, 0.0, 0.0, 1.224744871391589, 0.0])
+fn wave(n: u64, seed: u64) -> (nd.Array<f64>, Vec<f64>) fails { nd.Error } {
+    let r = std.rand.seeded(seed)
+    let v: Vec<f64> = [r.range_f64(-3.0, 3.0) for _ in 0..n * 3]
+    let y: Vec<f64> = [(v[i * 3]).sin() * 2.0 + v[i * 3 + 1] for i in 0..n]
+    (nd.from_vec<f64>(move v, [n, 3])?, move y)
 }
+fn bad(e: Error, name: str) -> bool { if e is .BadOption { name: n } { n == name } else { false } }
 
-test "knn votes and breaks ties" {
-    let x = nd.from_vec<f64>([0.0, 1.0, 10.0, 11.0], [4, 1])?
-    let q = nd.from_vec<f64>([0.4, 10.6, 5.5], [3, 1])?
-    assert fit_knn(x, [7, 7, 3, 3], 2)?.predict(q)? == [7u64, 3, 3]
-    assert fit_knn(x, [7, 7, 3, 3], 1)?.predict(q)? == [7u64, 3, 7]
+test "random forests and extra trees learn a curved border" {
+    let (x, y) = moons(300, 1)?
+    let (q, want) = moons(200, 2)?
+    let line = accuracy_score(want, LogisticRegression {}.fit(x, y)?.predict(q)?)?
+    for extra in [false, true] {
+        let m = RandomForestClassifier { n_estimators: 40, extra }.fit(x, y)?
+        assert accuracy_score(want, m.predict(q)?)? > 0.96
+        assert accuracy_score(want, m.predict(q)?)? > line
+        let p = m.predict_proba(q)?
+        for i in 0u64..200 { assert (p.values()[i * 2] + p.values()[i * 2 + 1] - 1.0).abs() < 1e-12 }
+    }
 }
-
-test "split covers every row once and repeats with its seed" (seed: u64) {
-    let (train, held) = split_rows(20, 0.25, seed)?
-    assert held.len() == 5 && train.len() == 15
-    let all = train.clone()
-    for r in held { all.push(r) }
+test "forests for numbers beat one tree on new rows" {
+    let (x, y) = wave(300, 3)?
+    let (q, want) = wave(200, 4)?
+    let one = r2_score(want, DecisionTreeRegressor {}.fit(x, y)?.predict(q)?)?
+    for extra in [false, true] { assert r2_score(want, RandomForestRegressor { n_estimators: 40, extra }.fit(x, y)?.predict(q)?)? > one }
+    let share = RandomForestRegressor { n_estimators: 20 }.fit(x, y)?.feature_importances()
+    assert share[2] < 0.05 && share[0] > 0.2 && share[1] > 0.2
+}
+test "a seed fixes every random draw" {
+    let (x, y) = moons(80, 5)?
+    let a = RandomForestClassifier { n_estimators: 5, seed: 9 }.fit(x, y)?.predict_proba(x)?
+    assert a.values() == RandomForestClassifier { n_estimators: 5, seed: 9 }.fit(x, y)?.predict_proba(x)?.values()
+    assert a.values() != RandomForestClassifier { n_estimators: 5, seed: 8 }.fit(x, y)?.predict_proba(x)?.values()
+    assert train_test_split(50, 0.3, 1)? == train_test_split(50, 0.3, 1)?
+    assert train_test_split(50, 0.3, 1)? != train_test_split(50, 0.3, 2)?
+    let k = KMeans { n_clusters: 3, seed: 4 }
+    assert k.fit(x)?.labels == k.fit(x)?.labels
+}
+test "k-means++ finds clear groups and more starts never do worse" {
+    let r = std.rand.seeded(6)
+    let v: Vec<f64> = [(i / 2 % 4).to_f64() * 10.0 + r.range_f64(-1.0, 1.0) for i in 0u64..400]
+    let x = nd.from_vec<f64>(move v, [200, 2])?
+    let m = KMeans { n_clusters: 4, n_init: 5 }.fit(x)?
+    for i in 0u64..200 { assert m.labels[i] == m.labels[i % 4] }
+    assert m.inertia <= KMeans { n_clusters: 4 }.fit(x)?.inertia + 1e-9
+}
+test "splits use every row once and keep the shares of the classes" {
+    let s = train_test_split(11, 0.3, 2)?
+    assert s.held.len() == 4 && s.train.len() == 7
+    let all = s.train.clone()
+    for i in s.held { all.push(i) }
     all.sort()
-    assert all == [i for i in 0u64..20]
-    let (again, _) = split_rows(20, 0.25, seed)?
-    assert again == train
+    assert all == [i for i in 0u64..11]
+    let y: Vec<i64> = [if i % 5 == 0 { 1 } else { 0 } for i in 0u64..50]
+    let t = train_test_split_stratified(y, 0.2, 3)?
+    assert t.held.len() == 10
+    let ones: u64 = 0
+    for i in t.held { if y[i] == 1 { ones += 1 } }
+    assert ones == 2
+    let seen: Vec<u64> = []
+    let folds = KFold { n_splits: 4, shuffle: .Some(1) }.split(10)?
+    for f in folds { for i in f.held { seen.push(i) } }
+    assert seen != [i for i in 0u64..10]
+    seen.sort()
+    assert seen == [i for i in 0u64..10]
 }
-
-test "metrics and bad input" {
-    assert mean_squared_error([1.0, 2.0], [1.0, 4.0])? == 2.0
-    assert r2_score([1.0, 2.0, 3.0], [2.0, 2.0, 2.0])? == 0.0
-    assert accuracy<u64>([1, 2, 3, 4], [1, 2, 0, 4])? == 0.75
-    let nan = nd.from_vec<f64>([1.0, std.f64.NAN], [2, 1])?
-    assert (try fit_linear(nan, [1.0, 2.0])) is .Err(.NotFinite)
-    assert (try fit_linear(points()?, [1.0])) is .Err(.BadLength { .. })
-    assert (try fit_logistic(points()?, [true, true, true, true, true, true])) is .Err(.BadOption { .. })
+test "a mixture starts from k-means when no centres are given" {
+    let r = std.rand.seeded(7)
+    let v: Vec<f64> = [(i % 2).to_f64() * 8.0 + r.range_f64(-1.0, 1.0) for i in 0u64..100]
+    let m = GaussianMixture { n_components: 2 }.fit(nd.from_vec<f64>(move v, [100, 1])?)?
+    let c = m.means.values()
+    assert (c[0] - c[1]).abs() > 7.0 && (m.weights[0] - 0.5).abs() < 0.01
 }
-
-test "knn agrees with sorting every distance" (seed: u64) {
-    let rng = std.rand.seeded(seed)
-    // Whole-number points make equal distances common.
-    let pts = [rng.below(4).to_f64() for _ in 0u64..80]
-    let labels = [rng.below(3) for _ in 0u64..40]
-    let x = nd.from_vec(pts.clone(), [40, 2])?
-    for k in [1u64, 2, 5, 40] {
-        let got = fit_knn(x, labels, k)?.predict(x)?
-        for i in 0u64..40 {
-            let order = [r for r in 0u64..40]
-            std.slice.sort_by(mut order) { a, b =>
-                let da = sq(pts[2 * a] - pts[2 * i]) + sq(pts[2 * a + 1] - pts[2 * i + 1])
-                let db = sq(pts[2 * b] - pts[2 * i]) + sq(pts[2 * b + 1] - pts[2 * i + 1])
-                if da < db { Ordering.Less } else if da > db { Ordering.Greater } else { a.cmp(b) }
-            }
-            let votes: Vec<u64> = [0, 0, 0]
-            for n in 0..k { votes[labels[order[n]]] = votes[labels[order[n]]] + 1 }
-            let best: u64 = 0
-            for c in 1u64..3 { if votes[c] > votes[best] { best = c } }
-            assert got[i] == best
-        }
-    }
+test "labels of text go there and back" {
+    let e = fit_labels(["pear", "apple", "pear", "fig"])
+    assert e.classes == ["apple", "fig", "pear"]
+    let codes = e.transform(["fig", "pear"])?
+    assert codes == [1, 2]
+    assert e.inverse_transform(codes)? == ["fig", "pear"]
+    assert try { let _ = e.transform(["kiwi"])?; false } catch { e => bad(e, "labels") }
+    assert try { let _ = e.inverse_transform([3])?; false } catch { e => bad(e, "codes") }
 }
-
-fn sq(x: f64) -> f64 { x * x }
+test "bad input is refused, with the reason" {
+    let (x, y) = moons(20, 8)?
+    let t: Vec<f64> = [l.to_f64() for l in y]
+    assert try { let _ = Ridge { alpha: -1.0 }.fit(x, t)?; false } catch { e => bad(e, "alpha") }
+    assert try { let _ = LogisticRegression { c: 0.0 }.fit(x, y)?; false } catch { e => bad(e, "c") }
+    assert try { let _ = KNeighborsClassifier { n_neighbors: 21 }.fit(x, y)?; false } catch { e => bad(e, "n_neighbors") }
+    assert try { let _ = KFold { n_splits: 1 }.split(5)?; false } catch { e => bad(e, "n_splits") }
+    let same: Vec<i64> = [1 for _ in 0u64..20]
+    assert try { let _ = SVC {}.fit(x, same)?; false } catch { e => bad(e, "y") }
+    assert try { let _ = PCA { n_components: 3 }.fit(x)?; false } catch { e => bad(e, "n_components") }
+    let short: Vec<f64> = [1.0, 2.0]
+    assert try { let _ = LinearRegression {}.fit(x, short)?; false } catch { e => e is .BadLength { expected: 20, actual: 2 } }
+    let m = LinearRegression {}.fit(x, t)?
+    let wide = nd.from_vec<f64>([1.0, 2.0, 3.0], [1, 3])?
+    assert try { let _ = m.predict(wide)?; false } catch { e => e is .BadLength { expected: 2, actual: 3 } }
+    t[3] = std.f64.NAN
+    assert try { let _ = LinearRegression {}.fit(x, t)?; false } catch { e => e is .NotFinite }
+    let gap = nd.from_vec<f64>([1.0, std.f64.NAN], [2, 1])?
+    assert try { let _ = StandardScaler {}.fit(gap)?; false } catch { e => e is .NotFinite }
+}
+test "from csv to a fitted model" {
+    let f = df.read_csv("city,size,rooms,price\nOslo,50,2,210\nOslo,80,3,320\nRome,60,2,230\nRome,100,4,410\nLima,70,3,300\n")?
+    let m = LinearRegression {}.fit(f.to_array(["size", "rooms"])?, f.numbers("price")?)?
+    // The prices were made with price = 2 * size + 50 * rooms + 10.
+    assert (m.coef[0] - 2.0).abs() < 1e-8 && (m.coef[1] - 50.0).abs() < 1e-8 && (m.intercept - 10.0).abs() < 1e-7
+}

@@ -1,0 +1,345 @@
+/// Preparing columns: scaling, encoding, binning and filling gaps.
+namespace learn
+
+/// A fitted scaler: each column becomes `(x - shift) / scale`.
+@derive(std.Eq, std.Show)
+pub struct Scaler { pub shift: Vec<f64>, pub scale: Vec<f64> }
+pub fn Scaler.transform(s: Scaler, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, s.shift.len())?
+    let v = x.values()
+    grid([(v[i] - s.shift[i % cols]) / s.scale[i % cols] for i in 0..v.len()], rows, cols)?
+}
+pub fn Scaler.inverse_transform(s: Scaler, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, s.shift.len())?
+    let v = x.values()
+    grid([v[i] * s.scale[i % cols] + s.shift[i % cols] for i in 0..v.len()], rows, cols)?
+}
+priv fn column(x: nd.Array<f64>, j: u64) -> Vec<f64> { let cols = x.shape()[1]; let v = x.values(); [v[i * cols + j] for i in 0..x.shape()[0]] }
+priv fn or_one(x: f64) -> f64 { if x == 0.0 { 1.0 } else { x } }
+
+/// Mean 0 and standard deviation 1. Constant columns are only shifted.
+@derive(Copy)
+pub struct StandardScaler { pub with_mean: bool = true, pub with_std: bool = true }
+pub fn StandardScaler.fit(o: StandardScaler, x: nd.Array<f64>) -> Scaler fails { Error } {
+    let (rows, cols) = table(x)?
+    let v = x.values()
+    let means = column_means(v, rows, cols)
+    let s: Vec<f64> = [0.0 for _ in 0..cols]
+    let varies: Vec<bool> = [false for _ in 0..cols]
+    for i in 0..rows { for j in 0..cols { let d = v[i * cols + j] - means[j]; s[j] += d * d; if v[i * cols + j] != v[j] { varies[j] = true } } }
+    Scaler {
+        shift: if o.with_mean { means.clone() } else { [0.0 for _ in 0..cols] },
+        scale: [if o.with_std && varies[j] { or_one((s[j] / rows.to_f64()).sqrt()) } else { 1.0 } for j in 0..cols],
+    }
+}
+/// The smallest value becomes `low` and the largest `high`.
+@derive(Copy)
+pub struct MinMaxScaler { pub low: f64 = 0.0, pub high: f64 = 1.0 }
+pub fn MinMaxScaler.fit(o: MinMaxScaler, x: nd.Array<f64>) -> Scaler fails { Error } {
+    need(o.low < o.high, "low")?
+    let (_, cols) = table(x)?
+    let out = Scaler { shift: [], scale: [] }
+    for j in 0..cols {
+        let c = sorted(column(x, j))
+        let k = or_one(c[c.len() - 1] - c[0]) / (o.high - o.low)
+        out.shift.push(c[0] - o.low * k)
+        out.scale.push(k)
+    }
+    move out
+}
+/// Divides by the largest size, which keeps zeros where they are.
+pub fn max_abs_scaler(x: nd.Array<f64>) -> Scaler fails { Error } {
+    let (_, cols) = table(x)?
+    let out = Scaler { shift: [], scale: [] }
+    for j in 0..cols { let m: f64 = 0.0; for t in column(x, j) { m = std.f64.max(m, t.abs()) }; out.shift.push(0.0); out.scale.push(or_one(m)) }
+    move out
+}
+/// Median 0 and the middle part of the values, from quantile `low` to `high`, 1 wide.
+@derive(Copy)
+pub struct RobustScaler { pub low: f64 = 0.25, pub high: f64 = 0.75, pub with_centering: bool = true, pub with_scaling: bool = true }
+pub fn RobustScaler.fit(o: RobustScaler, x: nd.Array<f64>) -> Scaler fails { Error } {
+    need(o.low >= 0.0 && o.low < o.high && o.high <= 1.0, "low")?
+    let (_, cols) = table(x)?
+    let out = Scaler { shift: [], scale: [] }
+    for j in 0..cols {
+        let c = sorted(column(x, j))
+        out.shift.push(if o.with_centering { quantile(c, 0.5) } else { 0.0 })
+        out.scale.push(if o.with_scaling { or_one(quantile(c, o.high) - quantile(c, o.low)) } else { 1.0 })
+    }
+    move out
+}
+
+@derive(Copy, std.Eq)
+pub enum Norm { L1, L2, Max }
+/// Scales each row to size 1. Rows of zeros stay.
+pub fn normalize(x: nd.Array<f64>, norm: Norm = .L2) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let row = x.values()[i * cols..i * cols + cols]
+        let s: f64 = 0.0
+        for t in row { s = match norm { .L1 => s + t.abs(), .L2 => s + t * t, .Max => std.f64.max(s, t.abs()) } }
+        let k = or_one(if norm == .L2 { s.sqrt() } else { s })
+        for t in row { out.push(t / k) }
+    }
+    grid(move out, rows, cols)?
+}
+/// 1 where a value is above `threshold`, 0 elsewhere.
+pub fn binarize(x: nd.Array<f64>, threshold: f64 = 0.0) -> nd.Array<f64> fails { Error } { let (rows, cols) = table(x)?; grid([if t > threshold { 1.0 } else { 0.0 } for t in x.values()], rows, cols)? }
+
+/// Every product of up to `degree` columns.
+@derive(Copy)
+pub struct PolynomialFeatures { pub degree: u64 = 2, pub interaction_only: bool = false, pub include_bias: bool = true }
+pub fn PolynomialFeatures.transform(o: PolynomialFeatures, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    let terms: Vec<Vec<u64>> = [[]]
+    let from: u64 = 0
+    for _ in 0..o.degree {
+        let to = terms.len()
+        for t in from..to {
+            let old = terms[t].clone()
+            let first = if old.is_empty() { 0 } else { old[old.len() - 1] + (if o.interaction_only { 1 } else { 0 }) }
+            for j in first..cols { let next = old.clone(); next.push(j); terms.push(move next) }
+        }
+        from = to
+    }
+    let skip: u64 = if o.include_bias { 0 } else { 1 }
+    if terms.len() == skip { fail Error.BadOption { name: "degree" } }
+    let v = x.values()
+    let out: Vec<f64> = []
+    for i in 0..rows { for t in skip..terms.len() { let p: f64 = 1.0; for j in terms[t] { p *= v[i * cols + j] }; out.push(p) } }
+    grid(move out, rows, terms.len() - skip)?
+}
+
+/// The distinct values of each column, in order.
+pub struct Categories { pub values: Vec<Vec<f64>> }
+pub fn fit_categories(x: nd.Array<f64>) -> Categories fails { Error } {
+    let (_, cols) = table(x)?
+    let out: Vec<Vec<f64>> = []
+    for j in 0..cols {
+        let u: Vec<f64> = []
+        for t in sorted(column(x, j)) { if u.is_empty() || u[u.len() - 1] != t { u.push(t) } }
+        out.push(move u)
+    }
+    Categories { values: move out }
+}
+priv fn category(u: [f64], t: f64) -> Option<u64> { for i in 0..u.len() { if u[i] == t { return .Some(i) } }; .None }
+/// `OrdinalEncoder`: the number of each value's category. Unknown values are an error.
+pub fn Categories.ordinal(c: Categories, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, c.values.len())?
+    let out: Vec<f64> = []
+    let v = x.values()
+    for i in 0..v.len() { let .Some(k) = category(c.values[i % cols], v[i]) else { fail Error.BadOption { name: "x" } }; out.push(k.to_f64()) }
+    grid(move out, rows, cols)?
+}
+/// `OneHotEncoder`: a column of 0 and 1 per category. Unknown values are an error, or all
+/// zeros with `ignore_unknown`; `drop_first` leaves out each column's first category.
+pub fn Categories.one_hot(c: Categories, x: nd.Array<f64>, drop_first: bool = false, ignore_unknown: bool = false) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, c.values.len())?
+    let skip: u64 = if drop_first { 1 } else { 0 }
+    let wide: u64 = 0
+    for u in c.values { wide += u.len() - skip }
+    let out: Vec<f64> = []
+    for i in 0..rows { for j in 0..cols {
+        let hit = category(c.values[j], x.values()[i * cols + j])
+        if hit.is_none() && !ignore_unknown { fail Error.BadOption { name: "x" } }
+        for k in skip..c.values[j].len() { out.push(if hit == .Some(k) { 1.0 } else { 0.0 }) }
+    } }
+    grid(move out, rows, wide)?
+}
+/// `LabelEncoder`: numbers for text labels, by their sorted order.
+pub struct LabelEncoder { pub classes: Vec<str> }
+pub fn fit_labels(labels: [str]) -> LabelEncoder { let u = labels.to_vec(); u.sort(); u.dedup(); LabelEncoder { classes: move u } }
+pub fn LabelEncoder.transform(e: LabelEncoder, labels: [str]) -> Vec<i64> fails { Error } {
+    let at: Map<str, i64> = Map.new<str, i64>()
+    for i in 0..e.classes.len() { at.insert(e.classes[i].clone(), i.to_i64()) }
+    let out: Vec<i64> = []
+    for l in labels { let .Some(i) = at.lookup(l) else { fail Error.BadOption { name: "labels" } }; out.push(i) }
+    move out
+}
+pub fn LabelEncoder.inverse_transform(e: LabelEncoder, codes: [i64]) -> Vec<str> fails { Error } {
+    for c in codes { need(c >= 0 && c < e.classes.len().to_i64(), "codes")? }
+    [e.classes[c.to_u64()].clone() for c in codes]
+}
+
+@derive(Copy, std.Eq)
+pub enum Bins { Uniform, Quantile }
+/// Cuts each column into bins and gives the number of the bin.
+@derive(Copy)
+pub struct KBinsDiscretizer { pub n_bins: u64 = 5, pub strategy: Bins = .Quantile }
+pub struct Binned { pub edges: Vec<Vec<f64>> }
+pub fn KBinsDiscretizer.fit(o: KBinsDiscretizer, x: nd.Array<f64>) -> Binned fails { Error } {
+    need(o.n_bins >= 2, "n_bins")?
+    let (_, cols) = table(x)?
+    let edges: Vec<Vec<f64>> = []
+    for j in 0..cols {
+        let c = sorted(column(x, j))
+        let low = c[0]
+        let high = c[c.len() - 1]
+        let e: Vec<f64> = []
+        for b in 0..o.n_bins + 1 {
+            let q = if b == o.n_bins { 100.0 } else { b.to_f64() * (100.0 / o.n_bins.to_f64()) }
+            let t = if o.strategy == .Uniform { if b == o.n_bins { high } else { low + b.to_f64() * ((high - low) / o.n_bins.to_f64()) } } else { averaged(c, q) }
+            // Bins with next to nothing in them are merged, except the last, which holds the
+            // largest value.
+            if b == o.n_bins || e.is_empty() || t - e[e.len() - 1] > 1e-8 { e.push(t) }
+        }
+        edges.push(move e)
+    }
+    Binned { edges: move edges }
+}
+/// The value that `q` percent lie below, averaged where the count comes out whole (`averaged_inverted_cdf`).
+priv fn averaged(s: [f64], q: f64) -> f64 {
+    let at = q / 100.0 * s.len().to_f64()
+    let i = at.floor().to_u64()
+    if at > at.floor() { return s[std.num.min(i, s.len() - 1)] }
+    let a = s[if i == 0 { 0 } else { i - 1 }]
+    (a + s[std.num.min(i, s.len() - 1)]) / 2.0
+}
+pub fn Binned.transform(b: Binned, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, b.edges.len())?
+    let v = x.values()
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        let e = b.edges[i % cols].view_of()
+        let k: u64 = 0
+        for j in 1..std.num.max(e.len(), 1) { if j + 1 < e.len() && v[i] >= e[j] { k = j } }
+        out.push(k.to_f64())
+    }
+    grid(move out, rows, cols)?
+}
+
+/// Spreads each column evenly over 0 to 1, by its place among `n_quantiles` of the data.
+@derive(Copy)
+pub struct QuantileTransformer { pub n_quantiles: u64 = 1000 }
+pub struct Quantiles { priv marks: Vec<f64>, priv columns: Vec<Vec<f64>> }
+pub fn QuantileTransformer.fit(o: QuantileTransformer, x: nd.Array<f64>) -> Quantiles fails { Error } {
+    let (rows, cols) = table(x)?
+    let n = std.num.min(o.n_quantiles, rows)
+    need(n >= 2, "n_quantiles")?
+    let marks: Vec<f64> = [i.to_f64() / (n - 1).to_f64() for i in 0..n]
+    let columns: Vec<Vec<f64>> = []
+    for j in 0..cols { let c = sorted(column(x, j)); columns.push([averaged(c, q * 100.0) for q in marks]) }
+    Quantiles { marks: move marks, columns: move columns }
+}
+pub fn Quantiles.transform(m: Quantiles, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.columns.len())?
+    let v = x.values()
+    let n = m.marks.len()
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        let c = m.columns[i % cols].view_of()
+        if v[i] >= c[n - 1] { out.push(if v[i] == c[0] { 0.0 } else { 1.0 }); continue }
+        if v[i] <= c[0] { out.push(0.0); continue }
+        // Read the curve from both ends and average, which settles repeated values.
+        let back: Vec<f64> = [-c[n - 1 - k] for k in 0..n]
+        let marks: Vec<f64> = [-m.marks[n - 1 - k] for k in 0..n]
+        out.push(0.5 * (along(c, m.marks, v[i]) - along(back, marks, -v[i])))
+    }
+    grid(move out, rows, cols)?
+}
+
+/// Bends each column towards a normal distribution (Yeo-Johnson), then standardises it.
+pub struct PowerTransformer { pub lambdas: Vec<f64>, priv scaler: Scaler }
+pub fn fit_power(x: nd.Array<f64>) -> PowerTransformer fails { Error } {
+    let (rows, cols) = table(x)?
+    let lambdas: Vec<f64> = []
+    let bent: Vec<f64> = [0.0 for _ in 0..rows * cols]
+    for j in 0..cols {
+        let c = column(x, j)
+        let signs: f64 = 0.0
+        for t in c { signs += (if t < 0.0 { -1.0 } else { 1.0 }) * (1.0 + t.abs()).ln() }
+        // Golden-section search for the lowest loss.
+        let a: f64 = -10.0
+        let b: f64 = 10.0
+        let g: f64 = 0.6180339887498949
+        for _ in 0u64..90 { let p = b - g * (b - a); let q = a + g * (b - a); if bent_loss(c, signs, p) < bent_loss(c, signs, q) { b = q } else { a = p } }
+        let l = (a + b) / 2.0
+        for i in 0..rows { bent[i * cols + j] = yeo_johnson(c[i], l) }
+        lambdas.push(l)
+    }
+    PowerTransformer { lambdas: move lambdas, scaler: StandardScaler {}.fit(grid(move bent, rows, cols)?)? }
+}
+/// How far a column bent by `l` is from normal.
+priv fn bent_loss(c: [f64], signs: f64, l: f64) -> f64 {
+    let y: Vec<f64> = [yeo_johnson(t, l) for t in c]
+    let m = mean_of(y)
+    let s: f64 = 0.0
+    for t in y { s += (t - m) * (t - m) }
+    let n = c.len().to_f64()
+    n / 2.0 * (s / n).ln() - (l - 1.0) * signs
+}
+priv fn yeo_johnson(x: f64, l: f64) -> f64 {
+    if x >= 0.0 { return if l.abs() < 2.2e-16 { (1.0 + x).ln() } else { ((1.0 + x).pow(l) - 1.0) / l } }
+    if (l - 2.0).abs() < 2.2e-16 { -(1.0 - x).ln() } else { -((1.0 - x).pow(2.0 - l) - 1.0) / (2.0 - l) }
+}
+pub fn PowerTransformer.transform(p: PowerTransformer, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, p.lambdas.len())?
+    let v = x.values()
+    p.scaler.transform(grid([yeo_johnson(v[i], p.lambdas[i % cols]) for i in 0..v.len()], rows, cols)?)?
+}
+
+@derive(Copy, std.Eq)
+pub enum Fill { Mean, Median, MostFrequent, Constant(f64) }
+/// What to put in place of NaN in each column. A column with nothing but NaN is an error.
+pub struct Imputer { pub values: Vec<f64> }
+pub fn fit_imputer(x: nd.Array<f64>, strategy: Fill = .Mean) -> Imputer fails { Error } {
+    let (_, cols) = shape_of(x)?
+    let out: Vec<f64> = []
+    for j in 0..cols {
+        let c = [t for t in column(x, j) if t == t]
+        if strategy is .Constant(k) { out.push(k); continue }
+        if c.is_empty() { fail Error.BadShape }
+        out.push(match strategy {
+            .Median => median_of(c),
+            .MostFrequent => {
+                let s = sorted(c)
+                let best = s[0]
+                let most: u64 = 0
+                let run: u64 = 0
+                for i in 0..s.len() { run = if i > 0 && s[i] == s[i - 1] { run + 1 } else { 1 }; if run > most { most = run; best = s[i] } }
+                best
+            }
+            _ => mean_of(c),
+        })
+    }
+    Imputer { values: move out }
+}
+priv fn shape_of(x: nd.Array<f64>) -> (u64, u64) fails { Error } { let s = x.shape(); if s.len() != 2 || s[0] == 0 || s[1] == 0 { fail Error.BadShape }; (s[0], s[1]) }
+pub fn Imputer.transform(m: Imputer, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = shape_of(x)?
+    same_len(m.values.len(), cols)?
+    let v = x.values()
+    grid([if v[i] == v[i] { v[i] } else { m.values[i % cols] } for i in 0..v.len()], rows, cols)?
+}
+/// Fills each gap with the mean of that column in the `n_neighbors` rows of `known` closest in
+/// the columns both rows have.
+pub fn knn_impute(known: nd.Array<f64>, x: nd.Array<f64>, n_neighbors: u64 = 5) -> nd.Array<f64> fails { Error } {
+    let (n, cols) = shape_of(known)?
+    let (rows, wide) = shape_of(x)?
+    same_len(cols, wide)?
+    need(n_neighbors > 0, "n_neighbors")?
+    let k = known.values()
+    let v = x.values()
+    let out = v.to_vec()
+    for i in 0..rows {
+        let row = v[i * cols..i * cols + cols]
+        let far: Vec<f64> = []
+        for r in 0..n {
+            let s: f64 = 0.0
+            let both: f64 = 0.0
+            for j in 0..cols { let d = row[j] - k[r * cols + j]; if d == d { s += d * d; both += 1.0 } }
+            far.push(if both == 0.0 { std.f64.INFINITY } else { s * cols.to_f64() / both })
+        }
+        for j in 0..cols {
+            if row[j] == row[j] { continue }
+            let near = [r for r in 0..n if k[r * cols + j] == k[r * cols + j]]
+            if near.is_empty() { fail Error.BadShape }
+            std.slice.sort_by(mut near) { a, b => order(far[a], far[b]).then(a.cmp(b)) }
+            let usable = [r for r in near if far[r] < std.f64.INFINITY]
+            if !usable.is_empty() { near = move usable; near.truncate(n_neighbors) }
+            out[i * cols + j] = mean_of(nums([k[r * cols + j] for r in near]))
+        }
+    }
+    grid(move out, rows, cols)?
+}

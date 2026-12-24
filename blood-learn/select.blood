@@ -1,0 +1,287 @@
+/// Splitting data, cross-validation and choosing columns.
+namespace learn
+
+/// Row numbers to train on, and the rows held back to test on.
+@derive(std.Eq, std.Show)
+pub struct Fold { pub train: Vec<u64>, pub held: Vec<u64> }
+/// A fold that tests the rows marked true.
+priv fn fold_of(tested: [bool]) -> Fold { Fold { train: [i for i in 0..tested.len() if !tested[i]], held: [i for i in 0..tested.len() if tested[i]] } }
+
+/// Consecutive folds, or random ones if a `shuffle` seed is given. Random folds differ from
+/// scikit-learn's, whose generator is NumPy's.
+@derive(Copy)
+pub struct KFold { pub n_splits: u64 = 5, pub shuffle: Option<u64> = .None }
+pub fn KFold.split(o: KFold, rows: u64) -> Vec<Fold> fails { Error } {
+    need(o.n_splits >= 2 && o.n_splits <= rows, "n_splits")?
+    let line = [i for i in 0..rows]
+    if o.shuffle is .Some(seed) { let r = std.rand.seeded(seed); r.shuffle(mut line) }
+    let out: Vec<Fold> = []
+    let from: u64 = 0
+    for k in 0..o.n_splits {
+        let size = rows / o.n_splits + (if k < rows % o.n_splits { 1 } else { 0 })
+        let tested: Vec<bool> = [false for _ in 0..rows]
+        for i in line[from..from + size] { tested[i] = true }
+        out.push(fold_of(tested))
+        from += size
+    }
+    move out
+}
+/// Folds that each hold about the same share of every class.
+@derive(Copy)
+pub struct StratifiedKFold { pub n_splits: u64 = 5 }
+pub fn StratifiedKFold.split(o: StratifiedKFold, y: [i64]) -> Vec<Fold> fails { Error } {
+    let n = o.n_splits
+    need(n >= 2 && n <= y.len(), "n_splits")?
+    // Number classes by first appearance, and deal the sorted labels out in turn.
+    let (_, codes) = classes_of(y)
+    let seen: Vec<u64> = []
+    for c in codes { if !seen.contains(c) { seen.push(c) } }
+    let place: Vec<u64> = [0u64 for _ in 0..seen.len()]
+    for i in 0..seen.len() { place[seen[i]] = i }
+    let line = [place[c] for c in codes]
+    let dealt = line.clone()
+    dealt.sort()
+    let most: u64 = 0
+    let share: Vec<Vec<u64>> = [[0u64 for _ in 0..seen.len()] for _ in 0..n]
+    let sizes: Vec<u64> = [0u64 for _ in 0..seen.len()]
+    for i in 0..dealt.len() { share[i % n][dealt[i]] += 1; sizes[dealt[i]] += 1; most = std.num.max(most, sizes[dealt[i]]) }
+    need(most >= n, "n_splits")?
+    // Each class fills the folds one after another.
+    let now: Vec<u64> = [0u64 for _ in 0..seen.len()]
+    let at: Vec<u64> = []
+    for c in line {
+        while share[now[c]][c] == 0 { now[c] += 1 }
+        share[now[c]][c] -= 1
+        at.push(now[c])
+    }
+    [fold_of(flags([f == k for f in at])) for k in 0..n]
+}
+/// Folds that never split a group: the largest groups go first, each to the emptiest fold.
+@derive(Copy)
+pub struct GroupKFold { pub n_splits: u64 = 5 }
+pub fn GroupKFold.split(o: GroupKFold, groups: [i64]) -> Vec<Fold> fails { Error } {
+    let (names, codes) = classes_of(groups)
+    need(o.n_splits >= 2 && o.n_splits <= names.len(), "n_splits")?
+    let sizes: Vec<u64> = [0u64 for _ in 0..names.len()]
+    for c in codes { sizes[c] += 1 }
+    let line = [i for i in 0..names.len()]
+    std.slice.sort_by(mut line) { a, b => sizes[b].cmp(sizes[a]).then(b.cmp(a)) }
+    let full: Vec<u64> = [0u64 for _ in 0..o.n_splits]
+    let home: Vec<u64> = [0u64 for _ in 0..names.len()]
+    for g in line {
+        let k: u64 = 0
+        for f in 1..full.len() { if full[f] < full[k] { k = f } }
+        full[k] += sizes[g]
+        home[g] = k
+    }
+    [fold_of(flags([home[c] == k for c in codes])) for k in 0..o.n_splits]
+}
+/// Folds that always test on rows after the ones they train on.
+@derive(Copy)
+pub struct TimeSeriesSplit { pub n_splits: u64 = 5, pub gap: u64 = 0 }
+pub fn TimeSeriesSplit.split(o: TimeSeriesSplit, rows: u64) -> Vec<Fold> fails { Error } {
+    let size = rows / (o.n_splits + 1)
+    need(o.n_splits >= 2 && size > 0 && rows > size * o.n_splits + o.gap, "n_splits")?
+    let first = rows - size * o.n_splits
+    [Fold { train: [i for i in 0..first + k * size - o.gap], held: [i for i in first + k * size..first + (k + 1) * size] } for k in 0..o.n_splits]
+}
+/// One fold per row.
+pub fn leave_one_out(rows: u64) -> Vec<Fold> fails { Error } { KFold { n_splits: rows }.split(rows)? }
+
+/// Shuffles the rows and splits them. The test share is rounded up. With `stratify`, each
+/// class is split on its own.
+pub fn train_test_split(rows: u64, test_size: f64 = 0.25, seed: u64 = 0) -> Fold fails { Error } {
+    need(test_size > 0.0 && test_size < 1.0, "test_size")?
+    let n = (rows.to_f64() * test_size).ceil().to_u64()
+    if n == 0 || n >= rows { fail Error.BadShape }
+    let line = [i for i in 0..rows]
+    let r = std.rand.seeded(seed)
+    r.shuffle(mut line)
+    Fold { train: line[n..rows].to_vec(), held: line[0..n].to_vec() }
+}
+pub fn train_test_split_stratified(y: [i64], test_size: f64 = 0.25, seed: u64 = 0) -> Fold fails { Error } {
+    need(test_size > 0.0 && test_size < 1.0, "test_size")?
+    let (classes, codes) = classes_of(y)
+    let out = Fold { train: [], held: [] }
+    let r = std.rand.seeded(seed)
+    for k in 0..classes.len() {
+        let line = [i for i in 0..y.len() if codes[i] == k]
+        r.shuffle(mut line)
+        let n = std.num.clamp((line.len().to_f64() * test_size).round().to_u64(), 1, line.len())
+        need(n < line.len(), "test_size")?
+        for i in 0..line.len() { if i < n { out.held.push(line[i]) } else { out.train.push(line[i]) } }
+    }
+    r.shuffle(mut out.train)
+    r.shuffle(mut out.held)
+    move out
+}
+
+/// Runs `score` on every fold, given the training rows, their answers, the test rows and
+/// theirs:
+/// `cross_val_score(x, y, folds) { a, b, c, d => learn.r2_score(d, learn.Ridge {}.fit(a, b)?.predict(c)?)? }?`
+pub fn cross_val_score<T: nd.Elem + std.Copy>(x: nd.Array<f64>, y: [T], folds: [Fold], score: (nd.Array<f64>, [T], nd.Array<f64>, [T]) -> f64 fails E) -> Vec<f64> fails { Error, E } {
+    let (rows, _) = table(x)?
+    same_len(rows, y.len())?
+    let out: Vec<f64> = []
+    for f in folds { out.push(score(take_rows(x, f.train)?, take(y, f.train), take_rows(x, f.held)?, take(y, f.held))?) }
+    move out
+}
+
+/// Columns whose variance is above `threshold`.
+pub fn variance_threshold(x: nd.Array<f64>, threshold: f64 = 0.0) -> Vec<u64> fails { Error } {
+    let (rows, cols) = table(x)?
+    let v = x.values()
+    let means = column_means(v, rows, cols)
+    let out: Vec<u64> = []
+    for j in 0..cols {
+        let s: f64 = 0.0
+        let same = true
+        for i in 0..rows { let d = v[i * cols + j] - means[j]; s += d * d; if v[i * cols + j] != v[j] { same = false } }
+        if !same && s / rows.to_f64() > threshold { out.push(j) }
+    }
+    move out
+}
+/// How well each column alone tells the classes apart: the F statistic and its p-value.
+pub fn f_classif(x: nd.Array<f64>, y: [i64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let v = x.values()
+    let k = classes.len()
+    let sizes: Vec<f64> = [0.0 for _ in 0..k]
+    for c in codes { sizes[c] += 1.0 }
+    let f: Vec<f64> = []
+    let p: Vec<f64> = []
+    let low = (k - 1).to_f64()
+    let high = (rows - k).to_f64()
+    for j in 0..cols {
+        let mean: f64 = 0.0
+        let means: Vec<f64> = [0.0 for _ in 0..k]
+        for i in 0..rows { mean += v[i * cols + j]; means[codes[i]] += v[i * cols + j] }
+        mean /= rows.to_f64()
+        let between: f64 = 0.0
+        let within: f64 = 0.0
+        for c in 0..k { means[c] /= sizes[c]; between += sizes[c] * (means[c] - mean) * (means[c] - mean) }
+        for i in 0..rows { let d = v[i * cols + j] - means[codes[i]]; within += d * d }
+        let s = (between / low) / (within / high)
+        f.push(s)
+        p.push(f_above(s, low, high))
+    }
+    (move f, move p)
+}
+/// How well each column alone predicts `y` along a line: the F statistic and its p-value.
+pub fn f_regression(x: nd.Array<f64>, y: [f64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let c = centre(x, y, true)?
+    let f: Vec<f64> = []
+    let p: Vec<f64> = []
+    let free = c.rows.to_f64() - 2.0
+    for j in 0..c.cols {
+        let xy: f64 = 0.0
+        let xx: f64 = 0.0
+        for i in 0..c.rows { let a = c.a[i * c.cols + j]; xy += a * c.b[i]; xx += a * a }
+        let r = xy / (xx * dot(c.b, c.b)).sqrt()
+        let s = r * r / (1.0 - r * r) * free
+        f.push(s)
+        p.push(f_above(s, 1.0, free))
+    }
+    (move f, move p)
+}
+/// Chi-squared statistic between each column of counts and the classes, and its p-value.
+pub fn chi2(x: nd.Array<f64>, y: [i64]) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let v = x.values()
+    let k = classes.len()
+    let share: Vec<f64> = [0.0 for _ in 0..k]
+    for c in codes { share[c] += 1.0 / rows.to_f64() }
+    let f: Vec<f64> = []
+    let p: Vec<f64> = []
+    for j in 0..cols {
+        let seen: Vec<f64> = [0.0 for _ in 0..k]
+        let all: f64 = 0.0
+        for i in 0..rows { let t = v[i * cols + j]; need(t >= 0.0, "x")?; seen[codes[i]] += t; all += t }
+        let s: f64 = 0.0
+        for c in 0..k { let want = share[c] * all; s += (seen[c] - want) * (seen[c] - want) / want }
+        f.push(s)
+        p.push(if s != s { std.f64.NAN } else { 1.0 - gamma_below((k - 1).to_f64() / 2.0, s / 2.0) })
+    }
+    (move f, move p)
+}
+/// The columns with the `k` highest scores, in their own order. Later columns win ties.
+pub fn select_k_best(scores: [f64], k: u64) -> Vec<u64> {
+    let line = [i for i in 0..scores.len()]
+    let of: Vec<f64> = [if s == s { s } else { -1.7976931348623157e308 } for s in scores]
+    std.slice.sort_by(mut line) { a, b => order(of[b], of[a]).then(b.cmp(a)) }
+    line.truncate(k)
+    line.sort()
+    move line
+}
+/// The chosen columns of a table.
+pub fn take_columns(x: nd.Array<f64>, columns: [u64]) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    for c in columns { if c >= cols { fail Error.BadLength { expected: cols, actual: c } } }
+    let v = x.values()
+    let out: Vec<f64> = []
+    for i in 0..rows { for c in columns { out.push(v[i * cols + c]) } }
+    grid(move out, rows, columns.len())?
+}
+
+/// Logarithm of the gamma function for positive numbers (Lanczos).
+priv fn log_gamma(x: f64) -> f64 {
+    let c: [f64; 9] = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+    if x < 0.5 { return (std.f64.PI / (std.f64.PI * x).sin()).ln() - log_gamma(1.0 - x) }
+    let y = x - 1.0
+    let s = c[0]
+    for i in 1u64..9 { s += c[i] / (y + i.to_f64()) }
+    let t = y + 7.5
+    0.5 * (2.0 * std.f64.PI).ln() + (y + 0.5) * t.ln() - t + s.ln()
+}
+/// Share of a gamma distribution of shape `a` below `x`.
+priv fn gamma_below(a: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let front = (a * x.ln() - x - log_gamma(a)).exp()
+    if x < a + 1.0 {
+        let t = 1.0 / a
+        let s = t
+        let k = a
+        for _ in 0u64..1000 { k += 1.0; t *= x / k; s += t; if t < s * 1e-17 { break } }
+        return s * front
+    }
+    let b = x + 1.0 - a
+    let c: f64 = 1e300
+    let d = 1.0 / b
+    let h = d
+    for i in 1u64..1000 {
+        let n = -(i.to_f64()) * (i.to_f64() - a)
+        b += 2.0
+        d = 1.0 / (n * d + b)
+        c = b + n / c
+        h *= d * c
+        if (d * c - 1.0).abs() < 1e-16 { break }
+    }
+    1.0 - front * h
+}
+/// Chance that an F-distributed number is above `f`.
+priv fn f_above(f: f64, a: f64, b: f64) -> f64 { if f != f { std.f64.NAN } else if f == std.f64.INFINITY { 0.0 } else { beta_below(b / 2.0, a / 2.0, b / (b + a * f)) } }
+/// Share of a beta distribution below `x`.
+priv fn beta_below(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    if x > (a + 1.0) / (a + b + 2.0) { return 1.0 - beta_below(b, a, 1.0 - x) }
+    let front = (log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp() / a
+    let c: f64 = 1.0
+    let d = 1.0 / (1.0 - (a + b) * x / (a + 1.0))
+    let h = d
+    for m in 1u64..1000 {
+        let k = m.to_f64()
+        let up = k * (b - k) * x / ((a + 2.0 * k - 1.0) * (a + 2.0 * k))
+        d = 1.0 / (1.0 + up * d)
+        c = 1.0 + up / c
+        h *= d * c
+        let down = -(a + k) * (a + b + k) * x / ((a + 2.0 * k) * (a + 2.0 * k + 1.0))
+        d = 1.0 / (1.0 + down * d)
+        c = 1.0 + down / c
+        h *= d * c
+        if (d * c - 1.0).abs() < 1e-16 { break }
+    }
+    front * h
+}

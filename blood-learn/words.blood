@@ -1,0 +1,70 @@
+/// Turning texts into numbers.
+namespace learn
+
+/// Counts words, or runs of `min_n` to `max_n` words. A word is two or more letters, digits or
+/// underscores. Words in fewer than `min_df` texts, or in more than the share `max_df`, are
+/// left out.
+@derive(Copy)
+pub struct CountVectorizer { pub lowercase: bool = true, pub min_n: u64 = 1, pub max_n: u64 = 1, pub min_df: u64 = 1, pub max_df: f64 = 1.0, pub binary: bool = false }
+/// `vocabulary` is sorted, and gives the word of each column.
+pub struct Vocabulary { pub vocabulary: Vec<str>, priv o: CountVectorizer }
+priv fn is_word(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) || c == '_' }
+priv fn grams(o: CountVectorizer, text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let now = ""
+    let size: u64 = 0
+    let clean = if o.lowercase { std.text.lower(text) } else { text.clone() }
+    for c in clean.chars() {
+        if is_word(c) { now.push_char(c); size += 1; continue }
+        if size > 1 { words.push(now.clone()) }
+        now = ""
+        size = 0
+    }
+    if size > 1 { words.push(move now) }
+    let out: Vec<str> = []
+    for n in o.min_n..o.max_n + 1 { for i in 0..words.len() { if i + n <= words.len() { out.push(std.text.join(words[i..i + n].to_vec(), " ")) } } }
+    move out
+}
+pub fn CountVectorizer.fit(o: CountVectorizer, texts: [str]) -> Vocabulary fails { Error } {
+    need(o.min_n > 0 && o.min_n <= o.max_n, "min_n")?
+    need(o.max_df >= 0.0 && o.max_df <= 1.0, "max_df")?
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for t in texts {
+        let g = grams(o, t)
+        g.sort()
+        g.dedup()
+        for w in g { let n = seen.lookup(w) ?? 0; seen.insert(w.clone(), n + 1) }
+    }
+    let kept: Vec<str> = []
+    for (w, n) in seen.entries() { if n >= o.min_df && n.to_f64() <= o.max_df * texts.len().to_f64() { kept.push(w.clone()) } }
+    if kept.is_empty() { fail Error.BadShape }
+    kept.sort()
+    Vocabulary { vocabulary: move kept, o }
+}
+/// A row per text and a column per word.
+pub fn Vocabulary.transform(m: Vocabulary, texts: [str]) -> nd.Array<f64> fails { Error } {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..m.vocabulary.len() { at.insert(m.vocabulary[i].clone(), i) }
+    let k = m.vocabulary.len()
+    let out: Vec<f64> = [0.0 for _ in 0..texts.len() * k]
+    for i in 0..texts.len() { for w in grams(m.o, texts[i]) { if at.lookup(w) is .Some(j) { out[i * k + j] = if m.o.binary { 1.0 } else { out[i * k + j] + 1.0 } } } }
+    grid(move out, texts.len(), k)?
+}
+/// Weighs counts so that words found in few texts matter more.
+@derive(Copy)
+pub struct TfidfTransformer { pub norm: Option<Norm> = .Some(.L2), pub use_idf: bool = true, pub smooth_idf: bool = true, pub sublinear_tf: bool = false }
+pub struct Tfidf { pub idf: Vec<f64>, priv o: TfidfTransformer }
+pub fn TfidfTransformer.fit(o: TfidfTransformer, counts: nd.Array<f64>) -> Tfidf fails { Error } {
+    let (rows, cols) = table(counts)?
+    let df: Vec<f64> = [0.0 for _ in 0..cols]
+    let v = counts.values()
+    for i in 0..v.len() { if v[i] != 0.0 { df[i % cols] += 1.0 } }
+    let more = if o.smooth_idf { 1.0 } else { 0.0 }
+    Tfidf { idf: [if o.use_idf { ((rows.to_f64() + more) / (d + more)).ln() + 1.0 } else { 1.0 } for d in df], o }
+}
+pub fn Tfidf.transform(m: Tfidf, counts: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(counts, m.idf.len())?
+    let v = counts.values()
+    let x = grid([if v[i] == 0.0 { 0.0 } else { (if m.o.sublinear_tf { v[i].ln() + 1.0 } else { v[i] }) * m.idf[i % cols] } for i in 0..v.len()], rows, cols)?
+    if m.o.norm is .Some(n) { normalize(x, n)? } else { move x }
+}

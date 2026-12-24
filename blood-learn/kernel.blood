@@ -1,0 +1,222 @@
+/// Support vector machines, Gaussian processes and other models built on kernels.
+namespace learn
+
+@derive(Copy, std.Eq)
+pub enum Kernel {
+    Linear,
+    Rbf { gamma: f64 },
+    Poly { gamma: f64, degree: f64 = 3.0, coef0: f64 = 0.0 },
+    Sigmoid { gamma: f64, coef0: f64 = 0.0 },
+}
+priv fn affinity(a: [f64], b: [f64], k: Kernel) -> f64 {
+    match k {
+        .Linear => dot(a, b),
+        .Rbf { gamma } => (-gamma * squared(a, b)).exp(),
+        .Poly { gamma, degree, coef0 } => (gamma * dot(a, b) + coef0).pow(degree),
+        .Sigmoid { gamma, coef0 } => (gamma * dot(a, b) + coef0).tanh(),
+    }
+}
+/// `gamma="scale"`: one over the number of columns times the variance of all values.
+pub fn gamma_scale(x: nd.Array<f64>) -> f64 fails { Error } {
+    let (_, cols) = table(x)?
+    let m = mean_of(x.values())
+    let s: f64 = 0.0
+    for t in x.values() { s += (t - m) * (t - m) }
+    let var = s / x.values().len().to_f64()
+    if var == 0.0 { 1.0 } else { 1.0 / (cols.to_f64() * var) }
+}
+/// Kernel values between the rows of `a` and of `b`.
+pub fn kernel_matrix(a: nd.Array<f64>, b: nd.Array<f64>, kernel: Kernel) -> nd.Array<f64> fails { Error } {
+    let (n, cols) = table(a)?
+    let (m, _) = table_like(b, cols)?
+    let out: Vec<f64> = Vec.with_capacity<f64>(n * m)
+    for i in 0..n { for j in 0..m { out.push(affinity(a.values()[i * cols..i * cols + cols], b.values()[j * cols..j * cols + cols], kernel)) } }
+    grid(move out, n, m)?
+}
+
+/// Finds the `a` in `0..=c` with `sum(s * a) = 0` that minimises `a Q a / 2 + p a`, moving
+/// the two entries that promise most at each step. `q(i, j)` is without the signs. Also gives
+/// the offset.
+priv fn smo(q: (u64, u64) -> f64 from {}, s: [f64], p: [f64], c: f64, tol: f64) -> (Vec<f64>, f64) fails { Error } {
+    let n = s.len()
+    let a: Vec<f64> = [0.0 for _ in 0..n]
+    let g = p.to_vec()
+    let own: Vec<f64> = [q(i, i) for i in 0..n]
+    for _ in 0..std.num.max(10000000u64, 100 * n) {
+        let i = NOWHERE
+        let top = -std.f64.INFINITY
+        for t in 0..n { if (if s[t] > 0.0 { a[t] < c } else { a[t] > 0.0 }) && -s[t] * g[t] >= top { top = -s[t] * g[t]; i = t } }
+        let j = NOWHERE
+        let low = std.f64.INFINITY
+        let best = std.f64.INFINITY
+        if i != NOWHERE { for t in 0..n {
+            if !(if s[t] > 0.0 { a[t] > 0.0 } else { a[t] < c }) { continue }
+            let v = -s[t] * g[t]
+            low = std.f64.min(low, v)
+            let d = top - v
+            if d > 0.0 {
+                let bend = own[i] + own[t] - 2.0 * q(i, t)
+                let score = -d * d / (if bend > 0.0 { bend } else { 1e-12 })
+                if score <= best { best = score; j = t }
+            }
+        } }
+        if j == NOWHERE || top - low < tol {
+            // The offset is the mean over entries strictly inside, or the middle of its range.
+            let sum: f64 = 0.0
+            let free: f64 = 0.0
+            let ub = std.f64.INFINITY
+            let lb = -std.f64.INFINITY
+            for t in 0..n {
+                let y = s[t] * g[t]
+                if a[t] >= c { if s[t] < 0.0 { ub = std.f64.min(ub, y) } else { lb = std.f64.max(lb, y) } }
+                else if a[t] <= 0.0 { if s[t] > 0.0 { ub = std.f64.min(ub, y) } else { lb = std.f64.max(lb, y) } }
+                else { sum += y; free += 1.0 }
+            }
+            return (move a, if free > 0.0 { -sum / free } else { -(ub + lb) / 2.0 })
+        }
+        let bend = own[i] + own[j] - 2.0 * q(i, j)
+        // Move both along the line that keeps the sum, then clip to the box.
+        let d = (top + s[j] * g[j]) / (if bend > 0.0 { bend } else { 1e-12 })
+        let room_i = if s[i] > 0.0 { c - a[i] } else { a[i] }
+        let room_j = if s[j] > 0.0 { a[j] } else { c - a[j] }
+        d = std.f64.min(d, std.f64.min(room_i, room_j))
+        let ai = a[i]
+        let aj = a[j]
+        a[i] = if d == room_i { if s[i] > 0.0 { c } else { 0.0 } } else { ai + s[i] * d }
+        a[j] = if d == room_j { if s[j] > 0.0 { 0.0 } else { c } } else { aj - s[j] * d }
+        let di = s[i] * (a[i] - ai)
+        let dj = s[j] * (a[j] - aj)
+        for t in 0..n { g[t] += s[t] * (q(i, t) * di + q(j, t) * dj) }
+    }
+    fail Error.NotConverged
+}
+
+/// Support vector classifier. More than two classes are settled by a vote over every pair.
+/// `kernel` defaults to `Rbf` with `gamma_scale`.
+@derive(Copy)
+pub struct SVC { pub c: f64 = 1.0, pub kernel: Option<Kernel> = .None, pub tol: f64 = 0.001 }
+priv struct Duel { rows: Vec<u64>, pull: Vec<f64>, offset: f64 }
+pub struct SvcModel { pub classes: Vec<i64>, priv x: nd.Array<f64>, priv kernel: Kernel, priv duels: Vec<Duel> }
+pub fn SVC.fit(o: SVC, x: nd.Array<f64>, y: [i64]) -> SvcModel fails { Error } {
+    need(o.c > 0.0, "c")?
+    need(o.tol > 0.0, "tol")?
+    let (rows, _) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let kernel = if o.kernel is .Some(k) { k } else { Kernel.Rbf { gamma: gamma_scale(x)? } }
+    let all = kernel_matrix(x, x, kernel)?
+    let g = all.values()
+    let duels: Vec<Duel> = []
+    for a in 0..classes.len() { for b in a + 1..classes.len() {
+        // The first class of a pair is the positive one, and its rows go first, as in libsvm.
+        let line = [i for i in 0..rows if codes[i] == a]
+        let many = line.len()
+        for i in 0..rows { if codes[i] == b { line.push(i) } }
+        let s: Vec<f64> = [if i < many { 1.0 } else { -1.0 } for i in 0..line.len()]
+        let (w, offset) = smo({ i, j => g[line[i] * rows + line[j]] }, s, nums([-1.0 for _ in line]), o.c, o.tol)?
+        let used = [i for i in 0..line.len() if w[i] > 0.0]
+        duels.push(Duel { rows: [line[i] for i in used], pull: [s[i] * w[i] for i in used], offset })
+    } }
+    SvcModel { classes: move classes, x: x.clone(), kernel, duels: move duels }
+}
+priv fn duel_score(m: SvcModel, d: Duel, row: [f64]) -> f64 {
+    let n = row.len()
+    let s = d.offset
+    for i in 0..d.rows.len() { s += d.pull[i] * affinity(m.x.values()[d.rows[i] * n..d.rows[i] * n + n], row, m.kernel) }
+    s
+}
+/// For two classes: positive means the second one.
+pub fn SvcModel.decision_function(m: SvcModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, n) = table_like(x, m.x.shape()[1])?
+    need(m.classes.len() == 2, "classes")?
+    [-duel_score(m, m.duels[0], x.values()[i * n..i * n + n]) for i in 0..rows]
+}
+pub fn SvcModel.predict(m: SvcModel, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+    let (rows, n) = table_like(x, m.x.shape()[1])?
+    let k = m.classes.len()
+    let out: Vec<i64> = []
+    for i in 0..rows {
+        let votes: Vec<f64> = [0.0 for _ in 0..k]
+        let at: u64 = 0
+        for a in 0..k { for b in a + 1..k { if duel_score(m, m.duels[at], x.values()[i * n..i * n + n]) > 0.0 { votes[a] += 1.0 } else { votes[b] += 1.0 }; at += 1 } }
+        out.push(m.classes[argmax(votes)])
+    }
+    move out
+}
+/// The rows that hold up a border, in order.
+pub fn SvcModel.support(m: SvcModel) -> Vec<u64> { let all: Vec<u64> = []; for d in m.duels { for r in d.rows { all.push(r) } }; all.sort(); all.dedup(); move all }
+
+/// A model that weighs its kernel with each kept row.
+pub struct KernelModel { priv x: nd.Array<f64>, priv kernel: Kernel, pub dual: Vec<f64>, pub intercept: f64 }
+pub fn KernelModel.predict(m: KernelModel, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, n) = table_like(x, m.x.shape()[1])?
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let s = m.intercept
+        for r in 0..m.dual.len() { if m.dual[r] != 0.0 { s += m.dual[r] * affinity(m.x.values()[r * n..r * n + n], x.values()[i * n..i * n + n], m.kernel) } }
+        out.push(s)
+    }
+    move out
+}
+/// Support vector regression: misses below `epsilon` cost nothing.
+@derive(Copy)
+pub struct SVR { pub c: f64 = 1.0, pub epsilon: f64 = 0.1, pub kernel: Option<Kernel> = .None, pub tol: f64 = 0.001 }
+pub fn SVR.fit(o: SVR, x: nd.Array<f64>, y: [f64]) -> KernelModel fails { Error } {
+    need(o.c > 0.0, "c")?
+    need(o.epsilon >= 0.0, "epsilon")?
+    let (n, _) = table(x)?
+    same_len(n, y.len())?
+    all_finite(y)?
+    let kernel = if o.kernel is .Some(k) { k } else { Kernel.Rbf { gamma: gamma_scale(x)? } }
+    let all = kernel_matrix(x, x, kernel)?
+    let g = all.values()
+    // Each row appears twice: once pushing up, once pushing down.
+    let s: Vec<f64> = [if i < n { 1.0 } else { -1.0 } for i in 0..2 * n]
+    let p: Vec<f64> = [if i < n { o.epsilon - y[i] } else { o.epsilon + y[i - n] } for i in 0..2 * n]
+    let (a, offset) = smo({ i, j => g[(i % n) * n + j % n] }, s, p, o.c, o.tol)?
+    KernelModel { x: x.clone(), kernel, dual: [a[i] - a[i + n] for i in 0..n], intercept: offset }
+}
+/// Ridge regression in the space of a kernel.
+@derive(Copy)
+pub struct KernelRidge { pub alpha: f64 = 1.0, pub kernel: Kernel = .Linear }
+pub fn KernelRidge.fit(o: KernelRidge, x: nd.Array<f64>, y: [f64]) -> KernelModel fails { Error } {
+    need(o.alpha > 0.0, "alpha")?
+    let (n, _) = table(x)?
+    same_len(n, y.len())?
+    all_finite(y)?
+    let k = kernel_matrix(x, x, o.kernel)?.values().to_vec()
+    for i in 0..n { k[i * n + i] += o.alpha }
+    KernelModel { x: x.clone(), kernel: o.kernel, dual: solve_spd(move k, n, y.to_vec())?, intercept: 0.0 }
+}
+/// Regression by a Gaussian process with a fixed `RBF(length_scale)` kernel and noise `alpha`.
+@derive(Copy)
+pub struct GaussianProcessRegressor { pub length_scale: f64 = 1.0, pub alpha: f64 = 1e-10 }
+pub struct GaussianProcess { priv x: nd.Array<f64>, priv kernel: Kernel, priv l: Vec<f64>, priv dual: Vec<f64>, pub log_marginal_likelihood: f64 }
+pub fn GaussianProcessRegressor.fit(o: GaussianProcessRegressor, x: nd.Array<f64>, y: [f64]) -> GaussianProcess fails { Error } {
+    need(o.length_scale > 0.0, "length_scale")?
+    need(o.alpha >= 0.0, "alpha")?
+    let (n, _) = table(x)?
+    same_len(n, y.len())?
+    all_finite(y)?
+    let kernel = Kernel.Rbf { gamma: 0.5 / (o.length_scale * o.length_scale) }
+    let k = kernel_matrix(x, x, kernel)?.values().to_vec()
+    for i in 0..n { k[i * n + i] += o.alpha }
+    let l = cholesky(move k, n)?
+    let dual = backward(l, n, forward(l, n, y.to_vec()))
+    let s = -0.5 * dot(y, dual) - 0.5 * n.to_f64() * (2.0 * std.f64.PI).ln()
+    for i in 0..n { s -= l[i * n + i].ln() }
+    GaussianProcess { x: x.clone(), kernel, l: move l, dual: move dual, log_marginal_likelihood: s }
+}
+/// The expected values and their standard deviations.
+pub fn GaussianProcess.predict(m: GaussianProcess, x: nd.Array<f64>) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let k = kernel_matrix(x, m.x, m.kernel)?
+    let n = m.dual.len()
+    let mean: Vec<f64> = []
+    let spread: Vec<f64> = []
+    for i in 0..x.shape()[0] {
+        let row = k.values()[i * n..i * n + n]
+        mean.push(dot(row, m.dual))
+        let z = forward(m.l, n, row.to_vec())
+        spread.push(std.f64.max(1.0 - dot(z, z), 0.0).sqrt())
+    }
+    (move mean, move spread)
+}

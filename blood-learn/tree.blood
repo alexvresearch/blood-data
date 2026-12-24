@@ -1,109 +1,379 @@
-/// Decision-tree classifier.
+/// Decision trees, and forests and boosting built from them.
 namespace learn
 
-priv enum Node {
-    Leaf { label: u64 },
-    /// Rows with `x[feature] <= cut` go to node `left`, the rest to node `right`.
-    Split { feature: u64, cut: f64, left: u64, right: u64 },
-}
-
-pub struct Tree { priv nodes: Vec<Node>, priv cols: u64 }
-
-/// Fits a tree by choosing, at each node, the split with the lowest Gini impurity. Ties go to
-/// the earlier column, then the lower cut. Growth stops when a node holds one class, reaches
-/// `max_depth`, or cannot be split with `min_leaf` rows on both sides.
-pub fn fit_tree(x: nd.Array<f64>, labels: [u64], max_depth: u64 = 16, min_leaf: u64 = 1) -> Tree
-    fails { Error }
-{
-    let (rows, cols) = table(x)?
-    if labels.len() != rows { fail Error.BadLength { expected: rows, actual: labels.len() } }
-    if min_leaf == 0 { fail Error.BadOption { name: "min_leaf" } }
-    let names = labels.to_vec()
-    names.sort()
-    names.dedup()
-    let ids: Map<u64, u64> = Map.new<u64, u64>()
-    for i in 0..names.len() { ids.insert(names[i], i) }
-    let class = [ids.lookup(l) ?? 0 for l in labels]
-    let t = Tree { nodes: [Node.Leaf { label: 0 }], cols }
-    // Each job is (node to fill, its depth, its rows).
-    let jobs: Vec<(u64, u64, Vec<u64>)> = [(0, 0, [i for i in 0..rows])]
-    while !jobs.is_empty() {
-        let (at, depth, here) = jobs.pop() ?? (0, 0, [])
-        let tally: Vec<u64> = [0u64 for _ in 0..names.len()]
-        for r in here { tally[class[r]] = tally[class[r]] + 1 }
-        let top: u64 = 0
-        for c in 0..tally.len() { if tally[c] > tally[top] { top = c } }
-        let best: Option<Cut> = .None
-        if tally[top] < here.len() && depth < max_depth {
-            best = best_cut(x.values(), cols, class, here, tally, min_leaf)
-        }
-        let .Some(cut) = best else {
-            t.nodes[at] = Node.Leaf { label: names[top] }
-            continue
-        }
-        let v = x.values()
-        let low = [r for r in here if v[r * cols + cut.feature] <= cut.at]
-        let high = [r for r in here if v[r * cols + cut.feature] > cut.at]
-        let left = t.nodes.len()
-        t.nodes.push(Node.Leaf { label: 0 })
-        t.nodes.push(Node.Leaf { label: 0 })
-        t.nodes[at] = Node.Split { feature: cut.feature, cut: cut.at, left, right: left + 1 }
-        jobs.push((left, depth + 1, move low))
-        jobs.push((left + 1, depth + 1, move high))
-    }
-    move t
-}
-
+@derive(Copy, std.Eq)
+pub enum Criterion { Gini, Entropy }
 @derive(Copy)
-priv struct Cut { feature: u64, at: f64, score: f64 }
+priv struct Node { feature: u64, cut: f64, left: u64, right: u64, size: f64, impurity: f64 }
+/// A fitted tree. Rows with `x[feature] <= cut` go left.
+priv struct Tree { nodes: Vec<Node>, values: Vec<f64>, k: u64, cols: u64 }
+/// What stops a tree from growing.
+@derive(Copy)
+priv struct Limits { depth: u64, split: u64, leaf: u64, features: u64, gain: f64, random_cuts: bool }
+@derive(Copy)
+priv struct Cut { feature: u64, at: f64, gain: f64 }
 
-/// The split maximizing `sum(count^2) / size` over both sides, which minimizes Gini impurity.
-priv fn best_cut(v: [f64], cols: u64, class: [u64], here: [u64], tally: [u64], min_leaf: u64) -> Option<Cut> {
-    let best: Option<Cut> = .None
-    let n = here.len()
-    for f in 0..cols {
-        let order = [(v[r * cols + f], class[r]) for r in here]
-        std.slice.sort_by(mut order) { a, b =>
-            if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
-        }
-        let low: Vec<u64> = [0u64 for _ in 0..tally.len()]
-        let high = tally.to_vec()
-        let low_sq: u64 = 0
-        let high_sq: u64 = 0
-        for c in tally { high_sq = high_sq + c * c }
-        for i in 1..n {
-            // Moving one row across changes a squared count by an odd number.
-            let c = order[i - 1].1
-            low_sq = low_sq + 2 * low[c] + 1
-            high_sq = high_sq - (2 * high[c] - 1)
-            low[c] = low[c] + 1
-            high[c] = high[c] - 1
-            let a = order[i - 1].0
-            let b = order[i].0
-            if a == b || i < min_leaf || n - i < min_leaf { continue }
-            let score = low_sq.to_f64() / i.to_f64() + high_sq.to_f64() / (n - i).to_f64()
-            if best is .Some(old) && score <= old.score + 1e-12 * n.to_f64() { continue }
-            // Halving first avoids overflow; rounding must not push the cut up to `b`.
-            let mid = a * 0.5 + b * 0.5
-            best = .Some(Cut { feature: f, at: if mid >= a && mid < b { mid } else { a }, score })
-        }
-    }
-    best
+/// How mixed a node is, from its class weights, or from its weight, sum and sum of squares.
+priv fn impurity(t: [f64], k: u64, how: Option<Criterion>) -> f64 {
+    let .Some(c) = how else { return std.f64.max(t[2] / t[0] - (t[1] / t[0]) * (t[1] / t[0]), 0.0) }
+    let n: f64 = 0.0
+    for x in t { n += x }
+    let s: f64 = 0.0
+    for x in t { if x > 0.0 { let p = x / n; s += if c == .Gini { p * p } else { p * p.log2() } } }
+    if c == .Gini { 1.0 - s } else { -s }
+}
+priv fn weight_of(t: [f64], how: Option<Criterion>) -> f64 { if how.is_none() { return t[0] }; let n: f64 = 0.0; for x in t { n += x }; n }
+
+/// Counts a row of weight `g` into a tally.
+@inline
+priv fn add(mut t: [f64], y: f64, g: f64, number: bool) {
+    if number { t[0] = t[0] + g; t[1] = t[1] + g * y; t[2] = t[2] + g * y * y } else { let c = y.to_u64(); t[c] = t[c] + g }
 }
 
-pub fn Tree.predict(t: Tree, x: nd.Array<f64>) -> Vec<u64> fails { Error } {
-    let (rows, cols) = table(x)?
-    if cols != t.cols { fail Error.BadLength { expected: t.cols, actual: cols } }
-    let v = x.values()
-    let out: Vec<u64> = Vec.with_capacity<u64>(rows)
-    for r in 0..rows {
-        let at: u64 = 0
-        loop {
-            match t.nodes[at] {
-                .Leaf { label } => { out.push(label); break }
-                .Split { feature, cut, left, right } => at = if v[r * cols + feature] <= cut { left } else { right },
+/// Grows a tree on `rows`, which may repeat. For classes `y` holds class numbers below `k`;
+/// for numbers `k` is 3 and `y` holds the answers, moved so that their mean is near 0.
+priv fn grow(v: [f64], cols: u64, y: [f64], w: [f64], move rows: Vec<u64>, k: u64, how: Option<Criterion>, lim: Limits, mut rng: std.rand.Rng) -> Tree {
+    let out = Tree { nodes: [], values: [], k: if how.is_none() { 1 } else { k }, cols }
+    let all: f64 = 0.0
+    for r in rows { all += w[r] }
+    // Each job is a stretch of `rows`, its depth, and the parent's child to fill in.
+    let jobs: Vec<(u64, u64, u64, u64, bool)> = [(0, rows.len(), 0, NOWHERE, false)]
+    let pairs: Vec<(f64, u64)> = []
+    let order_of = [j for j in 0..cols]
+    while !jobs.is_empty() {
+        let (from, to, depth, parent, right) = jobs.pop() ?? (0, 0, 0, 0, false)
+        let here = rows[from..to]
+        let tally: Vec<f64> = [0.0 for _ in 0..k]
+        for r in here { add(mut tally, y[r], w[r], how.is_none()) }
+        let mixed = impurity(tally, k, how)
+        let size = weight_of(tally, how)
+        let at = out.nodes.len()
+        out.nodes.push(Node { feature: 0, cut: 0.0, left: NOWHERE, right: NOWHERE, size, impurity: mixed })
+        if how.is_none() { out.values.push(tally[1] / tally[0]) } else { for t in tally { out.values.push(t / size) } }
+        if parent != NOWHERE { if right { out.nodes[parent].right = at } else { out.nodes[parent].left = at } }
+        let n = here.len()
+        if depth >= lim.depth || n < lim.split || n < 2 * lim.leaf || mixed <= 2.3e-16 { continue }
+        if lim.features < cols || lim.random_cuts { rng.shuffle(mut order_of) }
+        let best: Option<Cut> = .None
+        let tried: u64 = 0
+        for f in order_of {
+            if tried >= lim.features { break }
+            pairs.clear()
+            for r in here { pairs.push((v[r * cols + f], r)) }
+            let low_x = pairs[0].0
+            let high_x = pairs[0].0
+            for p in pairs { low_x = std.f64.min(low_x, p.0); high_x = std.f64.max(high_x, p.0) }
+            if low_x == high_x { continue }
+            tried += 1
+            let low: Vec<f64> = [0.0 for _ in 0..k]
+            if lim.random_cuts {
+                let cut = low_x + rng.range_f64(0.0, 1.0) * (high_x - low_x)
+                if cut >= high_x { cut = low_x }
+                let m: u64 = 0
+                for p in pairs { if p.0 <= cut { add(mut low, y[p.1], w[p.1], how.is_none()); m += 1 } }
+                if m < lim.leaf || n - m < lim.leaf { continue }
+                let g = gain(tally, low, k, how, mixed, size)
+                if best is .Some(b) && g <= b.gain { continue }
+                best = .Some(Cut { feature: f, at: cut, gain: g })
+                continue
+            }
+            std.slice.sort_unstable_by(mut pairs) { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+            for i in 1..n {
+                let r = pairs[i - 1].1; add(mut low, y[r], w[r], how.is_none())
+                let a = pairs[i - 1].0
+                let b = pairs[i].0
+                if a == b || i < lim.leaf || n - i < lim.leaf { continue }
+                let g = gain(tally, low, k, how, mixed, size)
+                if best is .Some(old) && g <= old.gain + 1e-12 * mixed { continue }
+                // Halving first avoids overflow; rounding must not push the cut up to `b`.
+                let mid = a * 0.5 + b * 0.5
+                best = .Some(Cut { feature: f, at: if mid >= a && mid < b { mid } else { a }, gain: g })
             }
         }
+        let .Some(cut) = best else { continue }
+        if cut.gain * size / all + 2.2e-16 < lim.gain { continue }
+        out.nodes[at].feature = cut.feature
+        out.nodes[at].cut = cut.at
+        // Move the rows that go left to the front, keeping their order.
+        let later = [r for r in here if !(v[r * cols + cut.feature] <= cut.at)]
+        let put = from
+        for i in from..to { let r = rows[i]; if v[r * cols + cut.feature] <= cut.at { rows[put] = r; put += 1 } }
+        for i in 0..later.len() { rows[put + i] = later[i] }
+        jobs.push((put, to, depth + 1, at, true))
+        jobs.push((from, put, depth + 1, at, false))
     }
     move out
+}
+priv const NOWHERE: u64 = u64.MAX
+/// How much a split lowers the impurity.
+priv fn gain(all: [f64], low: [f64], k: u64, how: Option<Criterion>, mixed: f64, size: f64) -> f64 {
+    let a = weight_of(low, how)
+    let b = size - a
+    if a <= 0.0 || b <= 0.0 { return -1.0 }
+    if how.is_none() {
+        // The same, but without the sums of squares, which cancel out.
+        let r = all[1] - low[1]
+        return (low[1] * low[1] / a + r * r / b - all[1] * all[1] / size) / size
+    }
+    if how == .Some(.Gini) {
+        let s: f64 = 0.0
+        let t: f64 = 0.0
+        for c in 0..k { s += low[c] * low[c]; let r = all[c] - low[c]; t += r * r }
+        return mixed - 1.0 + (s / a + t / b) / size
+    }
+    let high: Vec<f64> = [all[c] - low[c] for c in 0..k]
+    mixed - (a * impurity(low, k, how) + b * impurity(high, k, how)) / size
+}
+/// The leaf a row ends in.
+priv fn leaf_of(t: Tree, row: [f64]) -> u64 {
+    let at: u64 = 0
+    while t.nodes[at].left != NOWHERE { let n = t.nodes[at]; at = if row[n.feature] <= n.cut { n.left } else { n.right } }
+    at
+}
+/// Share of the total gain that each column brought, adding up to 1.
+priv fn importances(t: Tree) -> Vec<f64> {
+    let s: Vec<f64> = [0.0 for _ in 0..t.cols]
+    for n in t.nodes { if n.left != NOWHERE { let a = t.nodes[n.left]; let b = t.nodes[n.right]; s[n.feature] += n.size * n.impurity - a.size * a.impurity - b.size * b.impurity } }
+    even(move s)
+}
+priv fn even(move s: Vec<f64>) -> Vec<f64> { let n: f64 = 0.0; for x in s { n += x }; if n > 0.0 { for i in 0..s.len() { s[i] /= n } }; move s }
+
+/// `max_depth` and the rest limit the tree; among equally good splits the earlier column wins,
+/// where scikit-learn draws one at random.
+@derive(Copy)
+pub struct DecisionTreeClassifier {
+    pub criterion: Criterion = .Gini, pub max_depth: u64 = 1000000, pub min_samples_split: u64 = 2, pub min_samples_leaf: u64 = 1,
+    pub min_impurity_decrease: f64 = 0.0,
+}
+@derive(Copy)
+pub struct DecisionTreeRegressor { pub max_depth: u64 = 1000000, pub min_samples_split: u64 = 2, pub min_samples_leaf: u64 = 1, pub min_impurity_decrease: f64 = 0.0 }
+priv fn limits(depth: u64, split: u64, leaf: u64, gain: f64, features: u64) -> Limits fails { Error } {
+    need(split >= 2, "min_samples_split")?
+    need(leaf >= 1, "min_samples_leaf")?
+    need(gain >= 0.0, "min_impurity_decrease")?
+    Limits { depth, split, leaf, features, gain, random_cuts: false }
+}
+/// One or more trees that vote by averaging their class shares.
+pub struct TreeClassifier { pub classes: Vec<i64>, priv trees: Vec<Tree> }
+/// One or more trees that average their answers.
+pub struct TreeRegressor { priv trees: Vec<Tree>, priv shift: f64 }
+
+pub fn DecisionTreeClassifier.fit(o: DecisionTreeClassifier, x: nd.Array<f64>, y: [i64], sample_weight: Option<Vec<f64>> = .None) -> TreeClassifier fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    let (classes, codes) = classes_of(y)
+    let w: Vec<f64> = if sample_weight is .Some(s) { s.clone() } else { [1.0 for _ in 0..rows] }
+    same_len(rows, w.len())?
+    let r = std.rand.seeded(0)
+    let t = grow(x.values(), cols, nums([c.to_f64() for c in codes]), w, [i for i in 0..rows if w[i] != 0.0], classes.len(), .Some(o.criterion), limits(o.max_depth, o.min_samples_split, o.min_samples_leaf, o.min_impurity_decrease, cols)?, mut r)
+    TreeClassifier { classes: move classes, trees: [move t] }
+}
+pub fn DecisionTreeRegressor.fit(o: DecisionTreeRegressor, x: nd.Array<f64>, y: [f64], sample_weight: Option<Vec<f64>> = .None) -> TreeRegressor fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let w: Vec<f64> = if sample_weight is .Some(s) { s.clone() } else { [1.0 for _ in 0..rows] }
+    same_len(rows, w.len())?
+    let shift = mean_of(y)
+    let r = std.rand.seeded(0)
+    let t = grow(x.values(), cols, nums([t - shift for t in y]), w, [i for i in 0..rows if w[i] != 0.0], 3, .None, limits(o.max_depth, o.min_samples_split, o.min_samples_leaf, o.min_impurity_decrease, cols)?, mut r)
+    TreeRegressor { trees: [move t], shift }
+}
+pub fn TreeClassifier.predict_proba(m: TreeClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.trees[0].cols)?
+    let k = m.classes.len()
+    let out: Vec<f64> = [0.0 for _ in 0..rows * k]
+    let share = 1.0 / m.trees.len().to_f64()
+    for t in m.trees { for i in 0..rows { let l = leaf_of(t, x.values()[i * cols..i * cols + cols]); for c in 0..k { out[i * k + c] += share * t.values[l * k + c] } } }
+    grid(move out, rows, k)?
+}
+pub fn TreeClassifier.predict(m: TreeClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn TreeRegressor.predict(m: TreeRegressor, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.trees[0].cols)?
+    let out: Vec<f64> = [0.0 for _ in 0..rows]
+    for t in m.trees { for i in 0..rows { out[i] += t.values[leaf_of(t, x.values()[i * cols..i * cols + cols])] } }
+    [s / m.trees.len().to_f64() + m.shift for s in out]
+}
+priv fn mean_importance(trees: [Tree]) -> Vec<f64> {
+    let s: Vec<f64> = [0.0 for _ in 0..trees[0].cols]
+    for t in trees { let one = importances(t); for j in 0..s.len() { s[j] += one[j] } }
+    even(move s)
+}
+pub fn TreeClassifier.feature_importances(m: TreeClassifier) -> Vec<f64> { mean_importance(m.trees) }
+pub fn TreeRegressor.feature_importances(m: TreeRegressor) -> Vec<f64> { mean_importance(m.trees) }
+/// The most splits between the root and a leaf, over all trees.
+pub fn TreeClassifier.depth(m: TreeClassifier) -> u64 { let d: u64 = 0; for t in m.trees { d = std.num.max(d, depth_of(t)) }; d }
+pub fn TreeRegressor.depth(m: TreeRegressor) -> u64 { let d: u64 = 0; for t in m.trees { d = std.num.max(d, depth_of(t)) }; d }
+priv fn depth_of(t: Tree) -> u64 {
+    let d: Vec<u64> = [0u64 for _ in t.nodes]
+    let most: u64 = 0
+    // Children always come after their parent.
+    for i in 0..d.len() { let n = t.nodes[i]; if n.left != NOWHERE { d[n.left] = d[i] + 1; d[n.right] = d[i] + 1 }; most = std.num.max(most, d[i]) }
+    most
+}
+
+/// How many columns each split may look at.
+@derive(Copy, std.Eq)
+pub enum MaxFeatures { All, Sqrt, Log2, Count(u64), Share(f64) }
+priv fn columns_for(m: MaxFeatures, cols: u64) -> u64 {
+    let n = cols.to_f64()
+    std.num.clamp(match m { .All => cols, .Sqrt => n.sqrt().to_u64(), .Log2 => n.log2().to_u64(), .Count(k) => k, .Share(s) => (s * n).to_u64() }, 1, cols)
+}
+/// Trees on random rows and columns, averaged. `extra` cuts at random places and uses every
+/// row, which makes it `ExtraTreesClassifier`. The random draws differ from scikit-learn's.
+@derive(Copy)
+pub struct RandomForestClassifier {
+    pub n_estimators: u64 = 100, pub criterion: Criterion = .Gini, pub max_depth: u64 = 1000000, pub min_samples_split: u64 = 2,
+    pub min_samples_leaf: u64 = 1, pub max_features: MaxFeatures = .Sqrt, pub bootstrap: bool = true, pub extra: bool = false, pub seed: u64 = 0,
+}
+/// The same for numbers; `extra` makes it `ExtraTreesRegressor`.
+@derive(Copy)
+pub struct RandomForestRegressor {
+    pub n_estimators: u64 = 100, pub max_depth: u64 = 1000000, pub min_samples_split: u64 = 2, pub min_samples_leaf: u64 = 1,
+    pub max_features: MaxFeatures = .All, pub bootstrap: bool = true, pub extra: bool = false, pub seed: u64 = 0,
+}
+priv fn plant(x: nd.Array<f64>, y: [f64], k: u64, how: Option<Criterion>, lim: Limits, n: u64, bootstrap: bool, seed: u64) -> Vec<Tree> fails { Error } {
+    need(n > 0, "n_estimators")?
+    let (rows, cols) = table(x)?
+    let ones: Vec<f64> = [1.0 for _ in 0..rows]
+    let r = std.rand.seeded(seed)
+    let out: Vec<Tree> = []
+    for _ in 0..n {
+        let w = ones.clone()
+        if bootstrap { w = [0.0 for _ in 0..rows]; for _ in 0..rows { w[r.below(rows)] += 1.0 } }
+        out.push(grow(x.values(), cols, y, w, [i for i in 0..rows if w[i] > 0.0], k, how, lim, mut r))
+    }
+    move out
+}
+pub fn RandomForestClassifier.fit(o: RandomForestClassifier, x: nd.Array<f64>, y: [i64]) -> TreeClassifier fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    let (classes, codes) = classes_of(y)
+    let lim = limits(o.max_depth, o.min_samples_split, o.min_samples_leaf, 0.0, columns_for(o.max_features, cols))?
+    lim.random_cuts = o.extra
+    let trees = plant(x, nums([c.to_f64() for c in codes]), classes.len(), .Some(o.criterion), lim, o.n_estimators, o.bootstrap && !o.extra, o.seed)?
+    TreeClassifier { classes: move classes, trees: move trees }
+}
+pub fn RandomForestRegressor.fit(o: RandomForestRegressor, x: nd.Array<f64>, y: [f64]) -> TreeRegressor fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let shift = mean_of(y)
+    let lim = limits(o.max_depth, o.min_samples_split, o.min_samples_leaf, 0.0, columns_for(o.max_features, cols))?
+    lim.random_cuts = o.extra
+    TreeRegressor { trees: plant(x, nums([t - shift for t in y]), 3, .None, lim, o.n_estimators, o.bootstrap && !o.extra, o.seed)?, shift }
+}
+
+/// Small trees added one after another, each fitted to what is still wrong.
+@derive(Copy)
+pub struct GradientBoostingRegressor { pub learning_rate: f64 = 0.1, pub n_estimators: u64 = 100, pub max_depth: u64 = 3, pub min_samples_split: u64 = 2, pub min_samples_leaf: u64 = 1 }
+@derive(Copy)
+pub struct GradientBoostingClassifier { pub learning_rate: f64 = 0.1, pub n_estimators: u64 = 100, pub max_depth: u64 = 3, pub min_samples_split: u64 = 2, pub min_samples_leaf: u64 = 1 }
+/// `k` running scores per row; tree `i` adds to score `i % k`.
+priv struct Boosted { start: Vec<f64>, trees: Vec<Tree>, rate: f64 }
+priv fn boosted_scores(m: Boosted, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.trees[0].cols)?
+    let k = m.start.len()
+    let out: Vec<f64> = [m.start[i % k] for i in 0..rows * k]
+    for t in 0..m.trees.len() { for i in 0..rows { out[i * k + t % k] += m.rate * m.trees[t].values[leaf_of(m.trees[t], x.values()[i * cols..i * cols + cols])] } }
+    move out
+}
+pub struct BoostedRegressor { priv model: Boosted }
+pub struct BoostedClassifier { pub classes: Vec<i64>, priv model: Boosted }
+pub fn GradientBoostingRegressor.fit(o: GradientBoostingRegressor, x: nd.Array<f64>, y: [f64]) -> BoostedRegressor fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    need(o.n_estimators > 0, "n_estimators")?
+    let lim = limits(o.max_depth, o.min_samples_split, o.min_samples_leaf, 0.0, cols)?
+    let ones: Vec<f64> = [1.0 for _ in 0..rows]
+    let m = Boosted { start: [mean_of(y)], trees: [], rate: o.learning_rate }
+    let rest: Vec<f64> = [t - m.start[0] for t in y]
+    let r = std.rand.seeded(0)
+    for _ in 0..o.n_estimators {
+        let t = grow(x.values(), cols, rest, ones, [i for i in 0..rows], 3, .None, lim, mut r)
+        for i in 0..rows { rest[i] -= o.learning_rate * t.values[leaf_of(t, x.values()[i * cols..i * cols + cols])] }
+        m.trees.push(move t)
+    }
+    BoostedRegressor { model: move m }
+}
+pub fn BoostedRegressor.predict(m: BoostedRegressor, x: nd.Array<f64>) -> Vec<f64> fails { Error } { boosted_scores(m.model, x)? }
+pub fn BoostedRegressor.feature_importances(m: BoostedRegressor) -> Vec<f64> { mean_importance(m.model.trees) }
+pub fn GradientBoostingClassifier.fit(o: GradientBoostingClassifier, x: nd.Array<f64>, y: [i64]) -> BoostedClassifier fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    need(o.n_estimators > 0, "n_estimators")?
+    let lim = limits(o.max_depth, o.min_samples_split, o.min_samples_leaf, 0.0, cols)?
+    let n = classes.len()
+    let k = if n == 2 { 1 } else { n }
+    let share: Vec<f64> = [0.0 for _ in 0..n]
+    for c in codes { share[c] += 1.0 / rows.to_f64() }
+    let m = Boosted { start: if k == 1 { [(share[1] / share[0]).ln()] } else { [p.ln() for p in share] }, trees: [], rate: o.learning_rate }
+    if k > 1 { let mean = mean_of(m.start); for c in 0..k { m.start[c] -= mean } }
+    let z: Vec<f64> = [m.start[i % k] for i in 0..rows * k]
+    let ones: Vec<f64> = [1.0 for _ in 0..rows]
+    let r = std.rand.seeded(0)
+    for _ in 0..o.n_estimators {
+        let p = z.clone()
+        if k == 1 { p = [sigmoid(t) for t in z] } else { soften(mut p, k) }
+        for c in 0..k {
+            let miss: Vec<f64> = [(if codes[i] == (if k == 1 { 1 } else { c }) { 1.0 } else { 0.0 }) - p[i * k + c] for i in 0..rows]
+            let t = grow(x.values(), cols, miss, ones, [i for i in 0..rows], 3, .None, lim, mut r)
+            // One Newton step on the loss itself replaces the mean in each leaf.
+            let up: Vec<f64> = [0.0 for _ in t.values]
+            let down: Vec<f64> = [0.0 for _ in t.values]
+            let home: Vec<u64> = [leaf_of(t, x.values()[i * cols..i * cols + cols]) for i in 0..rows]
+            for i in 0..rows { up[home[i]] += miss[i]; let q = p[i * k + c]; down[home[i]] += q * (1.0 - q) }
+            let part = if k == 1 { 1.0 } else { (n - 1).to_f64() / n.to_f64() }
+            for l in 0..up.len() { t.values[l] = if down[l].abs() < 1e-150 { 0.0 } else { part * up[l] / down[l] } }
+            for i in 0..rows { z[i * k + c] += o.learning_rate * t.values[home[i]] }
+            m.trees.push(move t)
+        }
+    }
+    BoostedClassifier { classes: move classes, model: move m }
+}
+pub fn BoostedClassifier.predict_proba(m: BoostedClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let z = boosted_scores(m.model, x)?
+    let n = m.classes.len()
+    if n == 2 { let p: Vec<f64> = []; for t in z { p.push(sigmoid(-t)); p.push(sigmoid(t)) }; return grid(move p, z.len(), 2)? }
+    let rows = z.len() / n
+    soften(mut z, n)
+    grid(move z, rows, n)?
+}
+pub fn BoostedClassifier.predict(m: BoostedClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn BoostedClassifier.feature_importances(m: BoostedClassifier) -> Vec<f64> { mean_importance(m.model.trees) }
+
+/// Small trees that each pay more attention to the rows the ones before got wrong (SAMME).
+@derive(Copy)
+pub struct AdaBoostClassifier { pub n_estimators: u64 = 50, pub learning_rate: f64 = 1.0, pub max_depth: u64 = 1 }
+pub struct AdaBoosted { pub classes: Vec<i64>, priv trees: Vec<TreeClassifier>, pub weights: Vec<f64> }
+pub fn AdaBoostClassifier.fit(o: AdaBoostClassifier, x: nd.Array<f64>, y: [i64]) -> AdaBoosted fails { Error } {
+    let (rows, _) = table(x)?
+    let (classes, _) = two_or_more(y, rows)?
+    let k = classes.len().to_f64()
+    let w: Vec<f64> = [1.0 / rows.to_f64() for _ in 0..rows]
+    let out = AdaBoosted { classes: move classes, trees: [], weights: [] }
+    for turn in 0..o.n_estimators {
+        let t = DecisionTreeClassifier { max_depth: o.max_depth }.fit(x, y, .Some(w.clone()))?
+        let got = t.predict(x)?
+        let miss: f64 = 0.0
+        let all: f64 = 0.0
+        for i in 0..rows { all += w[i]; if got[i] != y[i] { miss += w[i] } }
+        miss /= all
+        if miss <= 0.0 { out.trees.push(move t); out.weights.push(1.0); break }
+        if miss >= 1.0 - 1.0 / k { if turn == 0 { fail Error.NotConverged }; break }
+        let a = o.learning_rate * (((1.0 - miss) / miss).ln() + (k - 1.0).ln())
+        out.trees.push(move t)
+        out.weights.push(a)
+        for i in 0..rows { if got[i] != y[i] { w[i] *= a.exp() } }
+        w = even(move w)
+    }
+    move out
+}
+pub fn AdaBoosted.predict(m: AdaBoosted, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+    let (rows, _) = table(x)?
+    let k = m.classes.len()
+    let votes: Vec<f64> = [0.0 for _ in 0..rows * k]
+    for t in 0..m.trees.len() { let got = m.trees[t].predict(x)?; for i in 0..rows { votes[i * k + find(m.classes, got[i])] += m.weights[t] } }
+    pick(m.classes, grid(move votes, rows, k)?)
 }

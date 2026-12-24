@@ -1,0 +1,327 @@
+/// Models that compare rows by distance, and naive Bayes and discriminant classifiers.
+namespace learn
+
+@derive(Copy, std.Eq)
+pub enum Metric { Euclidean, Manhattan, Chebyshev, Minkowski(f64), Cosine }
+priv fn distance(a: [f64], b: [f64], m: Metric) -> f64 {
+    match m {
+        .Euclidean => squared(a, b).sqrt(),
+        .Manhattan => { let s: f64 = 0.0; for j in 0..a.len() { s += (a[j] - b[j]).abs() }; s }
+        .Chebyshev => { let s: f64 = 0.0; for j in 0..a.len() { s = std.f64.max(s, (a[j] - b[j]).abs()) }; s }
+        .Minkowski(p) => { let s: f64 = 0.0; for j in 0..a.len() { s += (a[j] - b[j]).abs().pow(p) }; s.pow(1.0 / p) }
+        .Cosine => { let n = (dot(a, a) * dot(b, b)).sqrt(); if n == 0.0 { 1.0 } else { std.f64.clamp(1.0 - dot(a, b) / n, 0.0, 2.0) } }
+    }
+}
+/// Distance from every row of `a` to every row of `b`.
+pub fn pairwise_distances(a: nd.Array<f64>, b: nd.Array<f64>, metric: Metric = .Euclidean) -> nd.Array<f64> fails { Error } {
+    let (n, cols) = table(a)?
+    let (m, _) = table_like(b, cols)?
+    let out: Vec<f64> = Vec.with_capacity<f64>(n * m)
+    for i in 0..n { for j in 0..m { out.push(distance(a.values()[i * cols..i * cols + cols], b.values()[j * cols..j * cols + cols], metric)) } }
+    grid(move out, n, m)?
+}
+/// The `k` closest rows of `t`, nearest first, as (distance, row). Earlier rows win ties.
+/// Euclidean distances are left squared.
+priv fn closest(t: [f64], cols: u64, q: [f64], k: u64, metric: Metric, skip: u64 = u64.MAX) -> Vec<(f64, u64)> {
+    let near: Vec<(f64, u64)> = []
+    for r in 0..t.len() / cols {
+        if r == skip { continue }
+        let row = t[r * cols..r * cols + cols]
+        let d = if metric == .Euclidean { squared(q, row) } else { distance(q, row, metric) }
+        if near.len() == k { if !(d < near[k - 1].0) { continue }; near.truncate(k - 1) }
+        let at = near.len()
+        near.push((d, r))
+        while at > 0 && d < near[at - 1].0 { near[at] = near[at - 1]; at -= 1 }
+        near[at] = (d, r)
+    }
+    move near
+}
+@derive(Copy, std.Eq)
+pub enum Weights { Uniform, Distance }
+priv fn pull_of(d: f64, near: [(f64, u64)], w: Weights, metric: Metric) -> f64 {
+    if w == .Uniform { return 1.0 }
+    // A row right on the spot outvotes everything that is not.
+    if near[0].0 == 0.0 { return if d == 0.0 { 1.0 } else { 0.0 } }
+    1.0 / (if metric == .Euclidean { d.sqrt() } else { d })
+}
+/// The training rows, for looking up neighbours.
+pub struct Neighbors { priv x: nd.Array<f64>, priv k: u64, priv metric: Metric, priv weights: Weights }
+priv fn neighbors(x: nd.Array<f64>, k: u64, metric: Metric, weights: Weights) -> Neighbors fails { Error } {
+    let (rows, _) = table(x)?
+    need(k > 0 && k <= rows, "n_neighbors")?
+    if metric is .Minkowski(p) { need(p >= 1.0, "metric")? }
+    Neighbors { x: x.clone(), k, metric, weights }
+}
+pub fn nearest_neighbors(x: nd.Array<f64>, n_neighbors: u64 = 5, metric: Metric = .Euclidean) -> Neighbors fails { Error } { neighbors(x, n_neighbors, metric, .Uniform)? }
+/// Distances to and numbers of the closest training rows, nearest first.
+pub fn Neighbors.kneighbors(m: Neighbors, x: nd.Array<f64>) -> (nd.Array<f64>, Vec<u64>) fails { Error } {
+    let (rows, cols) = table_like(x, m.x.shape()[1])?
+    let far: Vec<f64> = []
+    let which: Vec<u64> = []
+    for i in 0..rows { for p in closest(m.x.values(), cols, x.values()[i * cols..i * cols + cols], m.k, m.metric) { far.push(if m.metric == .Euclidean { p.0.sqrt() } else { p.0 }); which.push(p.1) } }
+    (grid(move far, rows, m.k)?, move which)
+}
+@derive(Copy)
+pub struct KNeighborsClassifier { pub n_neighbors: u64 = 5, pub weights: Weights = .Uniform, pub metric: Metric = .Euclidean }
+@derive(Copy)
+pub struct KNeighborsRegressor { pub n_neighbors: u64 = 5, pub weights: Weights = .Uniform, pub metric: Metric = .Euclidean }
+pub struct KnnClassifier { pub classes: Vec<i64>, priv near: Neighbors, priv codes: Vec<u64> }
+pub struct KnnRegressor { priv near: Neighbors, priv y: Vec<f64> }
+pub fn KNeighborsClassifier.fit(o: KNeighborsClassifier, x: nd.Array<f64>, y: [i64]) -> KnnClassifier fails { Error } {
+    let near = neighbors(x, o.n_neighbors, o.metric, o.weights)?
+    same_len(x.shape()[0], y.len())?
+    let (classes, codes) = classes_of(y)
+    KnnClassifier { classes: move classes, near: move near, codes: move codes }
+}
+pub fn KNeighborsRegressor.fit(o: KNeighborsRegressor, x: nd.Array<f64>, y: [f64]) -> KnnRegressor fails { Error } {
+    let near = neighbors(x, o.n_neighbors, o.metric, o.weights)?
+    same_len(x.shape()[0], y.len())?
+    all_finite(y)?
+    KnnRegressor { near: move near, y: y.to_vec() }
+}
+pub fn KnnClassifier.predict_proba(m: KnnClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.near.x.shape()[1])?
+    let k = m.classes.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let near = closest(m.near.x.values(), cols, x.values()[i * cols..i * cols + cols], m.near.k, m.near.metric)
+        let votes: Vec<f64> = [0.0 for _ in 0..k]
+        for p in near { votes[m.codes[p.1]] += pull_of(p.0, near, m.near.weights, m.near.metric) }
+        for v in even(move votes) { out.push(v) }
+    }
+    grid(move out, rows, k)?
+}
+/// The label with the most votes; the smaller label wins ties.
+pub fn KnnClassifier.predict(m: KnnClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } { pick(m.classes, m.predict_proba(x)?) }
+pub fn KnnRegressor.predict(m: KnnRegressor, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.near.x.shape()[1])?
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let near = closest(m.near.x.values(), cols, x.values()[i * cols..i * cols + cols], m.near.k, m.near.metric)
+        let s: f64 = 0.0
+        let n: f64 = 0.0
+        for p in near { let w = pull_of(p.0, near, m.near.weights, m.near.metric); s += w * m.y[p.1]; n += w }
+        out.push(s / n)
+    }
+    move out
+}
+/// Gives each row the label of the closest class mean.
+pub struct NearestCentroid { pub classes: Vec<i64>, pub centroids: nd.Array<f64> }
+pub fn fit_nearest_centroid(x: nd.Array<f64>, y: [i64]) -> NearestCentroid fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = classes.len()
+    let (c, _) = centres(x.values(), cols, codes, k)
+    NearestCentroid { classes: move classes, centroids: grid(move c, k, cols)? }
+}
+pub fn NearestCentroid.predict(m: NearestCentroid, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+    let (rows, cols) = table_like(x, m.centroids.shape()[1])?
+    [m.classes[closest(m.centroids.values(), cols, x.values()[i * cols..i * cols + cols], 1, .Euclidean)[0].1] for i in 0..rows]
+}
+/// How much emptier the space around each row is than around its neighbours, as a negative
+/// number: near -1 is ordinary, and far below it an outlier.
+pub fn local_outlier_factor(x: nd.Array<f64>, n_neighbors: u64 = 20) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    need(n_neighbors > 0 && n_neighbors < rows, "n_neighbors")?
+    let v = x.values()
+    let near: Vec<Vec<(f64, u64)>> = [closest(v, cols, v[i * cols..i * cols + cols], n_neighbors, .Euclidean, i) for i in 0..rows]
+    let dense: Vec<f64> = []
+    for i in 0..rows {
+        let s: f64 = 0.0
+        for p in near[i] { s += std.f64.max(p.0.sqrt(), near[p.1][n_neighbors - 1].0.sqrt()) }
+        dense.push(1.0 / (s / n_neighbors.to_f64() + 1e-10))
+    }
+    [-mean_of(nums([dense[p.1] / dense[i] for p in near[i]])) for i in 0..rows]
+}
+/// Logarithm of a smooth density built from a Gaussian bump on every row of `x`.
+pub fn kernel_density(x: nd.Array<f64>, points: nd.Array<f64>, bandwidth: f64 = 1.0) -> Vec<f64> fails { Error } {
+    need(bandwidth > 0.0, "bandwidth")?
+    let (n, cols) = table(x)?
+    let (rows, _) = table_like(points, cols)?
+    let scale = n.to_f64().ln() + cols.to_f64() * (bandwidth.ln() + 0.5 * (2.0 * std.f64.PI).ln())
+    [log_sum(nums([-squared(points.values()[i * cols..i * cols + cols], x.values()[r * cols..r * cols + cols]) / (2.0 * bandwidth * bandwidth) for r in 0..n])) - scale for i in 0..rows]
+}
+
+// --- Naive Bayes and discriminant analysis ---
+
+/// A classifier with a log score per class, whose softmax is the probability.
+pub struct ScoreClassifier { pub classes: Vec<i64>, priv kind: Scorer, priv cols: u64 }
+priv enum Scorer {
+    /// `const + sum over j of (weight * x)`
+    Linear { weight: Vec<f64>, start: Vec<f64> },
+    /// Means, variances, priors
+    Gauss { mean: Vec<f64>, var: Vec<f64>, start: Vec<f64> },
+    /// Means, and matrices that turn a row's offset into independent parts of size 1.
+    Curved { mean: Vec<f64>, turn: Vec<Vec<f64>>, start: Vec<f64> },
+}
+priv fn joint(m: ScoreClassifier, x: nd.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, n) = table_like(x, m.cols)?
+    let k = m.classes.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let row = x.values()[i * n..i * n + n]
+        for c in 0..k {
+            out.push(match m.kind {
+                .Linear { weight, start } => start[c] + dot(row, weight[c * n..c * n + n]),
+                .Gauss { mean, var, start } => {
+                    let s = start[c]
+                    for j in 0..n { let d = row[j] - mean[c * n + j]; let q = var[c * n + j]; s -= 0.5 * ((2.0 * std.f64.PI * q).ln() + d * d / q) }
+                    s
+                }
+                .Curved { mean, turn, start } => {
+                    let d: Vec<f64> = [row[j] - mean[c * n + j] for j in 0..n]
+                    let s = start[c]
+                    for a in 0..n { let t = dot(turn[c][a * n..a * n + n], d); s -= 0.5 * t * t }
+                    s
+                }
+            })
+        }
+    }
+    move out
+}
+pub fn ScoreClassifier.predict_proba(m: ScoreClassifier, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } {
+    let s = joint(m, x)?
+    soften(mut s, m.classes.len())
+    let rows = s.len() / m.classes.len()
+    grid(move s, rows, m.classes.len())?
+}
+pub fn ScoreClassifier.predict(m: ScoreClassifier, x: nd.Array<f64>) -> Vec<i64> fails { Error } {
+    let s = joint(m, x)?
+    let rows = s.len() / m.classes.len()
+    pick(m.classes, grid(move s, rows, m.classes.len())?)
+}
+priv fn shares(codes: [u64], k: u64) -> Vec<f64> { let s: Vec<f64> = [0.0 for _ in 0..k]; for c in codes { s[c] += 1.0 }; [n / codes.len().to_f64() for n in s] }
+
+/// Treats each column as an independent bell curve per class.
+@derive(Copy)
+pub struct GaussianNB { pub var_smoothing: f64 = 1e-9 }
+pub fn GaussianNB.fit(o: GaussianNB, x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
+    let (rows, n) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = classes.len()
+    let v = x.values()
+    let (mean, size) = centres(v, n, codes, k)
+    let var: Vec<f64> = [0.0 for _ in 0..k * n]
+    for i in 0..rows { for j in 0..n { let at = codes[i] * n + j; let d = v[i * n + j] - mean[at]; var[at] += d * d / size[codes[i]] } }
+    let all = column_means(v, rows, n)
+    let widest: f64 = 0.0
+    for j in 0..n { let s: f64 = 0.0; for i in 0..rows { let d = v[i * n + j] - all[j]; s += d * d }; widest = std.f64.max(widest, s / rows.to_f64()) }
+    for i in 0..var.len() { var[i] += o.var_smoothing * widest }
+    ScoreClassifier { classes: move classes, kind: .Gauss { mean: move mean, var: move var, start: [p.ln() for p in shares(codes, k)] }, cols: n }
+}
+priv fn class_sums(x: nd.Array<f64>, codes: [u64], k: u64) -> Vec<f64> fails { Error } {
+    let n = x.shape()[1]
+    let s: Vec<f64> = [0.0 for _ in 0..k * n]
+    let v = x.values()
+    for i in 0..codes.len() { for j in 0..n { need(v[i * n + j] >= 0.0, "x")?; s[codes[i] * n + j] += v[i * n + j] } }
+    move s
+}
+/// For counts, such as words in a text.
+@derive(Copy)
+pub struct MultinomialNB { pub alpha: f64 = 1.0 }
+pub fn MultinomialNB.fit(o: MultinomialNB, x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
+    let (rows, n) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = classes.len()
+    let s = class_sums(x, codes, k)?
+    let w: Vec<f64> = []
+    for c in 0..k { let all: f64 = 0.0; for j in 0..n { all += s[c * n + j] + o.alpha }; for j in 0..n { w.push(((s[c * n + j] + o.alpha) / all).ln()) } }
+    ScoreClassifier { classes: move classes, kind: .Linear { weight: move w, start: [p.ln() for p in shares(codes, k)] }, cols: n }
+}
+/// `MultinomialNB` that learns each class from the rows outside it, which suits uneven classes.
+@derive(Copy)
+pub struct ComplementNB { pub alpha: f64 = 1.0 }
+pub fn ComplementNB.fit(o: ComplementNB, x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
+    let (rows, n) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = classes.len()
+    let s = class_sums(x, codes, k)?
+    let total: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..s.len() { total[i % n] += s[i] }
+    let w: Vec<f64> = []
+    for c in 0..k {
+        let all: f64 = 0.0
+        for j in 0..n { all += total[j] + o.alpha - s[c * n + j] }
+        for j in 0..n { w.push(-((total[j] + o.alpha - s[c * n + j]) / all).ln()) }
+    }
+    ScoreClassifier { classes: move classes, kind: .Linear { weight: move w, start: [0.0 for _ in 0..k] }, cols: n }
+}
+/// For columns that are on or off: a value above 0 is on.
+@derive(Copy)
+pub struct BernoulliNB { pub alpha: f64 = 1.0 }
+pub struct BernoulliModel { priv model: ScoreClassifier }
+pub fn BernoulliNB.fit(o: BernoulliNB, x: nd.Array<f64>, y: [i64]) -> BernoulliModel fails { Error } {
+    let (rows, n) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = classes.len()
+    let s = class_sums(binarize(x)?, codes, k)?
+    let share = shares(codes, k)
+    let w: Vec<f64> = []
+    let start: Vec<f64> = [p.ln() for p in share]
+    for c in 0..k { for j in 0..n {
+        let p = (s[c * n + j] + o.alpha) / (share[c] * rows.to_f64() + 2.0 * o.alpha)
+        w.push(p.ln() - (1.0 - p).ln())
+        start[c] += (1.0 - p).ln()
+    } }
+    BernoulliModel { model: ScoreClassifier { classes: move classes, kind: .Linear { weight: move w, start: move start }, cols: n } }
+}
+pub fn BernoulliModel.predict_proba(m: BernoulliModel, x: nd.Array<f64>) -> nd.Array<f64> fails { Error } { m.model.predict_proba(binarize(x)?)? }
+pub fn BernoulliModel.predict(m: BernoulliModel, x: nd.Array<f64>) -> Vec<i64> fails { Error } { m.model.predict(binarize(x)?)? }
+
+/// Bell curves with one shared shape, which gives straight borders. Spreads are divided by the
+/// number of rows, as in scikit-learn 1.10; earlier versions took the classes off first.
+pub fn fit_lda(x: nd.Array<f64>, y: [i64]) -> ScoreClassifier fails { Error } {
+    let (rows, n) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = classes.len()
+    need(rows > k, "y")?
+    let v = x.values()
+    let (mean, _) = centres(v, n, codes, k)
+    let s: Vec<f64> = [0.0 for _ in 0..n * n]
+    for i in 0..rows {
+        let d: Vec<f64> = [v[i * n + j] - mean[codes[i] * n + j] for j in 0..n]
+        for a in 0..n { for b in 0..n { s[a * n + b] += d[a] * d[b] / rows.to_f64() } }
+    }
+    let l = cholesky(move s, n)?
+    let w: Vec<f64> = []
+    let start: Vec<f64> = []
+    let p = shares(codes, k)
+    for c in 0..k {
+        let m = mean[c * n..c * n + n]
+        let q = backward(l, n, forward(l, n, m.to_vec()))
+        start.push(p[c].ln() - 0.5 * dot(q, m))
+        for t in q { w.push(t) }
+    }
+    ScoreClassifier { classes: move classes, kind: .Linear { weight: move w, start: move start }, cols: n }
+}
+/// Bell curves with their own shape per class. `reg_param` pulls the shapes towards round.
+pub fn fit_qda(x: nd.Array<f64>, y: [i64], reg_param: f64 = 0.0) -> ScoreClassifier fails { Error } {
+    let (rows, n) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let k = classes.len()
+    let v = x.values()
+    let (mean, size) = centres(v, n, codes, k)
+    let turn: Vec<Vec<f64>> = []
+    let start: Vec<f64> = []
+    let p = shares(codes, k)
+    for c in 0..k {
+        need(size[c] > 1.0, "y")?
+        let s: Vec<f64> = [0.0 for _ in 0..n * n]
+        for i in 0..rows {
+            if codes[i] != c { continue }
+            for a in 0..n { for b in 0..n { s[a * n + b] += (v[i * n + a] - mean[c * n + a]) * (v[i * n + b] - mean[c * n + b]) / size[c] } }
+        }
+        let (e, q) = symmetric_eigen(move s, n)?
+        let log: f64 = 0.0
+        let t: Vec<f64> = []
+        for a in 0..n {
+            let z = (1.0 - reg_param) * e[a] + reg_param
+            if !(z > 1e-12 * e[0]) { fail Error.Singular }
+            log += z.ln()
+            for b in 0..n { t.push(q[a * n + b] / z.sqrt()) }
+        }
+        turn.push(move t)
+        start.push(p[c].ln() - 0.5 * log)
+    }
+    ScoreClassifier { classes: move classes, kind: .Curved { mean: move mean, turn: move turn, start: move start }, cols: n }
+}

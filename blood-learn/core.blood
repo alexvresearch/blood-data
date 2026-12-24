@@ -1,0 +1,311 @@
+/// Dense solvers the models share. Matrices are row-major slices.
+namespace learn
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// `x` must be a non-empty `rows x columns` array.
+    BadShape,
+    /// Labels, weights or columns do not match what the model expects.
+    BadLength { expected: u64, actual: u64 },
+    /// NaN or infinity in the input.
+    NotFinite,
+    /// Columns are linearly dependent, so the coefficients are not unique. Try `ridge`.
+    Singular,
+    BadOption { name: str },
+    NotConverged,
+}
+
+/// The `(rows, columns)` of a non-empty, finite 2-D array.
+priv fn table(x: nd.Array<f64>) -> (u64, u64) fails { Error } {
+    let s = x.shape()
+    if s.len() != 2 || s[0] == 0 || s[1] == 0 { fail Error.BadShape }
+    all_finite(x.values())?
+    (s[0], s[1])
+}
+
+priv fn all_finite(xs: [f64]) fails { Error } {
+    // `v - v` is 0 for finite numbers and NaN otherwise.
+    for v in xs { if v - v != 0.0 { fail Error.NotFinite } }
+}
+
+/// Euclidean length of each column.
+priv fn column_sizes(a: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let sizes: Vec<f64> = [0.0 for _ in 0..cols]
+    for i in 0..rows { for j in 0..cols { sizes[j] = sizes[j] + a[i * cols + j] * a[i * cols + j] } }
+    [s.sqrt() for s in sizes]
+}
+
+/// Least-squares solution of `a * w = b` for a `rows x cols` matrix by Householder QR.
+/// A column counts as dependent when what is left of it is tiny next to its entry in `sizes`,
+/// which should be its length before any centering.
+priv fn least_squares(
+    move a: Vec<f64>,
+    move b: Vec<f64>,
+    rows: u64,
+    cols: u64,
+    sizes: [f64],
+) -> Vec<f64> fails { Error } {
+    if rows < cols { fail Error.Singular }
+    let diag: Vec<f64> = [0.0 for _ in 0..cols]
+    for k in 0..cols {
+        let sq: f64 = 0.0
+        for i in k..rows { sq = sq + a[i * cols + k] * a[i * cols + k] }
+        let norm = sq.sqrt()
+        if !(norm > 1e-12 * sizes[k]) { fail Error.Singular }
+        let head = a[k * cols + k]
+        let pivot = if head > 0.0 { -norm } else { norm }
+        diag[k] = pivot
+        a[k * cols + k] = head - pivot
+        // Half the squared length of the reflector now stored in column k.
+        let half = norm * (norm + head.abs())
+        // One pass over the rows gathers every column's dot product, and a second applies them.
+        let rest = cols - k - 1
+        let dots: Vec<f64> = [0.0 for _ in 0..rest]
+        for i in k..rows {
+            let row = a[i * cols + k..i * cols + cols]
+            let x = row[0]
+            let tail = row[1..rest + 1]
+            for j in 0..rest { dots[j] = dots[j] + x * tail[j] }
+        }
+        for j in 0..rest { dots[j] = dots[j] / half }
+        for i in k..rows {
+            let row = a.slice_mut(i * cols + k, i * cols + cols)
+            let x = row[0]
+            for j in 0..rest { row[j + 1] = row[j + 1] - dots[j] * x }
+        }
+        let dot: f64 = 0.0
+        for i in k..rows { dot = dot + a[i * cols + k] * b[i] }
+        let t = dot / half
+        for i in k..rows { b[i] = b[i] - t * a[i * cols + k] }
+    }
+    let w: Vec<f64> = [0.0 for _ in 0..cols]
+    for back in 0..cols {
+        let k = cols - 1 - back
+        let acc = b[k]
+        for j in k + 1..cols { acc = acc - a[k * cols + j] * w[j] }
+        w[k] = acc / diag[k]
+    }
+    move w
+}
+
+/// Eigenvalues (largest first) and matching unit eigenvectors, as rows, of a symmetric matrix.
+priv fn symmetric_eigen(move a: Vec<f64>, n: u64) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let v: Vec<f64> = [if i / n == i % n { 1.0 } else { 0.0 } for i in 0..n * n]
+    let total: f64 = 0.0
+    for x in a { total = total + x * x }
+    let done = false
+    for _ in 0u64..100 {
+        let off: f64 = 0.0
+        for p in 0..n { for q in 0..n { if p != q { off = off + a[p * n + q] * a[p * n + q] } } }
+        if off <= 1e-30 * total { done = true; break }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = a[p * n + q]
+                if apq == 0.0 { continue }
+                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq)
+                let sign = if theta < 0.0 { -1.0 } else { 1.0 }
+                let t = sign / (theta.abs() + (theta * theta + 1.0).sqrt())
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                for k in 0..n {
+                    let x = a[k * n + p]
+                    let y = a[k * n + q]
+                    a[k * n + p] = c * x - s * y
+                    a[k * n + q] = s * x + c * y
+                }
+                for k in 0..n {
+                    let x = a[p * n + k]
+                    let y = a[q * n + k]
+                    a[p * n + k] = c * x - s * y
+                    a[q * n + k] = s * x + c * y
+                    let vx = v[p * n + k]
+                    let vy = v[q * n + k]
+                    v[p * n + k] = c * vx - s * vy
+                    v[q * n + k] = s * vx + c * vy
+                }
+            }
+        }
+    }
+    if !done { fail Error.NotConverged }
+    let order = [i for i in 0..n]
+    std.slice.sort_by(mut order) { i, j =>
+        let x = a[i * n + i]
+        let y = a[j * n + j]
+        if x > y { Ordering.Less } else if x < y { Ordering.Greater } else { i.cmp(j) }
+    }
+    let values = [a[i * n + i] for i in order]
+    let vectors: Vec<f64> = []
+    for i in order { for k in 0..n { vectors.push(v[i * n + k]) } }
+    (move values, move vectors)
+}
+
+/// Rows and columns, after checking the table has the `want` columns a model was fitted with.
+priv fn table_like(x: nd.Array<f64>, want: u64) -> (u64, u64) fails { Error } {
+    let (rows, cols) = table(x)?
+    if cols != want { fail Error.BadLength { expected: want, actual: cols } }
+    (rows, cols)
+}
+priv fn same_len(want: u64, got: u64) fails { Error } { if want != got { fail Error.BadLength { expected: want, actual: got } } }
+priv fn need(ok: bool, name: str) fails { Error } { if !ok { fail Error.BadOption { name: name.clone() } } }
+
+priv fn grid(move v: Vec<f64>, rows: u64, cols: u64) -> nd.Array<f64> fails { Error } {
+    try { nd.from_vec<f64>(move v, [rows, cols])? } catch { _ => fail Error.BadShape }
+}
+/// The chosen rows of a table.
+pub fn take_rows(x: nd.Array<f64>, rows: [u64]) -> nd.Array<f64> fails { Error } {
+    let (n, cols) = table(x)?
+    let v = x.values()
+    let out: Vec<f64> = Vec.with_capacity<f64>(rows.len() * cols)
+    for r in rows {
+        if r >= n { fail Error.BadLength { expected: n, actual: r } }
+        for j in 0..cols { out.push(v[r * cols + j]) }
+    }
+    grid(move out, rows.len(), cols)?
+}
+/// The chosen entries of a list, such as the labels of the rows in a fold.
+pub fn take<T: nd.Elem + std.Copy>(v: [T], rows: [u64]) -> Vec<T> from {} {
+    let out: Vec<T> = Vec.with_capacity<T>(rows.len())
+    for r in rows { out.push(v[r].own()) }
+    move out
+}
+/// Names a list's type where it is passed straight on.
+priv fn nums(move v: Vec<f64>) -> Vec<f64> { move v }
+priv fn flags(move v: Vec<bool>) -> Vec<bool> { move v }
+
+/// Distinct labels in order, and the place of each label among them.
+priv fn classes_of(y: [i64]) -> (Vec<i64>, Vec<u64>) {
+    let names = y.to_vec()
+    names.sort()
+    names.dedup()
+    let codes: Vec<u64> = [find(names, l) for l in y]
+    (move names, move codes)
+}
+/// Where `x` belongs in sorted `v`: the first entry not below it.
+priv fn find(v: [i64], x: i64) -> u64 {
+    let low: u64 = 0
+    let high = v.len()
+    while low < high { let mid = (low + high) / 2; if v[mid] < x { low = mid + 1 } else { high = mid } }
+    low
+}
+/// Index of the largest number; the first wins ties.
+priv fn argmax(v: [f64]) -> u64 { let b: u64 = 0; for i in 1..v.len() { if v[i] > v[b] { b = i } }; b }
+/// The class with the highest score in each row.
+priv fn pick(classes: [i64], scores: nd.Array<f64>) -> Vec<i64> {
+    let k = classes.len()
+    let v = scores.values()
+    [classes[argmax(v[i * k..i * k + k])] for i in 0..v.len() / std.num.max(k, 1)]
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let n = a.len()
+    let b = b[0..n]
+    let i: u64 = 0
+    while i + 4 <= n {
+        s0 += a[i] * b[i]
+        s1 += a[i + 1] * b[i + 1]
+        s2 += a[i + 2] * b[i + 2]
+        s3 += a[i + 3] * b[i + 3]
+        i += 4
+    }
+    let s = (s0 + s1) + (s2 + s3)
+    while i < n { s += a[i] * b[i]; i += 1 }
+    s
+}
+priv fn mean_of(v: [f64]) -> f64 { let s: f64 = 0.0; for x in v { s += x }; s / v.len().to_f64() }
+priv fn sorted(v: [f64]) -> Vec<f64> { let s = v.to_vec(); std.slice.sort_unstable_by(mut s) { a, b => order(a, b) }; move s }
+priv fn order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+/// Linear interpolation between sorted values, as `numpy.quantile` does.
+priv fn quantile(s: [f64], q: f64) -> f64 {
+    let at = q * (s.len() - 1).to_f64()
+    let i = std.num.min(at.floor().to_u64(), s.len() - 1)
+    if i + 1 >= s.len() { return s[i] }
+    s[i] + (s[i + 1] - s[i]) * (at - i.to_f64())
+}
+priv fn median_of(v: [f64]) -> f64 { quantile(sorted(v), 0.5) }
+priv fn log_sum(v: [f64]) -> f64 { let m = v[argmax(v)]; let s: f64 = 0.0; for x in v { s += (x - m).exp() }; m + s.ln() }
+/// Turns each row of log weights into probabilities that add up to 1.
+priv fn soften(mut v: Vec<f64>, k: u64) { for i in 0..v.len() / k { let t = log_sum(v[i * k..i * k + k]); for c in 0..k { v[i * k + c] = (v[i * k + c] - t).exp() } } }
+
+/// The lower triangle `l` with `l * l^T = a`; the upper half of `a` is ignored.
+priv fn cholesky(move a: Vec<f64>, n: u64) -> Vec<f64> fails { Error } {
+    for j in 0..n {
+        for i in j..n {
+            let s = a[i * n + j] - dot(a[i * n..i * n + j], a[j * n..j * n + j])
+            if i == j {
+                if !(s > 1e-300) { fail Error.Singular }
+                a[j * n + j] = s.sqrt()
+            } else {
+                a[i * n + j] = s / a[j * n + j]
+            }
+        }
+        for k in j + 1..n { a[j * n + k] = 0.0 }
+    }
+    move a
+}
+/// Solves `l * z = b`.
+priv fn forward(l: [f64], n: u64, move b: Vec<f64>) -> Vec<f64> {
+    for i in 0..n { b[i] = (b[i] - dot(l[i * n..i * n + i], b[0..i])) / l[i * n + i] }
+    move b
+}
+/// Solves `l^T * z = b`.
+priv fn backward(l: [f64], n: u64, move b: Vec<f64>) -> Vec<f64> {
+    for back in 0..n {
+        let i = n - 1 - back
+        let x = b[i] / l[i * n + i]
+        b[i] = x
+        for j in 0..i { b[j] -= l[i * n + j] * x }
+    }
+    move b
+}
+/// Solves `a * w = b` for a symmetric positive definite `a`.
+priv fn solve_spd(move a: Vec<f64>, n: u64, move b: Vec<f64>) -> Vec<f64> fails { Error } {
+    let l = cholesky(move a, n)?
+    let z = forward(l, n, move b)
+    backward(l, n, move z)
+}
+
+/// Finds the lowest point of a smooth function by BFGS. `f` gives the value and the slope.
+priv fn minimize(f: [f64] -> (f64, Vec<f64>) from {}, move w: Vec<f64>, steps: u64 = 2000) -> Vec<f64> {
+    let n = w.len()
+    let h: Vec<f64> = [if i / n == i % n { 1.0 } else { 0.0 } for i in 0..n * n]
+    let (loss, g) = f(w)
+    for turn in 0..steps {
+        let d: Vec<f64> = [-dot(h[i * n..i * n + n], g) for i in 0..n]
+        let slope = dot(g, d)
+        if !(slope < 0.0) { break }
+        // Backtrack to a point that is low enough, then stretch while it is still too steep.
+        let t: f64 = 1.0
+        let low: f64 = 0.0
+        let high = std.f64.INFINITY
+        let done = false
+        for _ in 0u64..60 {
+            let next: Vec<f64> = [w[i] + t * d[i] for i in 0..n]
+            let (next_loss, next_g) = f(next)
+            if !(next_loss <= loss + 1e-4 * t * slope + 1e-16 * loss.abs()) { high = t }
+            else if dot(next_g, d) < 0.9 * slope { low = t }
+            else {
+                let s: Vec<f64> = [t * x for x in d]
+                let y: Vec<f64> = [next_g[i] - g[i] for i in 0..n]
+                let sy = dot(s, y)
+                if sy > 0.0 {
+                    if turn == 0 { let k = sy / dot(y, y); for i in 0..n { h[i * n + i] = k } }
+                    let hy: Vec<f64> = [dot(h[i * n..i * n + n], y) for i in 0..n]
+                    let k = (1.0 + dot(y, hy) / sy) / sy
+                    for i in 0..n { for j in 0..n { h[i * n + j] += k * s[i] * s[j] - (hy[i] * s[j] + s[i] * hy[j]) / sy } }
+                }
+                w = move next
+                loss = next_loss
+                g = move next_g
+                done = true
+                break
+            }
+            t = if high < std.f64.INFINITY { (low + high) / 2.0 } else { t * 2.0 }
+        }
+        if !done { break }
+    }
+    move w
+}
