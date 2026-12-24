@@ -1,0 +1,84 @@
+/// Times `df` on the data written by `pandas_bench.py`, case for case.
+namespace bench
+
+struct Rows { f: df.Frame, look: df.Frame, raw: df.Frame, mask: Vec<bool>, small: str, head: df.Frame }
+
+fn at(f: df.Frame, name: str, i: u64) -> f64 fails { df.Error } { f.numbers(name)?[i] }
+
+const FRAME_CASES: [str; 31] = [
+    "read_csv 200k x 7", "to_csv 200k x 7", "filter rows", "sort by float", "sort by text", "sort by two columns",
+    "group mean, 1000 int keys", "group sum, text key", "group sum, two keys", "group median", "group std",
+    "merge 1M x 1000", "pivot_table", "value_counts, text", "drop_duplicates, large ints", "describe", "median", "rank",
+    "fillna", "cumsum", "rolling mean 100", "rolling max 100", "rolling std 100", "rolling median 100", "ewm mean",
+    "text upper", "text contains", "to_datetime", "dt month", "resample to days", "corr",
+]
+
+fn number_at(c: df.Column, i: u64) -> f64 { match c { .F64(v) => v[i], .I64(v) => v[i].to_f64(), _ => 0.0 } }
+
+fn run_frame(which: u64, d: Rows) -> f64 fails { df.Error, csv.Error } {
+    let f = d.f
+    let n = f.rows()
+    match which {
+        0 => df.read_csv(d.small)?.column("w")?.sum()?,
+        1 => d.head.to_csv().len().to_f64(),
+        2 => f.filter(d.mask)?.rows().to_f64(),
+        3 => number_at(f.sort_by("v")?.column("w")?, 1000),
+        4 => number_at(f.sort_by("s")?.column("w")?, 1000),
+        5 => number_at(f.sort_values(["k", "w"])?.column("w")?, 1000),
+        6 => at(f.agg(["k"], [("v", .Mean)])?, "v_mean", 12)?,
+        7 => at(f.agg(["s"], [("v", .Sum)])?, "v_sum", 3)?,
+        8 => at(f.agg(["k", "j"], [("v", .Sum)])?, "v_sum", 1234)?,
+        9 => at(f.agg(["k"], [("v", .Median)])?, "v_median", 12)?,
+        10 => at(f.agg(["k"], [("v", .Std)])?, "v_std", 12)?,
+        11 => number_at(f.merge(d.look, ["k"])?.column("x")?, 12),
+        12 => at(f.pivot_table(["k"], "s", "v")?, "Cairo", 12)?,
+        13 => at(f.value_counts("s")?, "count", 0)?,
+        14 => f.drop_duplicates(["big"])?.rows().to_f64(),
+        15 => at(f.select(["v", "w"])?.describe()?, "w", 5)?,
+        16 => f.column("v")?.median()?,
+        17 => number_at(f.column("v")?.rank(), 5),
+        18 => number_at(f.column("v")?.fillna(0.0)?, 7),
+        19 => number_at(f.column("v")?.cumsum()?, n - 10),
+        20 => number_at(f.column("w")?.rolling(100, .Mean)?, n - 1),
+        21 => number_at(f.column("w")?.rolling(100, .Max)?, n - 1),
+        22 => number_at(f.column("w")?.rolling(100, .Std)?, n - 1),
+        23 => number_at(f.column("w")?.rolling(100, .Median)?, n - 1),
+        24 => number_at(f.column("v")?.ewm_mean(.Span(20.0))?, n - 1),
+        25 => number_at(f.column("s")?.str_upper()?.str_len()?, 5),
+        26 => { let hits: u64 = 0; for x in f.column("s")?.str_contains("o")? { if x { hits = hits + 1 } }; hits.to_f64() }
+        27 => number_at(d.raw.column("t")?.to_datetime("%Y-%m-%d %H:%M:%S")?.dt_second()?, 9),
+        28 => number_at(f.column("t")?.dt_month()?, n / 2),
+        29 => at(f.resample("t", df.DAY, [("v", .Sum)])?, "v_sum", 100)?,
+        _ => f.column("v")?.corr(f.column("w")?)?,
+    }
+}
+
+/// `frames DIR [CASE ..]`, given without the first word.
+fn time_frames(args: [str]) needs { std.sys.Fs, std.sys.Stdio }
+    fails { df.Error, csv.Error, std.sys.IoError, std.Malformed, std.NotFound, std.Overflow }
+{
+    let all = std.sys.Fs.read_text("${args[0]}/rows.csv")?
+    let raw = df.read_csv(all)?
+    let f = raw.clone().with("t", raw.column("t")?.to_datetime()?)?
+    let look = df.Frame.new().with("k", .I64([i for i in 0i64..1000]))?
+        .with("name", .Str([Option.Some("key $i") for i in 0i64..1000]))?.with("x", .F64([i.to_f64() * 0.5 for i in 0i64..1000]))?
+    let mask = [x > 50.0 for x in f.numbers("v")?]
+    let head = f.head(200_000)
+    let small = std.text.from_utf8_slice(raw.head(200_000).to_csv())?
+    let d = Rows { f: move f, look: move look, raw: move raw, mask: move mask, small: move small, head: move head }
+    for which in 0..FRAME_CASES.len() {
+        let wanted = args.len() < 2
+        for a in args[1..args.len()] { if std.num.parse_u64(a)? == which { wanted = true } }
+        if !wanted { continue }
+        let times: Vec<u64> = []
+        let check: f64 = 0.0
+        for _ in 0u64..7 {
+            let start = std.perf.now_ns()
+            let r = run_frame(which, d)?.black_box()
+            times.push(std.perf.now_ns() - start)
+            check = r
+        }
+        times.sort()
+        std.sys.Stdio.write_out("${FRAME_CASES[which]}\t${times[3].to_f64() / 1e6}\t${check}\n")?
+    }
+}

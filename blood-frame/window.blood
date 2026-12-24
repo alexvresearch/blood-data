@@ -1,0 +1,202 @@
+/// Moving, growing and fading windows.
+namespace df
+
+/// What a run of values adds up to. Two of them combine without subtracting anything, so a
+/// large value that has left the window cannot spoil later results.
+@derive(Copy)
+priv struct Part { n: f64, sum: f64, mean: f64, m2: f64, low: f64, high: f64 }
+priv const NOTHING: Part = Part { n: 0.0, sum: 0.0, mean: 0.0, m2: 0.0, low: std.f64.INFINITY, high: -std.f64.INFINITY }
+
+priv fn one(x: f64) -> Part { if x != x { NOTHING } else { Part { n: 1.0, sum: x, mean: x, m2: 0.0, low: x, high: x } } }
+priv fn both(a: Part, b: Part) -> Part {
+    if a.n == 0.0 { return b }
+    if b.n == 0.0 { return a }
+    let n = a.n + b.n
+    let d = b.mean - a.mean
+    Part {
+        n,
+        sum: a.sum + b.sum,
+        mean: a.mean + d * (b.n / n),
+        m2: a.m2 + b.m2 + d * d * (a.n * b.n / n),
+        low: if a.low < b.low { a.low } else { b.low },
+        high: if a.high > b.high { a.high } else { b.high },
+    }
+}
+priv fn read_part(p: Part, agg: Agg) -> f64 {
+    let v = p.m2 / (p.n - 1.0)
+    match agg {
+        .Sum => p.sum,
+        .Mean => p.sum / p.n,
+        .Min => p.low,
+        .Max => p.high,
+        .Var => if p.n < 2.0 { std.f64.NAN } else { v },
+        .Std => if p.n < 2.0 { std.f64.NAN } else { v.sqrt() },
+        .Sem => if p.n < 2.0 { std.f64.NAN } else { (v / p.n).sqrt() },
+        _ => p.n,
+    }
+}
+
+/// Aggregates the `window` rows ending at each row, or centred on it. The result is missing
+/// where fewer than `min_periods` values are present (the whole window by default). Infinite
+/// values count as missing, as in pandas.
+pub fn Column.rolling(c: Column, window: u64, agg: Agg, min_periods: Option<u64> = .None, center: bool = false) -> Column fails { Error } {
+    let least = min_periods.unwrap_or(window)
+    if least > window || window > (1u64 << 40) { fail Error.BadArgument { name: "min_periods" } }
+    let v = finite(c, agg)?
+    let ahead = if center && window > 0 { (window - 1) / 2 } else { 0 }
+    Column.F64(windowed(v, window, ahead, least, agg)?)
+}
+
+/// Aggregates every row up to and including each one.
+pub fn Column.expanding(c: Column, agg: Agg, min_periods: u64 = 1) -> Column fails { Error } {
+    let v = finite(c, agg)?
+    Column.F64(windowed(v, std.num.max(v.len(), 1), 0, min_periods, agg)?)
+}
+
+/// The numbers a window sees. For `Count` they are 1 for each value there, infinite or not, and
+/// 0 for each missing one, so that `min_periods` is about rows, as in pandas.
+priv fn finite(c: Column, agg: Agg) -> Vec<f64> fails { Error } {
+    if agg == .Count { return [if x == x { 1.0 } else { 0.0 } for x in numbers_of(c)?] }
+    [if x.is_finite() { x } else { std.f64.NAN } for x in numbers_of(c)?] }
+
+priv fn windowed(v: [f64], w: u64, ahead: u64, least: u64, agg: Agg) -> Vec<f64> fails { Error } {
+    if agg == .Count { return windowed(v, w, ahead, least, .Sum)? }
+    match agg {
+        .Sum | .Mean | .Min | .Max | .Var | .Std | .Sem | .Count => {}
+        .Median => return sorted_window(v, w, ahead, least, 0.5),
+        .Quantile(q) => {
+            if !(q >= 0.0 && q <= 1.0) { fail Error.BadArgument { name: "q" } }
+            return sorted_window(v, w, ahead, least, q)
+        }
+        .Size | .Any | .All => fail Error.BadArgument { name: "agg" },
+        _ => {
+            let out: Vec<f64> = []
+            for i in 0..v.len() {
+                let end = std.num.min(i + ahead + 1, v.len())
+                let start = if i + ahead + 1 > w { i + ahead + 1 - w } else { 0 }
+                let part = [x for x in v[std.num.min(start, end)..end] if x == x]
+                out.push(if part.len() < least || (part.is_empty() && agg != .Nunique) { std.f64.NAN } else { reduce_values(move part, agg) })
+            }
+            return move out
+        }
+    }
+    if w == 0 { return [if least == 0 && (agg == .Sum || agg == .Count) { 0.0 } else { std.f64.NAN } for _ in v] }
+    // Cut the rows into blocks of `w`. A window is the end of one block and the start of the
+    // next, so running totals in both directions answer every window in constant time.
+    let fore: Vec<Part> = Vec.with_capacity<Part>(v.len())
+    for i in 0..v.len() { fore.push(if i % w == 0 { one(v[i]) } else { both(fore[i - 1], one(v[i])) }) }
+    let aft: Vec<Part> = [one(x) for x in v]
+    if w < v.len() || ahead > 0 {
+        for back in 1..v.len() {
+            let i = v.len() - 1 - back
+            if (i + 1) % w != 0 { aft[i] = both(aft[i], aft[i + 1]) }
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(v.len())
+    for i in 0..v.len() {
+        let last = std.num.min(i + ahead, v.len() - 1)
+        let start = if i + ahead + 1 > w { i + ahead + 1 - w } else { 0 }
+        let p = if start % w == 0 { fore[last] } else if start / w == last / w { aft[start] } else { both(aft[start], fore[last]) }
+        let blank = p.n < least.to_f64() || (p.n == 0.0 && agg != .Sum && agg != .Count)
+        out.push(if blank { std.f64.NAN } else { read_part(p, agg) })
+    }
+    move out
+}
+
+/// Quantiles of a window kept in sorted order.
+priv fn sorted_window(v: [f64], w: u64, ahead: u64, least: u64, q: f64) -> Vec<f64> {
+    let held: Vec<f64> = []
+    let out: Vec<f64> = []
+    let start: u64 = 0
+    let end: u64 = 0
+    for i in 0..v.len() {
+        while end < std.num.min(i + ahead + 1, v.len()) { if v[end] == v[end] { let at = first_not_below(held, v[end]); let _ = try held.insert(at, v[end]) }; end = end + 1 }
+        while start + w < i + ahead + 1 && start < end { if v[start] == v[start] { let at = first_not_below(held, v[start]); let _ = try held.remove(at) }; start = start + 1 }
+        out.push(if held.len() < least || held.is_empty() { std.f64.NAN } else { quantile_sorted(held, q) })
+    }
+    move out
+}
+priv fn first_not_below(v: [f64], x: f64) -> u64 {
+    let low: u64 = 0
+    let high = v.len()
+    while low < high { let mid = (low + high) / 2; if v[mid] < x { low = mid + 1 } else { high = mid } }
+    low
+}
+
+/// How fast older rows fade: directly, or by centre of mass, span or half-life.
+@derive(Copy, std.Eq, std.Show)
+pub enum Decay { Alpha(f64), Com(f64), Span(f64), Halflife(f64) }
+priv fn alpha_of(d: Decay) -> f64 fails { Error } {
+    let a = match d {
+        .Alpha(a) => a,
+        .Com(c) => if c >= 0.0 { 1.0 / (1.0 + c) } else { std.f64.NAN },
+        .Span(s) => if s >= 1.0 { 2.0 / (s + 1.0) } else { std.f64.NAN },
+        .Halflife(h) => if h > 0.0 { 1.0 - (-(2.0f64).ln() / h).exp() } else { std.f64.NAN },
+    }
+    if !(a > 0.0 && a <= 1.0) { fail Error.BadArgument { name: "decay" } }
+    a
+}
+
+/// Exponentially weighted mean. `adjust` divides by the weights so far; without it each step
+/// is `(1 - alpha) * old + alpha * new`. Missing rows age the weights unless `ignore_na`.
+pub fn Column.ewm_mean(c: Column, decay: Decay, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 0) -> Column fails { Error } {
+    let keep = 1.0 - alpha_of(decay)?
+    let fresh = if adjust { 1.0 } else { 1.0 - keep }
+    let mean = std.f64.NAN
+    let weight: f64 = 1.0
+    let seen: u64 = 0
+    let out: Vec<f64> = []
+    for x in numbers_of(c)? {
+        let here = x == x
+        if here { seen = seen + 1 }
+        if mean == mean {
+            if here || !ignore_na { weight = weight * keep }
+            if here {
+                if mean != x { mean = (weight * mean + fresh * x) / (weight + fresh) }
+                weight = if adjust { weight + fresh } else { 1.0 }
+            }
+        } else if here {
+            mean = x
+        }
+        out.push(if seen >= std.num.max(min_periods, 1) { mean } else { std.f64.NAN })
+    }
+    Column.F64(move out)
+}
+/// Exponentially weighted variance, corrected for bias unless `bias`.
+pub fn Column.ewm_var(c: Column, decay: Decay, adjust: bool = true, ignore_na: bool = false, bias: bool = false, min_periods: u64 = 0) -> Column fails { Error } {
+    let keep = 1.0 - alpha_of(decay)?
+    let fresh = if adjust { 1.0 } else { 1.0 - keep }
+    let mean = std.f64.NAN
+    let spread: f64 = 0.0
+    let weight: f64 = 1.0
+    // Sums of the weights and of their squares, for the correction.
+    let w1: f64 = 1.0
+    let w2: f64 = 1.0
+    let seen: u64 = 0
+    let out: Vec<f64> = []
+    for x in numbers_of(c)? {
+        let here = x == x
+        if here { seen = seen + 1 }
+        if mean == mean {
+            if here || !ignore_na { w1 = w1 * keep; w2 = w2 * keep * keep; weight = weight * keep }
+            if here {
+                let old = mean
+                let all = weight + fresh
+                if mean != x { mean = (weight * old + fresh * x) / all }
+                spread = (weight * (spread + (old - mean) * (old - mean)) + fresh * (x - mean) * (x - mean)) / all
+                w1 = w1 + fresh
+                w2 = w2 + fresh * fresh
+                weight = all
+                if !adjust { w1 = w1 / weight; w2 = w2 / (weight * weight); weight = 1.0 }
+            }
+        } else if here {
+            mean = x
+        }
+        let room = w1 * w1 - w2
+        out.push(if seen < std.num.max(min_periods, 1) { std.f64.NAN } else if bias { spread } else if room > 0.0 && seen > 1 { w1 * w1 / room * spread } else { std.f64.NAN })
+    }
+    Column.F64(move out)
+}
+pub fn Column.ewm_std(c: Column, decay: Decay, adjust: bool = true, ignore_na: bool = false, bias: bool = false, min_periods: u64 = 0) -> Column fails { Error } {
+    c.ewm_var(decay, adjust, ignore_na, bias, min_periods)?.map { x => x.sqrt() }?
+}

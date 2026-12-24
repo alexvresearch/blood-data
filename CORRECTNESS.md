@@ -37,3 +37,22 @@ neighbours, optimizers, and the gradients of every other operation (against fini
 
 Decimal results are rounded, so models are checked to a tolerance, not exactly. Blood is
 pre-alpha and its ownership checker has known gaps, so all of this also rests on the compiler.
+
+## `df` against pandas
+
+`conformance/pandas_reference.py` records answers from pandas 3.1.2, and `conform` replays them:
+all 33,812 cases match in names, types and values (floats within the tolerance on each line).
+
+These cases are left out of the recording because `df` differs on purpose:
+
+- Sums and means of floats of 1e16 and more: `df` keeps digits that pandas loses.
+- Quantiles next to an infinite value, or of whole numbers beyond 2^62, where pandas gives NaN
+  or overflows.
+- `rolling` and `expanding` `sem` with infinite values, which pandas leaves out of the deviation
+  but counts in the divisor.
+- Day 366 of a year without one is an error, not the next 1 January.
+- CSV whose rows are all longer than the header is an error, not an index column.
+- `floordiv` and `mod` by zero follow pandas' operators (infinity and NaN), not its methods (0).
+
+There is no row index. Text patterns are literal, not regular expressions. Time zones,
+categories, nested columns and multi-level column names are not supported.

@@ -1,0 +1,203 @@
+/// Columns: one type each, with missing values. A missing number is NaN, a missing time is `NAT`
+/// and missing text is `None`, which is different from the empty string. Whole numbers and
+/// booleans cannot be missing, so a column of them that gains a gap becomes `f64`, as in pandas.
+namespace df
+
+/// The missing time, pandas' `NaT`.
+pub const NAT: i64 = i64.MIN
+
+@derive(std.Eq, std.Show)
+pub enum Column {
+    F64(Vec<f64>),
+    I64(Vec<i64>),
+    Str(Vec<Option<str>>),
+    Bool(Vec<bool>),
+    /// Microseconds since 1970-01-01, without a time zone.
+    Time(Vec<i64>),
+}
+
+/// A text column with nothing missing.
+pub fn text(words: [str]) -> Column { Column.Str([Option.Some(w.clone()) for w in words]) }
+
+pub fn Column.len(c: Column) -> u64 {
+    match c {
+        .F64(v) => v.len(),
+        .I64(v) => v.len(),
+        .Str(v) => v.len(),
+        .Bool(v) => v.len(),
+        .Time(v) => v.len(),
+    }
+}
+
+/// The pandas name of the column's type.
+pub fn Column.dtype(c: Column) -> str {
+    match c {
+        .F64(_) => "float64",
+        .I64(_) => "int64",
+        .Str(_) => "str",
+        .Bool(_) => "bool",
+        .Time(_) => "datetime64[us]",
+    }
+}
+
+/// The values at `rows`, in that order. Every index must be in bounds.
+priv fn take_rows(c: Column, rows: [u64]) -> Column {
+    match c {
+        .F64(v) => Column.F64([v[i] for i in rows]),
+        .I64(v) => Column.I64([v[i] for i in rows]),
+        .Str(v) => Column.Str([v[i].clone() for i in rows]),
+        .Bool(v) => Column.Bool([v[i] for i in rows]),
+        .Time(v) => Column.Time([v[i] for i in rows]),
+    }
+}
+
+priv fn has(names: [str], want: str) -> bool { for n in names { if n == want { return true } }; false }
+
+/// The empty lists that stand for "not given" in optional arguments.
+pub const NO_NAMES: [str; 0] = []
+pub const NO_FLAGS: [bool; 0] = []
+
+/// Stands for "no row" in a list of rows.
+priv const NONE: u64 = u64.MAX
+
+/// The values at `rows`, where `NONE` is a missing cell.
+priv fn take_or_missing(c: Column, rows: [u64]) -> Column {
+    let full = true
+    for i in rows { if i == NONE { full = false } }
+    if full { return take_rows(c, rows) }
+    match c {
+        .Str(v) => Column.Str([if i == NONE { Option.None } else { v[i].clone() } for i in rows]),
+        .Time(v) => Column.Time([if i == NONE { NAT } else { v[i] } for i in rows]),
+        _ => {
+            let v = c.numbers() ?? []
+            Column.F64([if i == NONE { std.f64.NAN } else { v[i] } for i in rows])
+        }
+    }
+}
+
+/// The column as numbers (`true` is 1), or `None` for text and times.
+pub fn Column.numbers(c: Column) -> Option<Vec<f64>> {
+    match c {
+        .F64(v) => .Some(v.clone()),
+        .I64(v) => .Some([x.to_f64() for x in v]),
+        .Bool(v) => .Some([if x { 1.0 } else { 0.0 } for x in v]),
+        .Str(_) | .Time(_) => .None,
+    }
+}
+
+priv fn numbers_of(c: Column) -> Vec<f64> fails { Error } {
+    let .Some(v) = c.numbers() else { fail Error.BadType { name: c.dtype() } }
+    move v
+}
+/// The numbers that are not missing.
+priv fn present(c: Column) -> Vec<f64> fails { Error } { [x for x in numbers_of(c)? if x == x] }
+
+priv fn missing_at(c: Column, i: u64) -> bool {
+    match c {
+        .F64(v) => v[i] != v[i],
+        .Str(v) => v[i].is_none(),
+        .Time(v) => v[i] == NAT,
+        .I64(_) | .Bool(_) => false,
+    }
+}
+
+// Missing values sort after everything else.
+priv fn compare_f64(x: f64, y: f64) -> Ordering {
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    let x_nan = x != x
+    let y_nan = y != y
+    if x_nan == y_nan { return .Equal }
+    if x_nan { .Greater } else { .Less }
+}
+
+priv fn cmp_at(c: Column, a: u64, b: u64) -> Ordering {
+    match c {
+        .F64(v) => compare_f64(v[a], v[b]),
+        .I64(v) => v[a].cmp(v[b]),
+        .Bool(v) => (if v[a] { 1u64 } else { 0 }).cmp(if v[b] { 1u64 } else { 0 }),
+        .Time(v) => time_key(v[a]).cmp(time_key(v[b])),
+        .Str(v) => {
+            let .Some(x) = v[a] else { return if v[b].is_none() { Ordering.Equal } else { Ordering.Greater } }
+            let .Some(y) = v[b] else { return .Less }
+            x.cmp(y)
+        }
+    }
+}
+priv fn time_key(t: i64) -> u64 { if t == NAT { u64.MAX } else { t.to_u64() ^ (1u64 << 63) } }
+
+/// Maps values to integers that sort the same way, or `None` for text. Missing values come last
+/// and equal values, including both zeros, share a key.
+priv fn sort_keys(c: Column) -> Option<Vec<u64>> {
+    let top = 1u64 << 63
+    match c {
+        .F64(v) => .Some([float_sort_key(x) for x in v]),
+        .I64(v) => .Some([x.to_u64() ^ top for x in v]),
+        .Bool(v) => .Some([if x { 1u64 } else { 0 } for x in v]),
+        .Time(v) => .Some([time_key(x) for x in v]),
+        .Str(_) => .None,
+    }
+}
+priv fn float_sort_key(x: f64) -> u64 {
+    if x != x { return u64.MAX }
+    let bits = (x + 0.0).to_bits()
+    let top = 1u64 << 63
+    if bits >= top { bits ^ u64.MAX } else { bits | top }
+}
+
+/// Row numbers in sorted order. Missing values go last either way, or first if `na_first`;
+/// equal rows keep their order.
+priv fn order_of(c: Column, ascending: bool = true, na_first: bool = false) -> Vec<u64> {
+    let there = [i for i in 0..c.len() if !missing_at(c, i)]
+    let gone = [i for i in 0..c.len() if missing_at(c, i)]
+    if sort_keys(c) is .Some(keys) {
+        let flip = if ascending { 0 } else { u64.MAX }
+        let pairs = [(keys[i] ^ flip, i) for i in there]
+        // The row number breaks ties, so an unstable sort still gives a stable result.
+        std.slice.sort_unstable_by(mut pairs) { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        there = [p.1 for p in pairs]
+    } else {
+        std.slice.sort_by(mut there) { a, b =>
+            let o = if ascending { cmp_at(c, a, b) } else { cmp_at(c, b, a) }
+            o.then(a.cmp(b))
+        }
+    }
+    let out: Vec<u64> = if na_first { gone.clone() } else { there.clone() }
+    for i in (if na_first { there } else { gone }) { out.push(i) }
+    move out
+}
+
+/// Joins columns end to end. Numbers of different types become `f64`.
+priv fn joined(cols: [Column], name: str) -> Column fails { Error } {
+    if cols.is_empty() { return Column.F64([]) }
+    let same = true
+    let n: u64 = 0
+    for c in cols { n = n + c.len(); if c.dtype() != cols[0].dtype() { same = false } }
+    if same {
+        match cols[0] {
+            .I64(_) => { let out: Vec<i64> = Vec.with_capacity<i64>(n); for c in cols { if c is .I64(v) { for x in v { out.push(x) } } }; return Column.I64(move out) }
+            .Bool(_) => { let out: Vec<bool> = Vec.with_capacity<bool>(n); for c in cols { if c is .Bool(v) { for x in v { out.push(x) } } }; return Column.Bool(move out) }
+            .Time(_) => { let out: Vec<i64> = Vec.with_capacity<i64>(n); for c in cols { if c is .Time(v) { for x in v { out.push(x) } } }; return Column.Time(move out) }
+            .Str(_) => { let out: Vec<Option<str>> = []; for c in cols { if c is .Str(v) { for x in v { out.push(x.clone()) } } }; return Column.Str(move out) }
+            .F64(_) => {}
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for c in cols {
+        let .Some(v) = c.numbers() else { fail Error.BadType { name: name.clone() } }
+        for x in v { out.push(x) }
+    }
+    Column.F64(move out)
+}
+priv fn concat_two(a: Column, b: Column, name: str) -> Column fails { Error } { joined([a.clone(), b.clone()], name)? }
+
+/// One value as text, as `str()` prints it; missing values are empty.
+priv fn text_at(c: Column, i: u64) -> str {
+    match c {
+        .F64(v) => if v[i] != v[i] { "" } else { "${v[i]}" },
+        .I64(v) => "${v[i]}",
+        .Str(v) => if v[i] is .Some(s) { s.clone() } else { "" },
+        .Bool(v) => if v[i] { "True" } else { "False" },
+        .Time(v) => time_text(v[i], 0, false),
+    }
+}

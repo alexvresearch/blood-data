@@ -1,0 +1,244 @@
+/// Statistics over one column, named as in pandas. Missing values are skipped.
+namespace df
+
+/// Values that are not missing.
+pub fn Column.count(c: Column) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.len() { if !missing_at(c, i) { n = n + 1 } }
+    n
+}
+/// Whole numbers are added exactly, wrapping around on overflow as in pandas.
+pub fn Column.sum(c: Column) -> f64 fails { Error } { if c is .I64(v) { fold_ints(v, true).to_f64() } else { total(present(c)?) } }
+@overflow(wrap)
+priv fn fold_ints(v: [i64], sum: bool) -> i64 { let acc: i64 = if sum { 0 } else { 1 }; for x in v { acc = if sum { acc + x } else { acc * x } }; acc }
+pub fn Column.prod(c: Column) -> f64 fails { Error } { if c is .I64(v) { return fold_ints(v, false).to_f64() }; let acc: f64 = 1.0; for x in present(c)? { acc = acc * x }; acc }
+/// NaN when nothing is present, as for the statistics below.
+pub fn Column.mean(c: Column) -> f64 fails { Error } { mean_of(present(c)?) }
+pub fn Column.min(c: Column) -> f64 fails { Error } { let v = present(c)?; low_of(v) }
+pub fn Column.max(c: Column) -> f64 fails { Error } { let v = present(c)?; high_of(v) }
+pub fn Column.var(c: Column, ddof: u64 = 1) -> f64 fails { Error } { var_of(present(c)?, ddof) }
+pub fn Column.std(c: Column, ddof: u64 = 1) -> f64 fails { Error } { var_of(present(c)?, ddof).sqrt() }
+/// Standard error of the mean.
+pub fn Column.sem(c: Column, ddof: u64 = 1) -> f64 fails { Error } { let v = present(c)?; (var_of(v, ddof) / v.len().to_f64()).sqrt() }
+pub fn Column.median(c: Column) -> f64 fails { Error } { quantile_of(present(c)?, 0.5) }
+pub fn Column.quantile(c: Column, q: f64 = 0.5) -> f64 fails { Error } {
+    if !(q >= 0.0 && q <= 1.0) { fail Error.BadArgument { name: "q" } }
+    quantile_of(present(c)?, q)
+}
+pub fn Column.skew(c: Column) -> f64 fails { Error } { skew_of(present(c)?) }
+pub fn Column.kurt(c: Column) -> f64 fails { Error } { kurt_of(present(c)?) }
+/// Correlation of the column with itself `lag` rows earlier.
+pub fn Column.autocorr(c: Column, lag: i64 = 1) -> f64 fails { Error } { c.corr(c.shift(lag)?)? }
+
+priv fn total(v: [f64]) -> f64 {
+    // Neumaier's sum keeps the rounding error that plain addition loses.
+    let sum: f64 = 0.0
+    let lost: f64 = 0.0
+    for x in v {
+        let t = sum + x
+        if t.is_finite() { lost = lost + (if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum }) }
+        sum = t
+    }
+    if sum.is_finite() { sum + lost } else { sum }
+}
+priv fn mean_of(v: [f64]) -> f64 { if v.is_empty() { std.f64.NAN } else { total(v) / v.len().to_f64() } }
+priv fn low_of(v: [f64]) -> f64 { let m = std.f64.NAN; for x in v { if !(m <= x) { m = x } }; m }
+priv fn high_of(v: [f64]) -> f64 { let m = std.f64.NAN; for x in v { if !(m >= x) { m = x } }; m }
+priv fn var_of(v: [f64], ddof: u64) -> f64 {
+    if v.len() <= ddof { return std.f64.NAN }
+    let m = mean_of(v)
+    let squares: Vec<f64> = [(x - m) * (x - m) for x in v]
+    total(squares) / (v.len() - ddof).to_f64()
+}
+priv fn quantile_of(move v: Vec<f64>, q: f64) -> f64 {
+    if v.is_empty() { return std.f64.NAN }
+    std.slice.sort_unstable_by(mut v) { a, b => compare_f64(a, b) }
+    quantile_sorted(v, q)
+}
+priv fn quantile_sorted(v: [f64], q: f64) -> f64 {
+    let at = q * (v.len() - 1).to_f64()
+    let i = at.floor().to_u64()
+    if i + 1 >= v.len() { return v[v.len() - 1] }
+    let t = at - i.to_f64()
+    if t == 0.0 { return v[i] }
+    let gap = v[i + 1] - v[i]
+    if t >= 0.5 { v[i + 1] - gap * (1.0 - t) } else { v[i] + gap * t }
+}
+/// Sum of `(x - mean) ^ p`, added up carefully.
+priv fn moment(v: [f64], p: u64) -> f64 {
+    let m = mean_of(v)
+    let parts: Vec<f64> = []
+    for x in v { let d = x - m; let k: f64 = 1.0; for _ in 0..p { k = k * d }; parts.push(k) }
+    total(parts)
+}
+/// Whether the values are equal but for rounding, which leaves skew and kurtosis undefined.
+priv fn flat(v: [f64], m2: f64) -> bool {
+    let m = mean_of(v)
+    m2 <= 1e-28 * v.len().to_f64() * m * m
+}
+priv fn skew_of(v: [f64]) -> f64 {
+    if v.len() < 3 { return std.f64.NAN }
+    let n = v.len().to_f64()
+    let m2 = moment(v, 2)
+    if flat(v, m2) { return std.f64.NAN }
+    n * (n - 1.0).sqrt() / (n - 2.0) * moment(v, 3) / (m2 * m2.sqrt())
+}
+priv fn kurt_of(v: [f64]) -> f64 {
+    if v.len() < 4 { return std.f64.NAN }
+    let n = v.len().to_f64()
+    let m2 = moment(v, 2)
+    if flat(v, m2) { return std.f64.NAN }
+    let low = (n - 2.0) * (n - 3.0)
+    n * (n + 1.0) * (n - 1.0) * moment(v, 4) / (low * m2 * m2) - 3.0 * (n - 1.0) * (n - 1.0) / low
+}
+
+/// Row of the smallest value, or `None` if nothing is present. The first wins ties.
+pub fn Column.idxmin(c: Column) -> Option<u64> { best_row(c, false) }
+pub fn Column.idxmax(c: Column) -> Option<u64> { best_row(c, true) }
+priv fn best_row(c: Column, high: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..c.len() {
+        if missing_at(c, i) { continue }
+        let better = if best is .Some(b) { if high { cmp_at(c, i, b) == .Greater } else { cmp_at(c, i, b) == .Less } } else { true }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+/// Distinct values that are not missing.
+pub fn Column.nunique(c: Column) -> u64 {
+    let there = [i for i in 0..c.len() if !missing_at(c, i)]
+    distinct(take_rows(c, there)).len()
+}
+/// The first row of each distinct value, in order of appearance.
+priv fn distinct(c: Column) -> Vec<u64> {
+    let codes = codes(c)
+    let out: Vec<u64> = []
+    for r in 0..codes.len() { if codes[r] == out.len() { out.push(r) } }
+    move out
+}
+/// Distinct values in order of appearance, with one missing value if there is any.
+pub fn Column.unique(c: Column) -> Column { let rows = distinct(c); take_rows(c, rows) }
+pub fn Column.is_unique(c: Column) -> bool { distinct(c).len() == c.len() }
+/// Never decreases. A missing value makes this false.
+pub fn Column.is_monotonic_increasing(c: Column) -> bool { steps_one_way(c, .Greater) }
+pub fn Column.is_monotonic_decreasing(c: Column) -> bool { steps_one_way(c, .Less) }
+priv fn steps_one_way(c: Column, wrong: Ordering) -> bool {
+    for i in 0..c.len() {
+        if missing_at(c, i) { return false }
+        if i > 0 && cmp_at(c, i - 1, i) == wrong { return false }
+    }
+    true
+}
+
+/// The most frequent values, in ascending order.
+pub fn Column.mode(c: Column) -> Column {
+    let there = [i for i in 0..c.len() if !missing_at(c, i)]
+    let d = take_rows(c, there)
+    let codes = codes(d)
+    let firsts = distinct(d)
+    let n: Vec<u64> = [0u64 for _ in 0..firsts.len()]
+    for k in codes { n[k] = n[k] + 1 }
+    let most: u64 = 0
+    for x in n { most = std.num.max(most, x) }
+    let rows = [firsts[k] for k in 0..firsts.len() if n[k] == most]
+    let top = take_rows(d, rows)
+    let order = order_of(top)
+    take_rows(top, order)
+}
+
+/// Rows where both columns have a value.
+priv fn pairs_of(a: Column, b: Column) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    let x = numbers_of(a)?
+    let y = numbers_of(b)?
+    if x.len() != y.len() { fail Error.BadLength { expected: x.len(), actual: y.len() } }
+    let p: Vec<f64> = []
+    let q: Vec<f64> = []
+    for i in 0..x.len() { if x[i] == x[i] && y[i] == y[i] { p.push(x[i]); q.push(y[i]) } }
+    (move p, move q)
+}
+pub fn Column.cov(a: Column, b: Column, ddof: u64 = 1) -> f64 fails { Error } {
+    let (x, y) = pairs_of(a, b)?
+    if x.len() <= ddof { return std.f64.NAN }
+    let mx = mean_of(x)
+    let my = mean_of(y)
+    let parts: Vec<f64> = [(x[i] - mx) * (y[i] - my) for i in 0..x.len()]
+    total(parts) / (x.len() - ddof).to_f64()
+}
+@derive(Copy, std.Eq, std.Show)
+pub enum Corr { Pearson, Spearman, Kendall }
+/// Correlation over the rows where both have a value.
+pub fn Column.corr(a: Column, b: Column, method: Corr = .Pearson) -> f64 fails { Error } {
+    let (x, y) = pairs_of(a, b)?
+    match method {
+        .Pearson => pearson(x, y),
+        .Spearman => pearson(rank_of(Column.F64(x.clone()), .Average, true), rank_of(Column.F64(y.clone()), .Average, true)),
+        .Kendall => kendall(x, y),
+    }
+}
+priv fn pearson(x: [f64], y: [f64]) -> f64 {
+    if x.len() < 2 { return std.f64.NAN }
+    let mx = mean_of(x)
+    let my = mean_of(y)
+    let xy: Vec<f64> = [(x[i] - mx) * (y[i] - my) for i in 0..x.len()]
+    let below = (var_of(x, 0) * x.len().to_f64()).sqrt() * (var_of(y, 0) * y.len().to_f64()).sqrt()
+    if !(below > 0.0) { return std.f64.NAN }
+    std.f64.clamp(total(xy) / below, -1.0, 1.0)
+}
+/// Kendall's tau-b, by comparing every pair of rows.
+priv fn kendall(x: [f64], y: [f64]) -> f64 {
+    let agree: f64 = 0.0
+    let nx: f64 = 0.0
+    let ny: f64 = 0.0
+    for i in 0..x.len() { for j in 0..i {
+        let a = if x[i] > x[j] { 1.0 } else if x[i] < x[j] { -1.0 } else { 0.0 }
+        let b = if y[i] > y[j] { 1.0 } else if y[i] < y[j] { -1.0 } else { 0.0 }
+        agree = agree + a * b
+        nx = nx + a * a
+        ny = ny + b * b
+    } }
+    if nx == 0.0 || ny == 0.0 { std.f64.NAN } else { std.f64.clamp(agree / nx.sqrt() / ny.sqrt(), -1.0, 1.0) }
+}
+
+priv fn numeric_names(f: Frame) -> Vec<str> { [f.names[i].clone() for i in 0..f.names.len() if f.cols[i].numbers().is_some()] }
+
+/// Correlation of every pair of numeric columns. The first column names each row.
+pub fn Frame.corr(f: Frame, method: Corr = .Pearson) -> Frame fails { Error } { pairwise(f, method, false)? }
+pub fn Frame.cov(f: Frame) -> Frame fails { Error } { pairwise(f, .Pearson, true)? }
+priv fn pairwise(f: Frame, method: Corr, cov: bool) -> Frame fails { Error } {
+    let names = numeric_names(f)
+    let out = Frame.new()
+    append(mut out, "column", text(names))?
+    for b in names {
+        let v: Vec<f64> = []
+        for a in names { v.push(if a == b && method == .Kendall { if f.column(a)?.count() == 0 { std.f64.NAN } else { 1.0 } } else if cov { f.column(a)?.cov(f.column(b)?)? } else { f.column(a)?.corr(f.column(b)?, method)? }) }
+        append(mut out, b, Column.F64(move v))?
+    }
+    move out
+}
+
+/// Count, mean, deviation, minimum, quartiles and maximum of every numeric column.
+pub fn Frame.describe(f: Frame) -> Frame fails { Error } {
+    let out = Frame.new()
+    append(mut out, "statistic", text(["count", "mean", "std", "min", "25%", "50%", "75%", "max"]))?
+    for name in numeric_names(f) {
+        let c = f.column(name)?
+        if c is .Bool(_) { continue }
+        append(mut out, name, Column.F64([c.count().to_f64(), c.mean()?, c.std()?, c.min()?, c.quantile(0.25)?, c.quantile(0.5)?, c.quantile(0.75)?, c.max()?]))?
+    }
+    move out
+}
+
+/// How often each value occurs, most frequent first; ties keep their order of appearance.
+pub fn Frame.value_counts(f: Frame, name: str, normalize: bool = false, ascending: bool = false, dropna: bool = true) -> Frame fails { Error } {
+    let g = f.group_by([name.clone()], false, dropna)?
+    let n = g.sizes()
+    let order = order_of(Column.I64(n.clone()), ascending)
+    let all: i64 = 0
+    for x in n { all = all + x }
+    let out = Frame.new()
+    let rows = [g.first[k] for k in order]
+    append(mut out, name.clone(), take_rows(f.column(name)?, rows))?
+    append(mut out, if normalize { "proportion" } else { "count" }, if normalize { Column.F64([n[k].to_f64() / all.to_f64() for k in order]) } else { Column.I64([n[k] for k in order]) })?
+    move out
+}

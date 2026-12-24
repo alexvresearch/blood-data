@@ -1,14 +1,6 @@
-/// Tables of typed, equal-length columns. As in classic pandas, a missing number is NaN, so an
-/// integer column with gaps is read as `f64`; missing text is the empty string.
+/// Tables of typed, equal-length columns. There is no row index: rows are numbered from 0, and
+/// what pandas would put in an index is an ordinary column here.
 namespace df
-
-@derive(std.Eq, std.Show)
-pub enum Column {
-    F64(Vec<f64>),
-    I64(Vec<i64>),
-    Str(Vec<str>),
-    Bool(Vec<bool>),
-}
 
 @derive(std.Eq, std.Show)
 pub enum Error {
@@ -23,6 +15,11 @@ pub enum Error {
     RaggedRow { line: u64, expected: u64, actual: u64 },
     /// CSV text was not valid UTF-8.
     BadText { line: u64 },
+    BadArgument { name: str },
+    /// `pivot` found two rows for one cell.
+    DuplicateEntry,
+    /// Text that is not a date in ISO form.
+    BadTime { value: str },
 }
 
 @derive(std.Eq, std.Show)
@@ -32,47 +29,29 @@ pub struct Frame {
     priv rows: u64,
 }
 
-pub fn Column.len(c: Column) -> u64 {
-    match c {
-        .F64(v) => v.len(),
-        .I64(v) => v.len(),
-        .Str(v) => v.len(),
-        .Bool(v) => v.len(),
-    }
-}
-
-/// The values at `rows`, in that order. Every index must be in bounds.
-priv fn take_rows(c: Column, rows: [u64]) -> Column {
-    match c {
-        .F64(v) => Column.F64([v[i] for i in rows]),
-        .I64(v) => Column.I64([v[i] for i in rows]),
-        .Str(v) => Column.Str([v[i].clone() for i in rows]),
-        .Bool(v) => Column.Bool([v[i] for i in rows]),
-    }
-}
-
-/// The column as numbers (`true` is 1), or `None` for text.
-pub fn Column.numbers(c: Column) -> Option<Vec<f64>> {
-    match c {
-        .F64(v) => .Some(v.clone()),
-        .I64(v) => .Some([x.to_f64() for x in v]),
-        .Bool(v) => .Some([if x { 1.0 } else { 0.0 } for x in v]),
-        .Str(_) => .None,
-    }
-}
-
 pub fn Frame.new() -> Frame { Frame { names: [], cols: [], rows: 0 } }
 pub fn Frame.rows(f: Frame) -> u64 { f.rows }
 pub fn Frame.names(f: Frame) -> [str] { f.names.view_of() }
+/// `(rows, columns)`.
+pub fn Frame.shape(f: Frame) -> (u64, u64) { (f.rows, f.cols.len()) }
+pub fn Frame.is_empty(f: Frame) -> bool { f.rows == 0 || f.cols.is_empty() }
 
 priv fn position_of(f: Frame, name: str) -> Option<u64> {
     for i in 0..f.names.len() { if f.names[i] == name { return .Some(i) } }
     .None
 }
-
 priv fn index_of(f: Frame, name: str) -> u64 fails { Error } {
     let .Some(i) = position_of(f, name) else { fail Error.NoColumn { name: name.clone() } }
     i
+}
+
+/// Adds a column that must not exist yet.
+priv fn append(mut f: Frame, name: str, move col: Column) fails { Error } {
+    if position_of(f, name).is_some() { fail Error.DuplicateColumn { name: name.clone() } }
+    if !f.cols.is_empty() && col.len() != f.rows { fail Error.BadLength { expected: f.rows, actual: col.len() } }
+    f.rows = col.len()
+    f.names.push(name.clone())
+    f.cols.push(move col)
 }
 
 /// Adds a column, or replaces the one with this name. The first column sets the row count.
@@ -94,7 +73,7 @@ pub fn Frame.column(f: Frame, name: str) -> view Column from { f } fails { Error
     f.cols[i]
 }
 
-/// A column as numbers; fails with `BadType` for text.
+/// A column as numbers; fails with `BadType` for text and times.
 pub fn Frame.numbers(f: Frame, name: str) -> Vec<f64> fails { Error } {
     let i = index_of(f, name)?
     let .Some(v) = f.cols[i].numbers() else { fail Error.BadType { name: name.clone() } }
@@ -103,13 +82,25 @@ pub fn Frame.numbers(f: Frame, name: str) -> Vec<f64> fails { Error } {
 
 pub fn Frame.select(f: Frame, names: [str]) -> Frame fails { Error } {
     let out = Frame.new()
-    for name in names {
-        if position_of(out, name).is_some() { fail Error.DuplicateColumn { name: name.clone() } }
-        let i = index_of(f, name)?
-        out.names.push(name.clone())
-        out.cols.push(f.cols[i].clone())
-    }
+    for name in names { append(mut out, name, f.cols[index_of(f, name)?].clone())? }
     out.rows = f.rows
+    move out
+}
+
+/// Every column except these.
+pub fn Frame.drop(f: Frame, names: [str]) -> Frame fails { Error } {
+    for name in names { let _ = index_of(f, name)? }
+    let keep: Vec<str> = [n.clone() for n in f.names if !has(names, n)]
+    f.select(keep)?
+}
+
+/// Renames columns; each pair is `(old, new)`.
+pub fn Frame.rename(f: Frame, pairs: [(str, str)]) -> Frame fails { Error } {
+    let out = f.clone()
+    for p in pairs { out.names[index_of(f, p.0)?] = p.1.clone() }
+    for i in 0..out.names.len() { for j in 0..i {
+        if out.names[i] == out.names[j] { fail Error.DuplicateColumn { name: out.names[i].clone() } }
+    } }
     move out
 }
 
@@ -123,9 +114,22 @@ pub fn Frame.take(f: Frame, rows: [u64]) -> Frame fails { Error } {
     pick_rows(f, rows)
 }
 
-pub fn Frame.head(f: Frame, n: u64) -> Frame {
+pub fn Frame.head(f: Frame, n: u64 = 5) -> Frame {
     let rows = [i for i in 0..std.num.min(n, f.rows)]
     pick_rows(f, rows)
+}
+pub fn Frame.tail(f: Frame, n: u64 = 5) -> Frame {
+    let rows = [i for i in f.rows - std.num.min(n, f.rows)..f.rows]
+    pick_rows(f, rows)
+}
+
+/// Rows picked at random, without repeats. The same seed gives the same rows.
+pub fn Frame.sample(f: Frame, n: u64, seed: u64) -> Frame fails { Error } {
+    if n > f.rows { fail Error.BadArgument { name: "n" } }
+    let all = [i for i in 0..f.rows]
+    let r = std.rand.seeded(seed)
+    r.shuffle(mut all)
+    pick_rows(f, all[0..n])
 }
 
 /// Keeps the rows where `mask` is true.
@@ -145,71 +149,108 @@ pub fn Frame.where_num(f: Frame, name: str, keep: f64 -> bool) -> Frame fails { 
 /// Keeps the rows whose text `name` value equals `want`.
 pub fn Frame.where_eq(f: Frame, name: str, want: str) -> Frame fails { Error } {
     let i = index_of(f, name)?
-    let mask: Vec<bool> = match f.cols[i] {
-        .Str(v) => [s == want for s in v],
-        _ => fail Error.BadType { name: name.clone() },
-    }
+    let .Str(v) = f.cols[i] else { fail Error.BadType { name: name.clone() } }
+    let mask: Vec<bool> = [if s is .Some(x) { x == want } else { false } for s in v]
     f.filter(mask)?
 }
 
-// NaN sorts after every number, so missing values land at the end of an ascending sort.
-priv fn compare_f64(x: f64, y: f64) -> Ordering {
-    if x < y { return .Less }
-    if x > y { return .Greater }
-    let x_nan = x != x
-    let y_nan = y != y
-    if x_nan == y_nan { return .Equal }
-    if x_nan { .Greater } else { .Less }
-}
-
-priv fn Column.compare(c: Column, a: u64, b: u64) -> Ordering {
-    match c {
-        .F64(v) => compare_f64(v[a], v[b]),
-        .I64(v) => v[a].cmp(v[b]),
-        .Str(v) => v[a].cmp(v[b]),
-        .Bool(v) => (if v[a] { 1u64 } else { 0 }).cmp(if v[b] { 1u64 } else { 0 }),
-    }
-}
-
-/// Maps numbers to integers that sort the same way, or `None` for text. NaN comes last and
-/// equal values, including both zeros, share a key.
-priv fn Column.sort_keys(c: Column) -> Option<Vec<u64>> {
-    let top = 1u64 << 63
-    match c {
-        .F64(v) => .Some([float_sort_key(x) for x in v]),
-        .I64(v) => .Some([x.to_u64() ^ top for x in v]),
-        .Bool(v) => .Some([if x { 1u64 } else { 0 } for x in v]),
-        .Str(_) => .None,
-    }
-}
-
-priv fn float_sort_key(x: f64) -> u64 {
-    if x != x { return u64.MAX }
-    let bits = (x + 0.0).to_bits()
-    let top = 1u64 << 63
-    if bits >= top { bits ^ u64.MAX } else { bits | top }
-}
-
-/// Sorts by one column. Equal rows keep their order in both directions.
+/// Sorts by one column. Equal rows keep their order in both directions, and missing values
+/// come last in both.
 pub fn Frame.sort_by(f: Frame, name: str, descending: bool = false) -> Frame fails { Error } {
-    let at = index_of(f, name)?
-    if f.cols[at].sort_keys() is .Some(keys) {
-        let flip = if descending { u64.MAX } else { 0 }
-        let pairs = [(keys[i] ^ flip, i) for i in 0..f.rows]
-        // The row number breaks ties, so an unstable sort still gives a stable result.
-        std.slice.sort_unstable_by(mut pairs) { a, b =>
-            if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
-        }
-        let rows = [p.1 for p in pairs]
-        return pick_rows(f, rows)
-    }
+    let rows = order_of(f.cols[index_of(f, name)?], !descending)
+    pick_rows(f, rows)
+}
+
+/// `sort_values`: sorts by several columns, each with its own direction. `ascending` may be
+/// empty, which means ascending throughout.
+pub fn Frame.sort_values(f: Frame, by: [str], ascending: [bool] = NO_FLAGS, na_first: bool = false) -> Frame fails { Error } {
+    if !ascending.is_empty() && ascending.len() != by.len() { fail Error.BadLength { expected: by.len(), actual: ascending.len() } }
     let rows = [i for i in 0..f.rows]
-    let col = f.cols[at]
-    std.slice.sort_by(mut rows) { a, b =>
-        let o = if descending { col.compare(b, a) } else { col.compare(a, b) }
-        o.then(a.cmp(b))
+    // Sorting by the last key first works because each sort is stable.
+    for back in 0..by.len() {
+        let k = by.len() - 1 - back
+        let col = take_rows(f.cols[index_of(f, by[k])?], rows)
+        let order = order_of(col, ascending.is_empty() || ascending[k], na_first)
+        rows = [rows[i] for i in order]
     }
     pick_rows(f, rows)
+}
+
+/// The `n` rows with the largest `name`, largest first; earlier rows win ties.
+pub fn Frame.nlargest(f: Frame, n: u64, name: str) -> Frame fails { Error } { extreme(f, n, name, false)? }
+pub fn Frame.nsmallest(f: Frame, n: u64, name: str) -> Frame fails { Error } { extreme(f, n, name, true)? }
+priv fn extreme(f: Frame, n: u64, name: str, low: bool) -> Frame fails { Error } {
+    f.sort_by(name, !low)?.head(n)
+}
+
+// --- Missing values ---
+
+/// Which rows are missing a value in these columns (all columns if none are named).
+priv fn gaps(f: Frame, subset: [str]) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = [0u64 for _ in 0..f.rows]
+    for name in (if subset.is_empty() { f.names.view_of() } else { subset }) {
+        let c = f.cols[index_of(f, name)?]
+        for i in 0..f.rows { if missing_at(c, i) { out[i] = out[i] + 1 } }
+    }
+    move out
+}
+
+/// Drops rows with a missing value in `subset` (every column if empty), or only those with
+/// nothing but missing values if `all`.
+pub fn Frame.dropna(f: Frame, subset: [str] = NO_NAMES, all: bool = false) -> Frame fails { Error } {
+    let holes = gaps(f, subset)?
+    let width = if subset.is_empty() { f.cols.len() } else { subset.len() }
+    let mask: Vec<bool> = [if all { n < width || width == 0 } else { n == 0 } for n in holes]
+    f.filter(mask)?
+}
+
+/// Drops rows with fewer than `thresh` values present.
+pub fn Frame.dropna_thresh(f: Frame, thresh: u64) -> Frame fails { Error } {
+    let holes = gaps(f, [])?
+    let mask: Vec<bool> = [f.cols.len() - n >= thresh for n in holes]
+    f.filter(mask)?
+}
+
+/// Fills missing numbers in every numeric column.
+pub fn Frame.fillna(f: Frame, value: f64) -> Frame fails { Error } {
+    let out = f.clone()
+    for i in 0..f.cols.len() { if f.cols[i] is .F64(_) { out.cols[i] = f.cols[i].fillna(value)? } }
+    move out
+}
+
+/// Missing values in each column.
+pub fn Frame.isna_sum(f: Frame) -> Frame {
+    let n = [c.len() - c.count() for c in f.cols]
+    Frame {
+        names: ["column", "missing"],
+        cols: [text(f.names), Column.I64([x.to_i64() for x in n])],
+        rows: f.names.len(),
+    }
+}
+
+// --- Duplicates ---
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Keep { First, Last, Neither }
+
+/// Marks rows that repeat an earlier row (a later one for `Last`, any other for `Neither`) in
+/// `subset`, or in every column if it is empty.
+pub fn Frame.duplicated(f: Frame, subset: [str] = NO_NAMES, keep: Keep = .First) -> Vec<bool> fails { Error } {
+    let g = f.group_by(if subset.is_empty() { f.names.view_of() } else { subset }, false, false)?
+    let sizes: Vec<u64> = [0u64 for _ in 0..g.len()]
+    for id in g.ids { sizes[id] = sizes[id] + 1 }
+    let seen: Vec<u64> = [0u64 for _ in 0..g.len()]
+    let out: Vec<bool> = []
+    for id in g.ids {
+        seen[id] = seen[id] + 1
+        out.push(match keep { .First => seen[id] > 1, .Last => seen[id] < sizes[id], .Neither => sizes[id] > 1 })
+    }
+    move out
+}
+
+pub fn Frame.drop_duplicates(f: Frame, subset: [str] = NO_NAMES, keep: Keep = .First) -> Frame fails { Error } {
+    let mask: Vec<bool> = [!d for d in f.duplicated(subset, keep)?]
+    f.filter(mask)?
 }
 
 /// Copies numeric columns into a `rows x names.len()` array, ready for modelling.

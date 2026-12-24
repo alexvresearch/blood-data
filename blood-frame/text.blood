@@ -1,0 +1,157 @@
+/// Text operations, pandas' `.str`. Missing text stays missing. Positions count characters.
+namespace df
+
+priv fn words_of(c: Column) -> [Option<str>] from { c } fails { Error } {
+    let .Str(v) = c else { fail Error.BadType { name: c.dtype() } }
+    v
+}
+/// Applies `f` to every value that is present.
+pub fn Column.str_map(c: Column, f: str -> str) -> Column fails { Error } {
+    let v = words_of(c)?
+    Column.Str([if x is .Some(s) { Option.Some(f(s)) } else { Option.None } for x in v])
+}
+priv fn str_test(c: Column, f: str -> bool) -> Vec<bool> fails { Error } {
+    let v = words_of(c)?
+    [if x is .Some(s) { f(s) } else { false } for x in v]
+}
+priv fn str_count(c: Column, f: str -> i64) -> Column fails { Error } {
+    let v = words_of(c)?
+    let n: Vec<i64> = [if x is .Some(s) { f(s) } else { 0 } for x in v]
+    let rows = [if v[i].is_some() { i } else { NONE } for i in 0..v.len()]
+    take_or_missing(Column.I64(move n), rows)
+}
+priv fn chars_of(s: str) -> Vec<std.text.Char> { let out: Vec<std.text.Char> = []; for c in s.chars() { out.push(c) }; move out }
+priv fn join_chars(v: [std.text.Char]) -> str { let out = ""; for c in v { out.push_char(c) }; move out }
+
+pub fn Column.str_lower(c: Column) -> Column fails { Error } { c.str_map { s => std.text.lower(s) }? }
+pub fn Column.str_upper(c: Column) -> Column fails { Error } { c.str_map { s => upper(s) }? }
+pub fn Column.str_strip(c: Column) -> Column fails { Error } { c.str_map { s => s.trim().clone() }? }
+pub fn Column.str_lstrip(c: Column) -> Column fails { Error } { c.str_map { s => s.trim_start().clone() }? }
+pub fn Column.str_rstrip(c: Column) -> Column fails { Error } { c.str_map { s => s.trim_end().clone() }? }
+// `std.text.upper` maps one letter to one letter, and this one becomes two.
+priv fn upper(s: str) -> str { std.text.upper(s.replace("ß", "SS")) }
+/// First letter of the text in upper case and the rest in lower case.
+pub fn Column.str_capitalize(c: Column) -> Column fails { Error } { c.str_map { s => capital(s) }? }
+priv fn capital(s: str) -> str {
+    let v = chars_of(s)
+    if v.is_empty() { return "" }
+    "${std.text.upper(join_chars(v[0..1]))}${std.text.lower(join_chars(v[1..v.len()]))}"
+}
+/// First letter of every word in upper case and the rest in lower case (ASCII word breaks).
+pub fn Column.str_title(c: Column) -> Column fails { Error } { c.str_map { s => title_of(s) }? }
+priv fn title_of(s: str) -> str {
+    let out = ""
+    let inside = false
+    for ch in s.chars() {
+        let one = join_chars([ch])
+        let low = std.text.lower(one)
+        let up = std.text.upper(one)
+        out.push(if inside { low } else { up })
+        inside = low != up || one == "ß"
+    }
+    move out
+}
+pub fn Column.str_len(c: Column) -> Column fails { Error } { str_count(c) { s => std.text.char_count(s).to_i64() }? }
+/// Whether each value contains `part`, taken literally. Missing counts as no.
+pub fn Column.str_contains(c: Column, part: str) -> Vec<bool> fails { Error } { str_test(c) { s => s.contains(part) }? }
+pub fn Column.str_startswith(c: Column, part: str) -> Vec<bool> fails { Error } { str_test(c) { s => s.starts_with(part) }? }
+pub fn Column.str_endswith(c: Column, part: str) -> Vec<bool> fails { Error } { str_test(c) { s => s.ends_with(part) }? }
+/// Replaces every occurrence of `old`, taken literally.
+pub fn Column.str_replace(c: Column, old: str, new: str) -> Column fails { Error } {
+    if old.is_empty() { fail Error.BadArgument { name: "old" } }
+    c.str_map { s => s.replace(old, new) }?
+}
+/// Non-overlapping occurrences of `part`, taken literally.
+pub fn Column.str_count(c: Column, part: str) -> Column fails { Error } {
+    if part.is_empty() { fail Error.BadArgument { name: "part" } }
+    str_count(c) { s => std.text.split(s, part).len().to_i64() - 1 }?
+}
+/// Position of the first `part`, or -1.
+pub fn Column.str_find(c: Column, part: str) -> Column fails { Error } { str_count(c) { s => find_char(s, part) }? }
+priv fn find_char(s: str, part: str) -> i64 {
+    let .Some(at) = std.text.find_sub_in(s, 0, s.len(), part) else { return -1 }
+    std.text.char_count(s[0..at].clone()).to_i64()
+}
+/// `s[start:stop:step]` of every value, with Python's rules.
+pub fn Column.str_slice(c: Column, start: Option<i64> = .None, stop: Option<i64> = .None, step: i64 = 1) -> Column fails { Error } {
+    if step == 0 { fail Error.BadArgument { name: "step" } }
+    c.str_map { s => cut_text(s, start, stop, step) }?
+}
+priv fn cut_text(s: str, start: Option<i64>, stop: Option<i64>, step: i64) -> str {
+    let v = chars_of(s)
+    let n = v.len().to_i64()
+    let low: i64 = if step < 0 { -1 } else { 0 }
+    let high = if step < 0 { n - 1 } else { n }
+    let at = if start is .Some(x) { std.num.min(std.num.max(if x < 0 { x + n } else { x }, low), high) } else if step < 0 { high } else { low }
+    let end = if stop is .Some(x) { std.num.min(std.num.max(if x < 0 { x + n } else { x }, low), high) } else if step < 0 { low } else { high }
+    let out = ""
+    while if step > 0 { at < end } else { at > end } { out.push_char(v[at.to_u64()]); at = at + step }
+    move out
+}
+/// The character at `i`, counted from the end if negative; missing if there is none.
+pub fn Column.str_get(c: Column, i: i64) -> Column fails { Error } {
+    let out: Vec<Option<str>> = []
+    for x in words_of(c)? {
+        let .Some(s) = x else { out.push(.None); continue }
+        let v = chars_of(s)
+        let at = if i < 0 { i + v.len().to_i64() } else { i }
+        if at < 0 || at >= v.len().to_i64() { out.push(.None) } else { let k = at.to_u64(); out.push(.Some(join_chars(v[k..k + 1]))) }
+    }
+    Column.Str(move out)
+}
+/// Splits on `sep` and keeps piece `i`; missing if there are too few.
+pub fn Column.str_split_get(c: Column, sep: str, i: i64) -> Column fails { Error } {
+    if sep.is_empty() { fail Error.BadArgument { name: "sep" } }
+    let out: Vec<Option<str>> = []
+    for x in words_of(c)? {
+        let .Some(s) = x else { out.push(.None); continue }
+        let v = std.text.split(s, sep)
+        let at = if i < 0 { i + v.len().to_i64() } else { i }
+        if at < 0 || at >= v.len().to_i64() { out.push(.None) } else { out.push(.Some(v[at.to_u64()].clone())) }
+    }
+    Column.Str(move out)
+}
+@derive(Copy, std.Eq, std.Show)
+pub enum Side { Left, Right, Both }
+/// Pads with `fill` to at least `width` characters. `side` is where the padding goes.
+pub fn Column.str_pad(c: Column, width: u64, side: Side = .Left, fill: str = " ") -> Column fails { Error } {
+    if std.text.char_count(fill) != 1 { fail Error.BadArgument { name: "fill" } }
+    c.str_map { s => padded(s, width, side, fill) }?
+}
+priv fn padded(s: str, width: u64, side: Side, fill: str) -> str {
+    let n = std.text.char_count(s)
+    if n >= width { return s.clone() }
+    let gap = width - n
+    // Python puts the odd space of a centred text on the left only when the width is odd.
+    let left = match side { .Left => gap, .Right => 0, .Both => gap / 2 + (if gap % 2 == 1 && width % 2 == 1 { 1 } else { 0 }) }
+    let out = ""
+    for _ in 0..left { out.push(fill) }
+    out.push(s)
+    for _ in 0..gap - left { out.push(fill) }
+    move out
+}
+/// Pads with zeros after any sign.
+pub fn Column.str_zfill(c: Column, width: u64) -> Column fails { Error } { c.str_map { s => zeros(s, width) }? }
+priv fn zeros(s: str, width: u64) -> str {
+    if s.starts_with("-") || s.starts_with("+") {
+        let sign = s[0..1].clone()
+        let rest = s[1..s.len()].clone()
+        return "$sign${padded(rest, if width == 0 { 0 } else { width - 1 }, .Left, "0")}"
+    }
+    padded(s, width, .Left, "0")
+}
+pub fn Column.str_repeat(c: Column, times: u64) -> Column fails { Error } {
+    c.str_map { s => let out = ""; for _ in 0..times { out.push(s) }; out }?
+}
+/// Joins two text columns row by row; missing if either is.
+pub fn Column.str_cat(c: Column, other: Column, sep: str = "") -> Column fails { Error } {
+    let a = words_of(c)?
+    let b = words_of(other)?
+    if a.len() != b.len() { fail Error.BadLength { expected: a.len(), actual: b.len() } }
+    let out: Vec<Option<str>> = []
+    for i in 0..a.len() {
+        if a[i] is .Some(x) { if b[i] is .Some(y) { out.push(.Some("$x$sep$y")); continue } }
+        out.push(.None)
+    }
+    Column.Str(move out)
+}

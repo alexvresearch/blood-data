@@ -1,0 +1,67 @@
+/// Arithmetic and comparison between columns, row by row, and with single numbers. Whole
+/// numbers stay whole, and wrap around on overflow, except in division.
+namespace df
+
+@derive(Copy, std.Eq)
+priv enum Math { Add, Sub, Mul, Div, FloorDiv, Mod, Pow }
+priv fn floats(a: f64, b: f64, op: Math) -> f64 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .Div => a / b,
+        .FloorDiv => if b == 0.0 { a / b } else { let r = python_mod(a, b); let q = (a - r) / b; if q - q.floor() > 0.5 { q.floor() + 1.0 } else { q.floor() } },
+        .Mod => python_mod(a, b),
+        .Pow => if a == 1.0 || b == 0.0 { 1.0 } else { a.pow(b) },
+    }
+}
+/// The remainder with the sign of the divisor.
+priv fn python_mod(a: f64, b: f64) -> f64 {
+    if b == 0.0 { return std.f64.NAN }
+    let r = a % b
+    if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+}
+@overflow(wrap)
+priv fn ints(a: i64, b: i64, op: Math) -> i64 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .FloorDiv => if b == -1 { 0 - a } else { floor_div(a, b) },
+        .Mod => if b == -1 { 0 } else { floor_mod(a, b) },
+        _ => a * b,
+    }
+}
+priv fn math(a: Column, b: Column, op: Math) -> Column fails { Error } {
+    if a.len() != b.len() { fail Error.BadLength { expected: a.len(), actual: b.len() } }
+    if a is .I64(x) { if b is .I64(y) {
+        let zero = (op == .FloorDiv || op == .Mod) && y.contains(0)
+        if op != .Div && op != .Pow && !zero { return Column.I64([ints(x[i], y[i], op) for i in 0..x.len()]) }
+    } }
+    let x = numbers_of(a)?
+    let y = numbers_of(b)?
+    Column.F64([floats(x[i], y[i], op) for i in 0..x.len()])
+}
+pub fn Column.add(a: Column, b: Column) -> Column fails { Error } { math(a, b, .Add)? }
+pub fn Column.sub(a: Column, b: Column) -> Column fails { Error } { math(a, b, .Sub)? }
+pub fn Column.mul(a: Column, b: Column) -> Column fails { Error } { math(a, b, .Mul)? }
+pub fn Column.div(a: Column, b: Column) -> Column fails { Error } { math(a, b, .Div)? }
+pub fn Column.floordiv(a: Column, b: Column) -> Column fails { Error } { math(a, b, .FloorDiv)? }
+/// The remainder, with the sign of the divisor as in Python.
+pub fn Column.mod(a: Column, b: Column) -> Column fails { Error } { math(a, b, .Mod)? }
+pub fn Column.pow(a: Column, b: Column) -> Column fails { Error } { math(a, b, .Pow)? }
+/// A column of one repeated number, for arithmetic with a single value.
+pub fn full(n: u64, value: f64) -> Column { Column.F64([value for _ in 0..n]) }
+
+/// Compares row by row. Anything compared with a missing value is false, except `ne`.
+priv fn compared(a: Column, b: Column, f: Ordering -> bool, missing: bool) -> Vec<bool> fails { Error } {
+    if a.len() != b.len() { fail Error.BadLength { expected: a.len(), actual: b.len() } }
+    let both = concat_two(a, b, a.dtype())?
+    let n = a.len()
+    [if missing_at(both, i) || missing_at(both, n + i) { missing } else { f(cmp_at(both, i, n + i)) } for i in 0..n]
+}
+pub fn Column.eq(a: Column, b: Column) -> Vec<bool> fails { Error } { compared(a, b, { o => o == .Equal }, false)? }
+pub fn Column.ne(a: Column, b: Column) -> Vec<bool> fails { Error } { compared(a, b, { o => o != .Equal }, true)? }
+pub fn Column.lt(a: Column, b: Column) -> Vec<bool> fails { Error } { compared(a, b, { o => o == .Less }, false)? }
+pub fn Column.le(a: Column, b: Column) -> Vec<bool> fails { Error } { compared(a, b, { o => o != .Greater }, false)? }
+pub fn Column.gt(a: Column, b: Column) -> Vec<bool> fails { Error } { compared(a, b, { o => o == .Greater }, false)? }
+pub fn Column.ge(a: Column, b: Column) -> Vec<bool> fails { Error } { compared(a, b, { o => o != .Less }, false)? }

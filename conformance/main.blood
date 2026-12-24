@@ -1,14 +1,14 @@
 namespace conform
 
 /// Replays the case file named on the command line and prints every line that differs.
-pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, df.Error } {
     provide { std.sys.Host } {
     let args = std.os.args()
     let same: u64 = 0
     let bad: u64 = 0
     for line in std.text.split(std.sys.Fs.read_text(args[0])?, "\n") {
         if line.is_empty() { continue }
-        match check(line)? {
+        match (if args[0].contains("pandas") { check_table(line)? } else { check(line)? }) {
             .Same => same = same + 1,
             .Different => { bad = bad + 1; std.sys.Stdio.write_out("DIFFERENT\t$line\n")? },
             .Unknown => { bad = bad + 1; std.sys.Stdio.write_out("UNKNOWN\t$line\n")? },

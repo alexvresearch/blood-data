@@ -61,3 +61,43 @@ is random in both but not the same.
 Functions that take a closure (`map`, `zip`, `fold_axis`) and those built on them, such as `exp`
 and the comparisons, call it once per element, because Blood 0.0.21 does not inline closures into
 generic functions. They have not been tuned.
+
+## Against pandas
+
+pandas 3.1.2, same machine and the same data (1M rows unless noted), median of up to 7 runs in
+milliseconds. Both gave the same answers. To repeat: `python bench/pandas_bench.py DIR`, then
+`bench frames DIR`.
+
+| Case | `df` | pandas |
+|---|---:|---:|
+| read_csv 200k x 7 | 25.59 | 38.34 |
+| to_csv 200k x 7 | 46.76 | 207.14 |
+| filter rows | 3.81 | 2.13 |
+| sort by float | 60.44 | 107.16 |
+| sort by text | 149.69 | 209.12 |
+| sort by two columns | 115.04 | 228.98 |
+| group mean, 1000 int keys | 4.91 | 4.14 |
+| group sum, text key | 9.70 | 26.73 |
+| group sum, two keys | 13.45 | 14.91 |
+| group median | 44.67 | 11.53 |
+| group std | 10.33 | 4.06 |
+| merge 1M x 1000 | 21.06 | 5.32 |
+| pivot_table | 15.87 | 36.11 |
+| value_counts, text | 8.03 | 31.03 |
+| drop_duplicates, large ints | 31.06 | 6.56 |
+| describe | 485.21 | 32.22 |
+| median | 73.98 | 9.38 |
+| rank | 51.30 | 103.10 |
+| fillna | 0.69 | 0.59 |
+| cumsum | 1.66 | 3.69 |
+| rolling mean 100 | 17.46 | 4.96 |
+| rolling max 100 | 17.20 | 11.90 |
+| rolling std 100 | 17.31 | 10.72 |
+| rolling median 100 | 161.84 | 156.96 |
+| ewm mean | 4.00 | 3.71 |
+| text upper | 25.64 | 51.04 |
+| text contains | 7.68 | 41.15 |
+| to_datetime | 28.53 | 74.39 |
+| dt month | 8.77 | 2.71 |
+| resample to days | 7.90 | 10.39 |
+| corr | 12.15 | 3.37 |

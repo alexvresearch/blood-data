@@ -41,7 +41,7 @@ fn setup() -> Data fails { nd.Error, df.Error } {
     let lookup = df.Frame.new()
         .with("k", .I64([i.to_i64() for i in 0u64..1000]))?
         .with("w", .F64([rng.unit() for _ in 0u64..1000]))?
-    let small = table.head(100_000).with("name", .Str(["row ${i % 977}" for i in 0u64..100_000]))?
+    let small = table.head(100_000).with("name", .Str([Option.Some("row ${i % 977}") for i in 0u64..100_000]))?
     Data {
         square: noise(mut rng, [1000, 1000])?,
         other: noise(mut rng, [1000, 1000])?,
@@ -104,7 +104,7 @@ fn run(which: u64, d: Data) -> f64
         10 => d.table.head(100_000).to_csv().len().to_f64(),
         11 => d.table.agg(["k"], [("v", .Mean)])?.numbers("v_mean")?[12],
         12 => d.table.sort_by("v")?.numbers("v")?[12],
-        13 => d.table.join(d.lookup, "k")?.numbers("w")?[12],
+        13 => d.table.merge(d.lookup, ["k"])?.numbers("w")?[12],
         14 => d.table.where_num("v") { x => x > 0.5 }?.rows().to_f64(),
         15 => learn.fit_linear(d.wide, d.target)?.coef[0],
         16 => learn.fit_logistic(d.wide, d.labels)?.coef[0],
@@ -144,10 +144,11 @@ fn report(which: u64, d: Data, tag: str)
 }
 
 /// With case numbers as arguments, runs only those.
-pub fn main() needs { std.sys.Stdio, std.sys.Env }
-    fails { nd.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError }
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs }
+    fails { nd.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError, std.Malformed, std.NotFound, std.Overflow }
 {
     let args = std.os.args()
+    if !args.is_empty() && args[0] == "frames" { return time_frames(args[1..args.len()])? }
     let picked = [w for w in 0u64..20 if args.is_empty() || args.contains("$w")]
     let d = setup()?
     std.sys.Stdio.write_out("case\tbest_us\tmedian_us\tcheck\n")?

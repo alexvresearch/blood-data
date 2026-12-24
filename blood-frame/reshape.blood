@@ -1,0 +1,236 @@
+/// Merging, stacking and reshaping tables.
+namespace df
+
+@derive(Copy, std.Eq, std.Show)
+pub enum How { Inner, Left, Right, Outer, Cross }
+
+/// Joins two tables on columns they share. Rows follow the left table (the right one for
+/// `Right`, the sorted keys for `Outer`), then the right. Missing keys match each other.
+/// Other names found in both tables get a suffix.
+pub fn Frame.merge(f: Frame, other: Frame, on: [str], how: How = .Inner, left_suffix: str = "_x", right_suffix: str = "_y") -> Frame fails { Error } {
+    f.merge_on(other, on, on, how, left_suffix, right_suffix)?
+}
+
+/// `merge` with different key names on each side (`left_on`, `right_on`). A pair with one name
+/// gives one column; otherwise both are kept.
+pub fn Frame.merge_on(f: Frame, other: Frame, left_on: [str], right_on: [str], how: How = .Inner, left_suffix: str = "_x", right_suffix: str = "_y") -> Frame fails { Error } {
+    if left_on.len() != right_on.len() { fail Error.BadLength { expected: left_on.len(), actual: right_on.len() } }
+    if (how == .Cross) != left_on.is_empty() { fail Error.BadArgument { name: "on" } }
+    // Number the keys of both tables together.
+    let keys = Frame.new()
+    for k in 0..left_on.len() {
+        append(mut keys, "$k", concat_two(f.column(left_on[k])?, other.column(right_on[k])?, left_on[k])?)?
+    }
+    keys.rows = f.rows + other.rows
+    // pandas sorts missing times first here, which is where their numbers fall.
+    let plain = keys.clone()
+    for k in 0..plain.cols.len() { if keys.cols[k] is .Time(v) { plain.cols[k] = Column.I64(v.clone()) } }
+    let g = plain.group_by(plain.names, how == .Outer, false)?
+    let (left, right) = match_rows(g.ids[0..f.rows], g.ids[f.rows..g.ids.len()], g.first.len(), how)
+
+    let shared = [left_on[k].clone() for k in 0..left_on.len() if left_on[k] == right_on[k]]
+    let out = Frame.new()
+    for i in 0..f.cols.len() {
+        let name = f.names[i]
+        if shared.contains(name) {
+            let .Some(k) = first_index(left_on, name) else { continue }
+            let rows = [if left[r] != NONE { left[r] } else { f.rows + right[r] } for r in 0..left.len()]
+            append(mut out, name, take_rows(keys.cols[k], rows))?
+            continue
+        }
+        let clash = position_of(other, name).is_some()
+        append(mut out, if clash { "$name$left_suffix" } else { name.clone() }, take_or_missing(f.cols[i], left))?
+    }
+    for i in 0..other.cols.len() {
+        let name = other.names[i]
+        if shared.contains(name) { continue }
+        let clash = position_of(f, name).is_some()
+        append(mut out, if clash { "$name$right_suffix" } else { name.clone() }, take_or_missing(other.cols[i], right))?
+    }
+    out.rows = left.len()
+    move out
+}
+priv fn first_index(names: [str], want: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == want { return .Some(i) } }
+    .None
+}
+
+/// Pairs of rows with the same key; `NONE` where a side has no match.
+priv fn match_rows(a: [u64], b: [u64], groups: u64, how: How) -> (Vec<u64>, Vec<u64>) {
+    if how == .Right {
+        let (r, l) = match_rows(b, a, groups, .Left)
+        return (move l, move r)
+    }
+    let (rows, starts) = layout(Groups { ids: b.to_vec(), first: [0u64 for _ in 0..groups], keys: [] })
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    if how == .Outer {
+        let (mine, begin) = layout(Groups { ids: a.to_vec(), first: [0u64 for _ in 0..groups], keys: [] })
+        for k in 0..groups {
+            let l = mine[begin[k]..begin[k + 1]]
+            let r = rows[starts[k]..starts[k + 1]]
+            if l.is_empty() { for j in r { left.push(NONE); right.push(j) } }
+            for i in l {
+                if r.is_empty() { left.push(i); right.push(NONE) }
+                for j in r { left.push(i); right.push(j) }
+            }
+        }
+        return (move left, move right)
+    }
+    for i in 0..a.len() {
+        let k = a[i]
+        if how == .Left && starts[k] == starts[k + 1] { left.push(i); right.push(NONE) }
+        for at in starts[k]..starts[k + 1] { left.push(i); right.push(rows[at]) }
+    }
+    (move left, move right)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Direction { Backward, Forward, Nearest }
+/// Adds to each row the row of `other` with the closest `on` value: the last one not above it,
+/// the first one not below it, or whichever is nearer. Both tables must be sorted by `on`.
+pub fn Frame.merge_asof(f: Frame, other: Frame, on: str, direction: Direction = .Backward) -> Frame fails { Error } {
+    let a = f.column(on)?
+    let b = other.column(on)?
+    if a.dtype() != b.dtype() || !a.is_monotonic_increasing() || !b.is_monotonic_increasing() { fail Error.BadArgument { name: "on" } }
+    let both = concat_two(a, b, on)?
+    let n = f.rows
+    let at: Vec<u64> = []
+    let below: u64 = 0
+    let under: u64 = 0
+    for i in 0..n {
+        // `below` counts right-hand keys up to this one, `under` those strictly smaller.
+        while below < other.rows && cmp_at(both, n + below, i) != .Greater { below = below + 1 }
+        while under < other.rows && cmp_at(both, n + under, i) == .Less { under = under + 1 }
+        let back = if below == 0 { NONE } else { below - 1 }
+        let next = if under == other.rows { NONE } else { under }
+        at.push(match direction {
+            .Backward => back,
+            .Forward => next,
+            .Nearest => if back == NONE { next } else if next == NONE { back } else if gap(both, i, n + back) <= gap(both, n + next, i) { back } else { next },
+        })
+    }
+    let out = f.clone()
+    for i in 0..other.cols.len() {
+        if other.names[i] == on { continue }
+        append(mut out, other.names[i], take_or_missing(other.cols[i], at))?
+    }
+    move out
+}
+priv fn gap(c: Column, high: u64, low: u64) -> f64 {
+    match c {
+        .F64(v) => v[high] - v[low],
+        .I64(v) | .Time(v) => v[high].to_f64() - v[low].to_f64(),
+        .Str(_) | .Bool(_) => 0.0,
+    }
+}
+
+/// `pd.concat`: stacks tables. Columns are matched by name, and one that a table lacks is
+/// missing there; with `inner` only the columns in every table are kept.
+pub fn concat(frames: [Frame], inner: bool = false) -> Frame fails { Error } {
+    let names: Vec<str> = []
+    let rows: u64 = 0
+    for f in frames { rows = rows + f.rows; for n in f.names { if !names.contains(n) { names.push(n.clone()) } } }
+    let out = Frame.new()
+    for name in names {
+        let everywhere = true
+        for f in frames { if position_of(f, name).is_none() { everywhere = false } }
+        if inner && !everywhere { continue }
+        let parts: Vec<Column> = []
+        let at: Vec<u64> = []
+        let from: u64 = 0
+        for f in frames {
+            if position_of(f, name) is .Some(i) {
+                parts.push(f.cols[i].clone())
+                for r in 0..f.rows { at.push(from + r) }
+                from = from + f.rows
+            } else {
+                for _ in 0..f.rows { at.push(NONE) }
+            }
+        }
+        append(mut out, name, take_or_missing(joined(parts, name)?, at))?
+    }
+    out.rows = rows
+    move out
+}
+/// `pd.concat(axis=1)` for tables with the same number of rows.
+pub fn concat_columns(frames: [Frame]) -> Frame fails { Error } {
+    let out = Frame.new()
+    for f in frames { for i in 0..f.cols.len() { append(mut out, f.names[i], f.cols[i].clone())? } }
+    move out
+}
+
+/// Turns columns into rows: for each of `value_vars` (every other column if empty), its name
+/// and its values beside the `id_vars`.
+pub fn Frame.melt(f: Frame, id_vars: [str], value_vars: [str] = NO_NAMES, var_name: str = "variable", value_name: str = "value") -> Frame fails { Error } {
+    let vars: Vec<str> = if value_vars.is_empty() { [n.clone() for n in f.names if !has(id_vars, n)] } else { value_vars.to_vec() }
+    let rows = [i % std.num.max(f.rows, 1) for i in 0..f.rows * vars.len()]
+    let out = Frame.new()
+    for name in id_vars { append(mut out, name, take_rows(f.column(name)?, rows))? }
+    append(mut out, var_name, Column.Str([Option.Some(vars[i / std.num.max(f.rows, 1)].clone()) for i in 0..f.rows * vars.len()]))?
+    let parts: Vec<Column> = []
+    for name in vars { parts.push(f.cols[index_of(f, name)?].clone()) }
+    append(mut out, value_name, joined(parts, value_name)?)?
+    move out
+}
+
+/// Spreads `values` into one column per distinct value of `columns`, with one row per distinct
+/// `index`. Both come out sorted. Fails if two rows want one cell; see `pivot_table`.
+pub fn Frame.pivot(f: Frame, index: [str], columns: str, values: str) -> Frame fails { Error } {
+    let keys = index.to_vec()
+    keys.push(columns.clone())
+    if f.group_by(keys, false, false)?.len() != f.rows { fail Error.DuplicateEntry }
+    spread(f, index, columns, f.column(values)?)?
+}
+
+/// `pivot` that aggregates the rows sharing a cell. Cells without rows are missing, and rows
+/// and columns with nothing in them are left out.
+pub fn Frame.pivot_table(f: Frame, index: [str], columns: str, values: str, agg: Agg = .Mean) -> Frame fails { Error } {
+    let keys = index.to_vec()
+    keys.push(columns.clone())
+    let g = f.group_by(keys)?
+    let col = reduce(g, f.column(values)?, values, agg)?
+    let small = pick_rows(f, g.first).select(keys)?
+    let mask = col.notna()
+    let rows = [i for i in 0..col.len() if mask[i]]
+    spread(pick_rows(small, rows), index, columns, take_rows(col, rows))?
+}
+
+priv fn spread(f: Frame, index: [str], columns: str, values: Column) -> Frame fails { Error } {
+    let down = f.group_by(index)?
+    let across = f.group_by([columns.clone()])?
+    let cells: Vec<Vec<u64>> = [[NONE for _ in 0..down.len()] for _ in 0..across.len()]
+    for r in 0..f.rows { if down.ids[r] != NONE && across.ids[r] != NONE { cells[across.ids[r]][down.ids[r]] = r } }
+    let out = Frame.new()
+    for name in index { append(mut out, name, take_rows(f.column(name)?, down.first))? }
+    let labels = f.column(columns)?
+    // One empty cell turns every column of whole numbers into `f64`, as in pandas.
+    let holes = false
+    for column in cells { for r in column { if r == NONE { holes = true } } }
+    let wide = if holes { if values.numbers() is .Some(v) { Column.F64(move v) } else { values.clone() } } else { values.clone() }
+    for k in 0..across.len() { append(mut out, text_at(labels, across.first[k]), take_or_missing(wide, cells[k]))? }
+    out.rows = down.len()
+    move out
+}
+
+/// How often each pair of values occurs together.
+pub fn Frame.crosstab(f: Frame, index: str, columns: str) -> Frame fails { Error } {
+    let there = f.dropna([index.clone(), columns.clone()])?
+    let out = there.pivot_table([index.clone()], columns, columns, .Size)?
+    for i in 1..out.cols.len() { let v = out.cols[i].fillna(0.0)?; out.cols[i] = v.astype(.I64)? }
+    move out
+}
+
+/// Replaces each named column by one `bool` column per distinct value, called `name_value`,
+/// placed after the others.
+pub fn Frame.get_dummies(f: Frame, names: [str], drop_first: bool = false) -> Frame fails { Error } {
+    let out = f.drop(names)?
+    for name in names {
+        let g = f.group_by([name.clone()])?
+        for k in (if drop_first { 1u64 } else { 0 })..g.len() {
+            append(mut out, "${name}_${text_at(f.column(name)?, g.first[k])}", Column.Bool([id == k for id in g.ids]))?
+        }
+    }
+    out.rows = f.rows
+    move out
+}

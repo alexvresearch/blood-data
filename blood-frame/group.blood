@@ -1,8 +1,12 @@
-/// Group-by and joins.
+/// Group-by: aggregation, per-group transforms and the numbering of groups.
 namespace df
 
+/// Aggregations, named as in pandas. Missing values are skipped except by `Size`, `Any` and
+/// `All` treat numbers as true when they are not 0.
 @derive(Copy, std.Eq, std.Show)
-pub enum Agg { Sum, Mean, Min, Max, Count }
+pub enum Agg {
+    Sum, Mean, Min, Max, Count, Std, Var, Sem, Median, Quantile(f64), Prod, First, Last, Nunique, Size, Skew, Kurt, Any, All,
+}
 
 priv fn codes_of<K: std.Eq + std.Hash + std.Clone>(keys: [K]) -> Vec<u64> {
     let seen: Map<K, u64> = Map.new<K, u64>()
@@ -19,26 +23,47 @@ priv fn codes_of<K: std.Eq + std.Hash + std.Clone>(keys: [K]) -> Vec<u64> {
     move out
 }
 
+/// `codes_of` for whole numbers. A narrow range of values needs only a table, not a hash map.
+priv fn codes_of_ints(v: [i64]) -> Vec<u64> {
+    if v.is_empty() { return [] }
+    let low = v[0]
+    let high = v[0]
+    for x in v { if x < low { low = x }; if x > high { high = x } }
+    let span = high.to_u64().wrapping_sub(low.to_u64())
+    if span > v.len() * 4 + 1024 { return codes_of<i64>(v) }
+    let table: Vec<u64> = [NONE for _ in 0..span + 1]
+    let next: u64 = 0
+    let out: Vec<u64> = Vec.with_capacity<u64>(v.len())
+    for x in v {
+        let at = x.to_u64().wrapping_sub(low.to_u64())
+        if table[at] == NONE { table[at] = next; next = next + 1 }
+        out.push(table[at])
+    }
+    move out
+}
+
 // Equal floats share bits here: -0.0 becomes 0.0, and every NaN is the same key.
 priv fn float_key(x: f64) -> u64 {
     if x != x { std.f64.NAN.to_bits() } else { (x + 0.0).to_bits() }
 }
 
-/// Numbers each distinct value 0, 1, .. in order of first appearance.
-priv fn Column.codes(c: Column) -> Vec<u64> {
+/// Numbers each distinct value 0, 1, .. in order of first appearance. Missing is a value here.
+priv fn codes(c: Column) -> Vec<u64> {
     match c {
         .F64(v) => {
             let keys = [float_key(x) for x in v]
             codes_of<u64>(keys)
         }
-        .I64(v) => codes_of<i64>(v),
-        .Str(v) => codes_of<str>(v),
-        .Bool(v) => codes_of<bool>(v),
+        .I64(v) => codes_of_ints(v),
+        .Time(v) => codes_of<i64>(v),
+        .Str(v) => codes_of<Option<str>>(v),
+        .Bool(v) => { let keys: Vec<i64> = [if x { 1 } else { 0 } for x in v]; codes_of_ints(keys) }
     }
 }
 
-/// Rows grouped by equal keys, in order of first appearance.
+/// Rows grouped by equal keys.
 pub struct Groups {
+    /// The group of each row, or `NONE` for a row left out because a key is missing.
     priv ids: Vec<u64>,
     /// The first row of each group.
     priv first: Vec<u64>,
@@ -46,149 +71,261 @@ pub struct Groups {
 }
 
 pub fn Groups.len(g: Groups) -> u64 { g.first.len() }
-
-pub fn Frame.group_by(f: Frame, keys: [str]) -> Groups fails { Error } {
-    let ids: Vec<u64> = [0u64 for _ in 0..f.rows]
-    for name in keys {
-        let i = index_of(f, name)?
-        let codes = f.cols[i].codes()
-        // Both factors are at most `rows`, so the pair fits in u64 for any table in memory.
-        let pairs = [ids[r] * f.rows + codes[r] for r in 0..f.rows]
-        ids = codes_of<u64>(pairs)
+/// Rows in each group.
+pub fn Groups.sizes(g: Groups) -> Vec<i64> {
+    let n: Vec<i64> = [0i64 for _ in 0..g.first.len()]
+    for id in g.ids { if id != NONE { n[id] = n[id] + 1 } }
+    move n
+}
+/// The group of each row; -1 for a row in none.
+pub fn Groups.ngroup(g: Groups) -> Column { Column.I64([if id == NONE { -1 } else { id.to_i64() } for id in g.ids]) }
+/// How many earlier rows of its group each row has.
+pub fn Groups.cumcount(g: Groups) -> Column {
+    let n: Vec<i64> = [0i64 for _ in 0..g.first.len()]
+    let out: Vec<i64> = []
+    for id in g.ids {
+        if id == NONE { out.push(-1); continue }
+        out.push(n[id])
+        n[id] = n[id] + 1
     }
+    Column.I64(move out)
+}
+/// The rows of every group, one group after another, and where each group starts.
+priv fn layout(g: Groups) -> (Vec<u64>, Vec<u64>) {
+    let starts: Vec<u64> = [0u64 for _ in 0..g.first.len() + 1]
+    for id in g.ids { if id != NONE { starts[id + 1] = starts[id + 1] + 1 } }
+    for i in 1..starts.len() { starts[i] = starts[i] + starts[i - 1] }
+    let next = starts.clone()
+    let rows: Vec<u64> = [0u64 for _ in 0..starts[g.first.len()]]
+    for r in 0..g.ids.len() {
+        let id = g.ids[r]
+        if id == NONE { continue }
+        rows[next[id]] = r
+        next[id] = next[id] + 1
+    }
+    (move rows, move starts)
+}
+
+/// Groups rows by the named columns: in order of the keys, or of appearance without `sort`.
+/// Rows with a missing key are left out unless `dropna` is off.
+pub fn Frame.group_by(f: Frame, keys: [str], sort: bool = true, dropna: bool = true) -> Groups fails { Error } {
+    let ids: Vec<u64> = [0u64 for _ in 0..f.rows]
+    let gone: Vec<bool> = [false for _ in 0..f.rows]
+    for k in 0..keys.len() {
+        let c = f.cols[index_of(f, keys[k])?]
+        if dropna { for r in 0..f.rows { if missing_at(c, r) { gone[r] = true } } }
+        let codes = codes(c)
+        if k == 0 { ids = move codes; continue }
+        // Both factors are at most `rows`, so the pair fits in u64 for any table in memory.
+        let pairs = [(ids[r] * f.rows + codes[r]).to_i64() for r in 0..f.rows]
+        ids = codes_of_ints(pairs)
+    }
+    // Renumber the groups that are left.
+    let place: Vec<u64> = [NONE for _ in 0..f.rows + 1]
     let first: Vec<u64> = []
-    for r in 0..f.rows { if ids[r] == first.len() { first.push(r) } }
+    for r in 0..f.rows {
+        if gone[r] { ids[r] = NONE; continue }
+        if place[ids[r]] == NONE { place[ids[r]] = first.len(); first.push(r) }
+        ids[r] = place[ids[r]]
+    }
+    if sort {
+        let heads = pick_rows(f, first).select(keys)?
+        let row = Column.I64([i.to_i64() for i in 0..first.len()])
+        let order = [i for i in 0..first.len()]
+        for back in 0..keys.len() {
+            let c = take_rows(heads.cols[keys.len() - 1 - back], order)
+            order = [order[i] for i in order_of(c)]
+        }
+        let to: Vec<u64> = [0u64 for _ in 0..row.len()]
+        for i in 0..order.len() { to[order[i]] = i }
+        first = [first[i] for i in order]
+        for r in 0..f.rows { if ids[r] != NONE { ids[r] = to[ids[r]] } }
+    }
     Groups { ids: move ids, first: move first, keys: keys.to_vec() }
 }
 
-/// One row per group: the key columns, then `name_agg` for each request. NaN is skipped, so
-/// `Count` counts present values and a group with none has a NaN mean, min and max.
-pub fn Frame.agg(f: Frame, keys: [str], wanted: [(str, Agg)]) -> Frame fails { Error } {
-    let g = f.group_by(keys)?
+/// One row per group: the key columns, then `name_agg` for each request.
+pub fn Frame.agg(f: Frame, keys: [str], wanted: [(str, Agg)], sort: bool = true, dropna: bool = true) -> Frame fails { Error } {
+    let g = f.group_by(keys, sort, dropna)?
     let out = Frame.new()
-    out.rows = g.first.len()
-    for name in g.keys {
-        let i = index_of(f, name)?
-        if position_of(out, name).is_some() { fail Error.DuplicateColumn { name: name.clone() } }
-        out.names.push(name.clone())
-        out.cols.push(take_rows(f.cols[i], g.first))
-    }
+    for name in g.keys { append(mut out, name, take_rows(f.column(name)?, g.first))? }
     for w in wanted {
-        let label = "${w.0}_${w.1.suffix()}"
-        if position_of(out, label).is_some() { fail Error.DuplicateColumn { name: move label } }
-        let i = index_of(f, w.0)?
-        let col = g.reduce(f.cols[i], w.0, w.1)?
-        out.names.push(move label)
-        out.cols.push(move col)
+        append(mut out, "${w.0}_${suffix(w.1)}", reduce(g, f.column(w.0)?, w.0, w.1)?)?
     }
+    out.rows = g.first.len()
     move out
 }
 
-priv fn Agg.suffix(a: Agg) -> str {
+/// Rows in each group, as a column named `size`.
+pub fn Frame.group_size(f: Frame, keys: [str]) -> Frame fails { Error } {
+    let g = f.group_by(keys)?
+    let out = Frame.new()
+    for name in g.keys { append(mut out, name, take_rows(f.column(name)?, g.first))? }
+    append(mut out, "size", Column.I64(g.sizes()))?
+    move out
+}
+
+/// Aggregates each group and gives every row its group's result.
+pub fn Frame.transform(f: Frame, keys: [str], name: str, agg: Agg) -> Column fails { Error } {
+    let g = f.group_by(keys, false)?
+    take_or_missing(reduce(g, f.column(name)?, name, agg)?, g.ids)
+}
+
+/// Runs `op` on each group's part of a column and puts the results back in row order, as in
+/// `f.group_map(["k"], "v") { c => c.cumsum()? }`. `op` must keep the length.
+pub fn Frame.group_map(f: Frame, keys: [str], name: str, op: Column -> Column fails E) -> Column fails { Error, E } {
+    let g = f.group_by(keys, false)?
+    let c = f.column(name)?
+    let (rows, starts) = layout(g)
+    let parts: Vec<Column> = []
+    for k in 0..g.first.len() {
+        let part = op(take_rows(c, rows[starts[k]..starts[k + 1]]))?
+        if part.len() != starts[k + 1] - starts[k] { fail Error.BadLength { expected: starts[k + 1] - starts[k], actual: part.len() } }
+        parts.push(move part)
+    }
+    if parts.is_empty() { return take_or_missing(op(take_rows(c, []))?, g.ids) }
+    let at: Vec<u64> = [NONE for _ in 0..f.rows]
+    for i in 0..rows.len() { at[rows[i]] = i }
+    take_or_missing(joined(parts, name)?, at)
+}
+
+/// The first `n` rows of every group, in table order.
+pub fn Frame.group_head(f: Frame, keys: [str], n: u64 = 5) -> Frame fails { Error } {
+    let g = f.group_by(keys, false)?
+    let .I64(at) = g.cumcount() else { return f.head(0) }
+    let mask = [x >= 0 && x.to_u64() < n for x in at]
+    f.filter(mask)?
+}
+
+/// Keeps the rows of groups whose aggregate passes `keep`.
+pub fn Frame.group_filter(f: Frame, keys: [str], name: str, agg: Agg, keep: f64 -> bool) -> Frame fails { Error } {
+    let v = numbers_of(f.transform(keys, name, agg)?)?
+    let mask = [x == x && keep(x) for x in v]
+    f.filter(mask)?
+}
+
+priv fn suffix(a: Agg) -> str {
     match a {
         .Sum => "sum",
         .Mean => "mean",
         .Min => "min",
         .Max => "max",
         .Count => "count",
+        .Std => "std",
+        .Var => "var",
+        .Sem => "sem",
+        .Median => "median",
+        .Quantile(q) => "quantile_$q",
+        .Prod => "prod",
+        .First => "first",
+        .Last => "last",
+        .Nunique => "nunique",
+        .Size => "size",
+        .Skew => "skew",
+        .Kurt => "kurt",
+        .Any => "any",
+        .All => "all",
     }
 }
 
-priv fn Groups.reduce(g: Groups, c: Column, name: str, agg: Agg) -> Column fails { Error } {
-    let n = g.first.len()
-    let counts: Vec<i64> = [0i64 for _ in 0..n]
-    if c is .Str(_) {
-        if agg != .Count { fail Error.BadType { name: name.clone() } }
-        for id in g.ids { counts[id] = counts[id] + 1 }
-        return Column.I64(move counts)
-    }
-    let values = c.numbers() ?? []
-    let acc: Vec<f64> = [0.0 for _ in 0..n]
-    for r in 0..values.len() {
-        let x = values[r]
-        if x != x { continue }
-        let id = g.ids[r]
-        let first = counts[id] == 0
-        counts[id] = counts[id] + 1
-        match agg {
-            .Sum | .Mean => acc[id] = acc[id] + x,
-            .Min => if first || x < acc[id] { acc[id] = x },
-            .Max => if first || x > acc[id] { acc[id] = x },
-            .Count => {},
-        }
-    }
+/// One number from the values that are present.
+priv fn reduce_values(move v: Vec<f64>, agg: Agg) -> f64 {
     match agg {
-        .Count => Column.I64(move counts),
-        .Sum => Column.F64(move acc),
-        .Mean => Column.F64([acc[i] / counts[i].to_f64() for i in 0..n]),
-        .Min | .Max => Column.F64([if counts[i] == 0 { std.f64.NAN } else { acc[i] } for i in 0..n]),
+        .Sum => total(v),
+        .Mean => mean_of(v),
+        .Min => low_of(v),
+        .Max => high_of(v),
+        .Count | .Size => v.len().to_f64(),
+        .Std => var_of(v, 1).sqrt(),
+        .Var => var_of(v, 1),
+        .Sem => (var_of(v, 1) / v.len().to_f64()).sqrt(),
+        .Median => quantile_of(move v, 0.5),
+        .Quantile(q) => quantile_of(move v, q),
+        .Prod => { let p: f64 = 1.0; for x in v { p = p * x }; p }
+        .First => if v.is_empty() { std.f64.NAN } else { v[0] },
+        .Last => if v.is_empty() { std.f64.NAN } else { v[v.len() - 1] },
+        .Nunique => Column.F64(move v).nunique().to_f64(),
+        .Skew => skew_of(v),
+        .Kurt => kurt_of(v),
+        .Any => { let r: f64 = 0.0; for x in v { if x != 0.0 { r = 1.0 } }; r }
+        .All => { let r: f64 = 1.0; for x in v { if x == 0.0 { r = 0.0 } }; r }
     }
 }
 
-priv fn concat(a: Column, b: Column, name: str) -> Column fails { Error } {
-    match (a, b) {
-        (.F64(x), .F64(y)) => Column.F64([if i < x.len() { x[i] } else { y[i - x.len()] } for i in 0..x.len() + y.len()]),
-        (.I64(x), .I64(y)) => Column.I64([if i < x.len() { x[i] } else { y[i - x.len()] } for i in 0..x.len() + y.len()]),
-        (.Bool(x), .Bool(y)) => Column.Bool([if i < x.len() { x[i] } else { y[i - x.len()] } for i in 0..x.len() + y.len()]),
-        (.Str(x), .Str(y)) => {
-            let out = x.clone()
-            for s in y { out.push(s.clone()) }
-            Column.Str(move out)
+priv fn reduce(g: Groups, c: Column, name: str, agg: Agg) -> Column fails { Error } {
+    if agg is .Quantile(q) { if !(q >= 0.0 && q <= 1.0) { fail Error.BadArgument { name: "q" } } }
+    let n = g.first.len()
+    match agg {
+        .Size => return Column.I64(g.sizes()),
+        .Count => {
+            let counts: Vec<i64> = [0i64 for _ in 0..n]
+            for r in 0..g.ids.len() { if g.ids[r] != NONE && !missing_at(c, r) { counts[g.ids[r]] = counts[g.ids[r]] + 1 } }
+            return Column.I64(move counts)
         }
-        _ => fail Error.BadType { name: name.clone() },
-    }
-}
-
-/// Inner join on one column of the same type in both tables. Rows follow the left table, then
-/// the right. A right-hand column whose name is taken gets the suffix `_right`.
-pub fn Frame.join(f: Frame, other: Frame, on: str) -> Frame fails { Error } {
-    join_rows(f, other, on, false)?
-}
-
-/// Like `join`, but keeps left rows that have no match. Their right-hand cells are missing, so
-/// text becomes empty and an `i64` or `bool` column with gaps becomes `f64` with NaN.
-pub fn Frame.left_join(f: Frame, other: Frame, on: str) -> Frame fails { Error } {
-    join_rows(f, other, on, true)?
-}
-
-/// The values at `rows`, where `None` is a missing cell.
-priv fn take_or_missing(c: Column, rows: [Option<u64>]) -> Column {
-    let full = [r.unwrap_or(0) for r in rows if r.is_some()]
-    if full.len() == rows.len() { return take_rows(c, full) }
-    if c is .Str(v) {
-        return Column.Str([if r is .Some(i) { v[i].clone() } else { "" } for r in rows])
-    }
-    let v = c.numbers() ?? []
-    Column.F64([if r is .Some(i) { v[i] } else { std.f64.NAN } for r in rows])
-}
-
-priv fn join_rows(f: Frame, other: Frame, on: str, keep: bool) -> Frame fails { Error } {
-    let li = index_of(f, on)?
-    let ri = index_of(other, on)?
-    let both = concat(f.cols[li], other.cols[ri], on)?
-    let codes = both.codes()
-    let buckets: Vec<Vec<u64>> = [[] for _ in 0..codes.len()]
-    for r in 0..other.rows { buckets[codes[f.rows + r]].push(r) }
-    let left: Vec<u64> = []
-    let right: Vec<Option<u64>> = []
-    for r in 0..f.rows {
-        if keep && buckets[codes[r]].is_empty() {
-            left.push(r)
-            right.push(.None)
+        // These give back one of the values, so they work on, and keep, every type.
+        .Min | .Max | .First | .Last => {
+            let best: Vec<u64> = [NONE for _ in 0..n]
+            for r in 0..g.ids.len() {
+                let id = g.ids[r]
+                if id == NONE || missing_at(c, r) { continue }
+                let b = best[id]
+                let better = b == NONE || match agg {
+                    .Min => cmp_at(c, r, b) == .Less,
+                    .Max => cmp_at(c, r, b) == .Greater,
+                    .Last => true,
+                    _ => false,
+                }
+                if better { best[id] = r }
+            }
+            return take_or_missing(c, best)
         }
-        for m in buckets[codes[r]] {
-            left.push(r)
-            right.push(.Some(m))
+        .Nunique => {
+            let codes = codes(c)
+            let pairs = [if g.ids[r] == NONE || missing_at(c, r) { -1 } else { (g.ids[r] * codes.len() + codes[r]).to_i64() } for r in 0..codes.len()]
+            let counts: Vec<i64> = [0i64 for _ in 0..n]
+            for r in distinct(Column.I64(move pairs)) { if g.ids[r] != NONE && !missing_at(c, r) { counts[g.ids[r]] = counts[g.ids[r]] + 1 } }
+            return Column.I64(move counts)
         }
+        _ => {}
     }
-    let out = pick_rows(f, left)
-    for i in 0..other.cols.len() {
-        if i == ri { continue }
-        let name = other.names[i].clone()
-        if position_of(out, name).is_some() { name.push("_right") }
-        if position_of(out, name).is_some() { fail Error.DuplicateColumn { name: move name } }
-        out.names.push(move name)
-        out.cols.push(take_or_missing(other.cols[i], right))
+    let whole = if c is .F64(_) { false } else { true }
+    if whole && (agg == .Sum || agg == .Prod) { if c.numbers().is_some() { return reduce_ints(g, c, agg == .Sum) } }
+    let .Some(values) = c.numbers() else { fail Error.BadType { name: name.clone() } }
+    if agg == .Sum || agg == .Mean {
+        let sum: Vec<f64> = [0.0 for _ in 0..n]
+        let lost: Vec<f64> = [0.0 for _ in 0..n]
+        let counts: Vec<f64> = [0.0 for _ in 0..n]
+        for r in 0..values.len() {
+            let x = values[r]
+            let id = g.ids[r]
+            if x != x || id == NONE { continue }
+            // Kahan's correction, dropped once a sum is infinite.
+            let y = x - lost[id]
+            let t = sum[id] + y
+            lost[id] = if t.is_finite() { (t - sum[id]) - y } else { 0.0 }
+            sum[id] = t
+            counts[id] = counts[id] + 1.0
+        }
+        if agg == .Sum { return Column.F64(move sum) }
+        return Column.F64([sum[i] / counts[i] for i in 0..n])
     }
-    move out
+    let (rows, starts) = layout(g)
+    let out: Vec<f64> = []
+    for k in 0..n {
+        let part = [values[r] for r in rows[starts[k]..starts[k + 1]] if values[r] == values[r]]
+        out.push(reduce_values(move part, agg))
+    }
+    if agg == .Any || agg == .All { Column.Bool([x != 0.0 for x in out]) } else { Column.F64(move out) }
+}
+
+/// Sum or product of whole numbers, which wraps around on overflow as in pandas.
+@overflow(wrap)
+priv fn reduce_ints(g: Groups, c: Column, sum: bool) -> Column {
+    let v: Vec<i64> = match c { .I64(v) => v.clone(), .Bool(v) => [if x { 1 } else { 0 } for x in v], _ => [] }
+    let acc: Vec<i64> = [if sum { 0i64 } else { 1 } for _ in 0..g.first.len()]
+    for r in 0..v.len() {
+        let id = g.ids[r]
+        if id != NONE { acc[id] = if sum { acc[id] + v[r] } else { acc[id] * v[r] } }
+    }
+    Column.I64(move acc)
 }

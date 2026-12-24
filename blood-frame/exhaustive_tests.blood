@@ -20,6 +20,8 @@ fn lists(most: u64, base: u64) -> Vec<Vec<u64>> {
 }
 
 /// Stable order of `ranks`, by repeatedly taking the first smallest (or largest) row left.
+/// Rank `GONE` stands for a missing value, which is last both ways.
+const GONE: u64 = 99
 fn slow_order(ranks: [u64], descending: bool) -> Vec<i64> {
     let used = [false for _ in 0..ranks.len()]
     let out: Vec<i64> = []
@@ -28,7 +30,7 @@ fn slow_order(ranks: [u64], descending: bool) -> Vec<i64> {
         for i in 0..ranks.len() {
             if used[i] { continue }
             if best is .Some(b) {
-                let better = if descending { ranks[i] > ranks[b] } else { ranks[i] < ranks[b] }
+                let better = if descending && ranks[i] != GONE { ranks[i] > ranks[b] || ranks[b] == GONE } else { ranks[i] < ranks[b] }
                 if !better { continue }
             }
             best = .Some(i)
@@ -51,7 +53,7 @@ test "exhaustive: sorting every column of up to 5 values" {
     let inf = std.f64.INFINITY
     // Both zeros share rank 2.
     let floats: [f64; 7] = [-inf, -1.0, -0.0, 0.0, 1e-300, inf, std.f64.NAN]
-    let float_rank: [u64; 7] = [0, 1, 2, 2, 3, 4, 5]
+    let float_rank: [u64; 7] = [0, 1, 2, 2, 3, 4, GONE]
     let ints: [i64; 5] = [i64.MIN, -1, 0, 1, i64.MAX]
     let words: Vec<str> = ["", "a", "ab", "b"]
     for t in lists(5, 7) {
@@ -59,7 +61,7 @@ test "exhaustive: sorting every column of up to 5 values" {
         assert sorts_right(.F64([floats[i] for i in t]), ranks)?
     }
     for t in lists(5, 5) { assert sorts_right(.I64([ints[i] for i in t]), t)? }
-    for t in lists(5, 4) { assert sorts_right(.Str([words[i].clone() for i in t]), t)? }
+    for t in lists(5, 4) { assert sorts_right(.Str([Option.Some(words[i].clone()) for i in t]), t)? }
     for t in lists(5, 2) { assert sorts_right(.Bool([i == 1 for i in t]), t)? }
 }
 
@@ -77,7 +79,7 @@ test "exhaustive: joins of every pair of key columns of up to 3 rows" {
             for i in 0..p.len() { for j in 0..q.len() {
                 if class[p[i]] == class[q[j]] { want_l.push(i.to_i64()); want_r.push(j.to_i64()) }
             } }
-            let out = left.join(right, "k")?
+            let out = left.merge(right, ["k"])?
             assert out.column("l")? == Column.I64(move want_l)
             assert out.column("r")? == Column.I64(move want_r)
 
@@ -90,7 +92,7 @@ test "exhaustive: joins of every pair of key columns of up to 3 rows" {
                 }
                 if hits == 0 { all_l.push(i.to_i64()); all_r.push(std.f64.NAN) }
             }
-            let kept = left.left_join(right, "k")?
+            let kept = left.merge(right, ["k"], .Left)?
             assert kept.column("l")? == Column.I64(move all_l)
             let r = kept.numbers("r")?
             assert r.len() == all_r.len()
@@ -112,7 +114,7 @@ test "exhaustive: every aggregate on every table of up to 4 rows" {
             .with("a", .Bool([x == 1 for x in a]))?
             .with("b", .I64([x.to_i64() for x in b]))?
             .with("v", .F64(v.clone()))?
-        let out = f.agg(["a", "b"], [("v", .Sum), ("v", .Mean), ("v", .Min), ("v", .Max), ("v", .Count)])?
+        let out = f.agg(["a", "b"], [("v", .Sum), ("v", .Mean), ("v", .Min), ("v", .Max), ("v", .Count)], false)?
         let firsts = [i for i in 0..t.len() if !seen_before(a, b, i)]
         assert out.rows() == firsts.len()
         let sums = out.numbers("v_sum")?
@@ -146,6 +148,18 @@ fn seen_before(a: [u64], b: [u64], at: u64) -> bool {
     false
 }
 
+/// Whether `back` is the one-row table `f` after a round trip: an empty cell comes back missing,
+/// and a column of nothing but missing cells as `f64`.
+fn came_back(back: Frame, f: Frame) -> bool fails { Error } {
+    if back.names() != f.names() || back.rows() != 1 { return false }
+    for name in f.names() {
+        let c = back.column(name)?
+        let blank = f.column(name)? == text([""])
+        if blank != (c.dtype() == "float64" && c.count() == 0) || (!blank && c != f.column(name)?) { return false }
+    }
+    true
+}
+
 test "exhaustive: csv keeps every pair of short awkward text cells" {
     let marks: Vec<str> = ["a", ",", "\"", "\n", "\r", " "]
     let cells: Vec<str> = []
@@ -155,11 +169,11 @@ test "exhaustive: csv keeps every pair of short awkward text cells" {
         cells.push(move s)
     }
     for x in cells {
-        let one = Frame.new().with("x", .Str([x.clone()]))?
-        assert read_csv(one.to_csv())? == one
+        let one = Frame.new().with("x", text([x.clone()]))?
+        assert came_back(read_csv(one.to_csv())?, one)?
         for y in cells {
-            let two = Frame.new().with("x", .Str([x.clone()]))?.with("y", .Str([y.clone()]))?
-            assert read_csv(two.to_csv())? == two
+            let two = Frame.new().with("x", text([x.clone()]))?.with("y", text([y.clone()]))?
+            assert came_back(read_csv(two.to_csv())?, two)?
         }
     }
 }
@@ -174,4 +188,53 @@ test "exhaustive: number-like csv cells settle after one read" {
         let twice = read_csv(once)?.to_csv()
         assert once.view_of() == twice.view_of()
     }
+}
+
+/// The slow, obvious way to read a window: collect it, then aggregate.
+fn slow_window(v: [f64], w: u64, least: u64, center: bool, agg: Agg) -> Vec<f64> {
+    let ahead = if center { (w - 1) / 2 } else { 0 }
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        let part: Vec<f64> = []
+        for k in 0..v.len() { if k <= i + ahead && k + w > i + ahead && v[k] == v[k] { part.push(v[k]) } }
+        out.push(if part.len() < least || part.is_empty() { std.f64.NAN } else { reduce_values(move part, agg) })
+    }
+    move out
+}
+
+test "exhaustive: every window over every column of up to 6 values" {
+    let values: [f64; 3] = [std.f64.NAN, -1.0, 2.5]
+    let aggs: [Agg; 7] = [.Sum, .Mean, .Min, .Max, .Var, .Median, .Quantile(0.3)]
+    for t in lists(6, 3) {
+        let v = [values[d] for d in t]
+        let c = Column.F64(v.clone())
+        for w in 1u64..5 { for center in [false, true] { for agg in aggs {
+            let fast = c.rolling(w, agg, .Some(1), center)?.numbers() ?? []
+            let slow = slow_window(v, w, 1, center, agg)
+            assert fast.len() == slow.len()
+            for i in 0..v.len() { assert alike(fast[i], slow[i]) || (fast[i] - slow[i]).abs() < 1e-12 }
+        } } }
+    }
+}
+
+test "exhaustive: outer and right merges hold every row the right number of times" {
+    let all = lists(3, 3)
+    for p in all { for q in all {
+        let left = Frame.new().with("k", .I64([x.to_i64() for x in p]))?
+        let right = Frame.new().with("k", .I64([x.to_i64() for x in q]))?
+        let a = [0u64, 0, 0]
+        let b = [0u64, 0, 0]
+        for x in p { a[x] = a[x] + 1 }
+        for x in q { b[x] = b[x] + 1 }
+        let outer = left.merge(right, ["k"], .Outer)?
+        let righty = left.merge(right, ["k"], .Right)?
+        let want: Vec<i64> = []
+        let rows: u64 = 0
+        for k in 0u64..3 {
+            for _ in 0..(if a[k] == 0 { b[k] } else if b[k] == 0 { a[k] } else { a[k] * b[k] }) { want.push(k.to_i64()) }
+            rows = rows + b[k] * std.num.max(a[k], 1)
+        }
+        assert outer.column("k")? == Column.I64(move want)
+        assert righty.rows() == rows
+    } }
 }

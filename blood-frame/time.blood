@@ -1,0 +1,387 @@
+/// Dates and times, pandas' `.dt`, `to_datetime` and `date_range`. Times are microseconds since
+/// 1970 on the calendar used today, extended backwards, without time zones.
+namespace df
+
+pub const SECOND: i64 = 1000000
+pub const MINUTE: i64 = 60000000
+pub const HOUR: i64 = 3600000000
+pub const DAY: i64 = 86400000000
+
+priv fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q } }
+priv fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+priv fn is_leap(y: i64) -> bool { floor_mod(y, 4) == 0 && (floor_mod(y, 100) != 0 || floor_mod(y, 400) == 0) }
+priv fn month_days(y: i64, m: i64) -> i64 {
+    if m == 2 { if is_leap(y) { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+/// Days from 1970-01-01 to a date.
+priv fn days_from(y: i64, m: i64, d: i64) -> i64 {
+    // Years start in March here, which puts the leap day last.
+    let year = if m <= 2 { y - 1 } else { y }
+    let era = floor_div(year, 400)
+    let in_era = year - era * 400
+    let in_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + in_era * 365 + in_era / 4 - in_era / 100 + in_year - 719468
+}
+/// The date `days` after 1970-01-01.
+priv fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// A time from its parts, or `None` if there is no such date.
+pub fn timestamp(year: i64, month: i64, day: i64, hour: i64 = 0, minute: i64 = 0, second: i64 = 0, microsecond: i64 = 0) -> Option<i64> {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return .None }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || microsecond < 0 || microsecond > 999999 { return .None }
+    .Some(days_from(year, month, day) * DAY + hour * HOUR + minute * MINUTE + second * SECOND + microsecond)
+}
+
+priv fn digits(n: i64, width: u64) -> str { padded("$n", width, .Left, "0") }
+/// ISO text with `places` digits after the seconds, or only the date.
+priv fn time_text(t: i64, places: u64, date_only: bool) -> str {
+    if t == NAT { return "" }
+    let (y, m, d) = date_of(floor_div(t, DAY))
+    let date = "${digits(y, 4)}-${digits(m, 2)}-${digits(d, 2)}"
+    if date_only { return date }
+    let r = floor_mod(t, DAY)
+    let out = "$date ${digits(r / HOUR, 2)}:${digits(r / MINUTE % 60, 2)}:${digits(r / SECOND % 60, 2)}"
+    let us = r % SECOND
+    if places == 0 && us == 0 { return out }
+    if places == 3 { "$out.${digits(us / 1000, 3)}" } else { "$out.${digits(us, 6)}" }
+}
+/// Every time in the shortest form that shows them all.
+priv fn time_texts(v: [i64]) -> Vec<Option<str>> {
+    let dates = true
+    let places: u64 = 0
+    for t in v {
+        if t == NAT { continue }
+        if floor_mod(t, DAY) != 0 { dates = false }
+        if floor_mod(t, 1000) != 0 { places = 6 } else if floor_mod(t, SECOND) != 0 && places == 0 { places = 3 }
+    }
+    [if t == NAT { Option.None } else { Option.Some(time_text(t, places, dates)) } for t in v]
+}
+
+// --- Reading ---
+
+/// Reads up to `most` digits at `at`, giving the number and the place after it.
+priv fn read_digits(s: [u8], at: u64, most: u64) -> Option<(i64, u64)> {
+    let n: i64 = 0
+    let i = at
+    while i < s.len() && i < at + most && s[i] >= 48 && s[i] <= 57 { n = n * 10 + (s[i] - 48).to_i64(); i = i + 1 }
+    if i == at { .None } else { .Some((n, i)) }
+}
+/// A fraction of a second as microseconds; further digits are dropped.
+priv fn read_fraction(s: [u8], at: u64) -> Option<(i64, u64)> {
+    let .Some(r) = read_digits(s, at, 6) else { return .None }
+    let us = r.0
+    for _ in 0..6 - (r.1 - at) { us = us * 10 }
+    let i = r.1
+    while i < s.len() && i < at + 9 && s[i] >= 48 && s[i] <= 57 { i = i + 1 }
+    .Some((us, i))
+}
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+/// Reads `s` by a `strptime` pattern: `%Y %y %m %d %H %I %M %S %f %p %b %B %j %%`.
+priv fn read_time(text: str, format: str) -> Option<i64> {
+    let s: [u8] = text
+    let p: [u8] = format
+    let y: i64 = 1900
+    let part: [i64; 6] = [1, 1, 0, 0, 0, 0]
+    let half: i64 = -1
+    let yday: i64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    while k < p.len() {
+        if p[k] != 37 || k + 1 == p.len() {
+            if i >= s.len() || s[i] != p[k] { return .None }
+            i = i + 1
+            k = k + 1
+            continue
+        }
+        let code = p[k + 1]
+        k = k + 2
+        match code {
+            37 => { if i >= s.len() || s[i] != 37 { return .None }; i = i + 1 }
+            89 => { let .Some(r) = read_digits(s, i, 4) else { return .None }; if r.1 != i + 4 { return .None }; y = r.0; i = r.1 }
+            121 => { let .Some(r) = read_digits(s, i, 2) else { return .None }; y = if r.0 < 69 { 2000 + r.0 } else { 1900 + r.0 }; i = r.1 }
+            106 => { let .Some(r) = read_digits(s, i, 3) else { return .None }; yday = r.0; if yday < 1 { return .None }; i = r.1 }
+            102 => { let .Some(r) = read_fraction(s, i) else { return .None }; part[5] = r.0; i = r.1 }
+            112 => {
+                if i + 2 > s.len() { return .None }
+                let a = s[i] | 32
+                if (a != 97 && a != 112) || (s[i + 1] | 32) != 109 { return .None }
+                half = if a == 97 { 0 } else { 1 }
+                i = i + 2
+            }
+            66 | 98 => {
+                let found = false
+                for m in 0u64..12 {
+                    let name = std.text.lower(if code == 66 { MONTHS[m].clone() } else { MONTHS[m][0..3].clone() })
+                    if i + name.len() <= s.len() && lower_ascii(s[i..i + name.len()]) == name { part[0] = m.to_i64() + 1; i = i + name.len(); found = true; break }
+                }
+                if !found { return .None }
+            }
+            _ => {
+                let slot: u64 = match code { 109 => 0, 100 => 1, 72 => 2, 73 => 2, 77 => 3, 83 => 4, _ => return .None }
+                let .Some(r) = read_digits(s, i, 2) else { return .None }
+                if code == 73 && (r.0 < 1 || r.0 > 12) { return .None }
+                part[slot] = r.0
+                if code == 73 && half < 0 { half = 2 }
+                i = r.1
+            }
+        }
+    }
+    if i != s.len() { return .None }
+    // `%I` runs from 12 to 11 in each half of the day.
+    if half >= 0 && format.contains("%I") { part[2] = part[2] % 12 + (if half == 1 { 12 } else { 0 }) }
+    let .Some(t) = timestamp(y, part[0], part[1], part[2], part[3], part[4], part[5]) else { return .None }
+    if yday == 0 { return .Some(t) }
+    if yday > (if is_leap(y) { 366 } else { 365 }) { return .None }
+    .Some(t + (yday - 1) * DAY)
+}
+priv fn lower_ascii(s: [u8]) -> str { std.text.lower(try { std.text.from_utf8_slice(s)? } catch { std.Malformed { .. } => "" }) }
+
+/// ISO text: a date, then optionally `T` or a space and a time to the minute or finer.
+priv fn read_iso(text: str) -> Option<i64> {
+    let s: [u8] = text
+    if s.len() <= 10 { return read_time(text, "%Y-%m-%d") }
+    let sep = if s[10] == 84 { "T" } else { " " }
+    let tail = if s.len() <= 16 { "%H:%M" } else if s.len() <= 19 { "%H:%M:%S" } else { "%H:%M:%S.%f" }
+    read_time(text, "%Y-%m-%d$sep$tail")
+}
+
+/// `pd.to_datetime`: reads text as times, in ISO form or by a `strptime` pattern. Text that
+/// does not fit is an error, or missing if `coerce`.
+pub fn Column.to_datetime(c: Column, format: str = "", coerce: bool = false) -> Column fails { Error } {
+    if c is .Time(v) { return Column.Time(v.clone()) }
+    let out: Vec<i64> = []
+    for x in words_of(c)? {
+        let .Some(s) = x else { out.push(NAT); continue }
+        if s.is_empty() || s == "NaT" { out.push(NAT); continue }
+        let t = if format.is_empty() { read_iso(s) } else { read_time(s, format) }
+        if t is .Some(at) { out.push(at) } else if coerce { out.push(NAT) } else { fail Error.BadTime { value: s.clone() } }
+    }
+    Column.Time(move out)
+}
+
+// --- Parts ---
+
+priv fn times_of(c: Column) -> [i64] from { c } fails { Error } {
+    let .Time(v) = c else { fail Error.BadType { name: c.dtype() } }
+    v
+}
+priv enum Field { Year, Month, Day, Hour, Minute, Second, Microsecond, Weekday, YearDay, Quarter, Week, MonthLength }
+/// A column of one part of each time; `f64` if any is missing.
+priv fn field(c: Column, which: Field) -> Column fails { Error } {
+    let v = times_of(c)?
+    let n: Vec<i64> = [if t == NAT { 0 } else { part_of(t, which) } for t in v]
+    let rows = [if v[i] == NAT { NONE } else { i } for i in 0..v.len()]
+    take_or_missing(Column.I64(move n), rows)
+}
+priv fn part_of(t: i64, which: Field) -> i64 {
+    let r = floor_mod(t, DAY)
+    let days = floor_div(t, DAY)
+    match which {
+        .Hour => return r / HOUR,
+        .Minute => return r / MINUTE % 60,
+        .Second => return r / SECOND % 60,
+        .Microsecond => return r % SECOND,
+        .Weekday => return floor_mod(days + 3, 7),
+        _ => {}
+    }
+    let (y, m, d) = date_of(days)
+    match which {
+        .Year => y,
+        .Month => m,
+        .Day => d,
+        .YearDay => days - days_from(y, 1, 1) + 1,
+        .Quarter => (m + 2) / 3,
+        .MonthLength => month_days(y, m),
+        // The week belongs to the year that holds its Thursday.
+        .Week => { let thursday = days - floor_mod(days + 3, 7) + 3; let (ty, _, _) = date_of(thursday); (thursday - days_from(ty, 1, 1)) / 7 + 1 }
+        _ => 0,
+    }
+}
+pub fn Column.dt_year(c: Column) -> Column fails { Error } { field(c, .Year)? }
+pub fn Column.dt_month(c: Column) -> Column fails { Error } { field(c, .Month)? }
+pub fn Column.dt_day(c: Column) -> Column fails { Error } { field(c, .Day)? }
+pub fn Column.dt_hour(c: Column) -> Column fails { Error } { field(c, .Hour)? }
+pub fn Column.dt_minute(c: Column) -> Column fails { Error } { field(c, .Minute)? }
+pub fn Column.dt_second(c: Column) -> Column fails { Error } { field(c, .Second)? }
+pub fn Column.dt_microsecond(c: Column) -> Column fails { Error } { field(c, .Microsecond)? }
+/// Monday is 0.
+pub fn Column.dt_dayofweek(c: Column) -> Column fails { Error } { field(c, .Weekday)? }
+pub fn Column.dt_dayofyear(c: Column) -> Column fails { Error } { field(c, .YearDay)? }
+pub fn Column.dt_quarter(c: Column) -> Column fails { Error } { field(c, .Quarter)? }
+/// ISO week number.
+pub fn Column.dt_week(c: Column) -> Column fails { Error } { field(c, .Week)? }
+pub fn Column.dt_days_in_month(c: Column) -> Column fails { Error } { field(c, .MonthLength)? }
+
+priv fn time_test(c: Column, f: ((i64, i64, i64)) -> bool) -> Vec<bool> fails { Error } {
+    let v = times_of(c)?
+    [if t == NAT { false } else { f(date_of(floor_div(t, DAY))) } for t in v]
+}
+pub fn Column.dt_is_leap_year(c: Column) -> Vec<bool> fails { Error } { time_test(c) { p => is_leap(p.0) }? }
+pub fn Column.dt_is_month_start(c: Column) -> Vec<bool> fails { Error } { time_test(c) { p => p.2 == 1 }? }
+pub fn Column.dt_is_month_end(c: Column) -> Vec<bool> fails { Error } { time_test(c) { p => p.2 == month_days(p.0, p.1) }? }
+pub fn Column.dt_is_quarter_start(c: Column) -> Vec<bool> fails { Error } { time_test(c) { p => p.2 == 1 && p.1 % 3 == 1 }? }
+pub fn Column.dt_is_quarter_end(c: Column) -> Vec<bool> fails { Error } { time_test(c) { p => p.1 % 3 == 0 && p.2 == month_days(p.0, p.1) }? }
+pub fn Column.dt_is_year_start(c: Column) -> Vec<bool> fails { Error } { time_test(c) { p => p.1 == 1 && p.2 == 1 }? }
+pub fn Column.dt_is_year_end(c: Column) -> Vec<bool> fails { Error } { time_test(c) { p => p.1 == 12 && p.2 == 31 }? }
+
+priv fn time_map(c: Column, f: i64 -> i64) -> Column fails { Error } { let v = times_of(c)?; Column.Time([if t == NAT { NAT } else { f(t) } for t in v]) }
+/// Midnight of the same day.
+pub fn Column.dt_normalize(c: Column) -> Column fails { Error } { c.dt_floor(DAY)? }
+/// Rounds down to a multiple of `step` microseconds, such as `15 * df.MINUTE`.
+pub fn Column.dt_floor(c: Column, step: i64) -> Column fails { Error } {
+    if step <= 0 { fail Error.BadArgument { name: "step" } }
+    time_map(c) { t => floor_div(t, step) * step }?
+}
+pub fn Column.dt_ceil(c: Column, step: i64) -> Column fails { Error } {
+    if step <= 0 { fail Error.BadArgument { name: "step" } }
+    time_map(c) { t => -(floor_div(-t, step) * step) }?
+}
+/// Rounds to the nearest multiple; halfway goes to the even one.
+pub fn Column.dt_round(c: Column, step: i64) -> Column fails { Error } {
+    if step <= 0 { fail Error.BadArgument { name: "step" } }
+    time_map(c) { t =>
+        let q = floor_div(t, step)
+        let r = t - q * step
+        let up = r > step - r || (r == step - r && floor_mod(q, 2) == 1)
+        (if up { q + 1 } else { q }) * step
+    }?
+}
+/// Adds a fixed number of microseconds.
+pub fn Column.dt_add(c: Column, micros: i64) -> Column fails { Error } { time_map(c) { t => t + micros }? }
+/// Adds calendar months, stopping at the end of a shorter month.
+pub fn Column.dt_add_months(c: Column, months: i64) -> Column fails { Error } { time_map(c) { t => add_months(t, months) }? }
+priv fn add_months(t: i64, months: i64) -> i64 {
+    let (y, m, d) = date_of(floor_div(t, DAY))
+    let at = y * 12 + m - 1 + months
+    let year = floor_div(at, 12)
+    let month = floor_mod(at, 12) + 1
+    days_from(year, month, std.num.min(d, month_days(year, month))) * DAY + floor_mod(t, DAY)
+}
+/// Seconds from `other` to each time.
+pub fn Column.dt_seconds_since(c: Column, other: Column) -> Column fails { Error } {
+    let a = times_of(c)?
+    let b = times_of(other)?
+    if a.len() != b.len() { fail Error.BadLength { expected: a.len(), actual: b.len() } }
+    Column.F64([if a[i] == NAT || b[i] == NAT { std.f64.NAN } else { (a[i] - b[i]).to_f64() / 1e6 } for i in 0..a.len()])
+}
+pub fn Column.dt_month_name(c: Column) -> Column fails { Error } { c.dt_strftime("%B")? }
+pub fn Column.dt_day_name(c: Column) -> Column fails { Error } { c.dt_strftime("%A")? }
+/// Formats times by a pattern: `%Y %y %m %d %H %I %M %S %f %j %p %b %B %a %A %%`.
+pub fn Column.dt_strftime(c: Column, format: str) -> Column fails { Error } {
+    let v = times_of(c)?
+    Column.Str([if t == NAT { Option.None } else { Option.Some(formatted(t, format)) } for t in v])
+}
+priv fn formatted(t: i64, format: str) -> str {
+    let out = ""
+    let code = false
+    for ch in format.chars() {
+        let s = join_chars([ch])
+        if !code { if s == "%" { code = true } else { out.push(s) }; continue }
+        code = false
+        let hour = part_of(t, .Hour)
+        out.push(match s {
+            "Y" => digits(part_of(t, .Year), 4),
+            "y" => digits(part_of(t, .Year) % 100, 2),
+            "m" => digits(part_of(t, .Month), 2),
+            "d" => digits(part_of(t, .Day), 2),
+            "H" => digits(hour, 2),
+            "I" => digits((hour + 11) % 12 + 1, 2),
+            "M" => digits(part_of(t, .Minute), 2),
+            "S" => digits(part_of(t, .Second), 2),
+            "f" => digits(part_of(t, .Microsecond), 6),
+            "j" => digits(part_of(t, .YearDay), 3),
+            "p" => if hour < 12 { "AM" } else { "PM" },
+            "B" => MONTHS[(part_of(t, .Month) - 1).to_u64()].clone(),
+            "b" => MONTHS[(part_of(t, .Month) - 1).to_u64()][0..3].clone(),
+            "A" => WEEKDAYS[part_of(t, .Weekday).to_u64()].clone(),
+            "a" => WEEKDAYS[part_of(t, .Weekday).to_u64()][0..3].clone(),
+            "%" => "%",
+            _ => "%$s",
+        })
+    }
+    move out
+}
+
+/// Steps for `date_range`, with their pandas names.
+@derive(Copy, std.Eq, std.Show)
+pub enum Freq {
+    /// Any fixed number of microseconds: `Every(6 * df.HOUR)`.
+    Every(i64),
+    /// `B`: Monday to Friday.
+    BusinessDay,
+    /// `W-SUN`
+    Week,
+    /// `MS`
+    MonthStart,
+    /// `ME`
+    MonthEnd,
+    /// `QS`
+    QuarterStart,
+    /// `QE`
+    QuarterEnd,
+    /// `YS`
+    YearStart,
+    /// `YE`
+    YearEnd,
+}
+/// `periods` times from `start`, moved forward to the first one that fits the frequency.
+pub fn date_range(start: i64, periods: u64, freq: Freq = .Every(DAY)) -> Column fails { Error } {
+    if freq is .Every(step) {
+        if step == 0 { fail Error.BadArgument { name: "freq" } }
+        return Column.Time([start + i.to_i64() * step for i in 0..periods])
+    }
+    let out: Vec<i64> = []
+    let clock = floor_mod(start, DAY)
+    let day = floor_div(start, DAY)
+    while out.len() < periods {
+        if on_freq(day, freq) { out.push(day * DAY + clock) }
+        day = day + 1
+    }
+    Column.Time(move out)
+}
+priv fn on_freq(day: i64, freq: Freq) -> bool {
+    let (y, m, d) = date_of(day)
+    let last = d == month_days(y, m)
+    match freq {
+        .Every(_) => true,
+        .BusinessDay => floor_mod(day + 3, 7) < 5,
+        .Week => floor_mod(day + 3, 7) == 6,
+        .MonthStart => d == 1,
+        .MonthEnd => last,
+        .QuarterStart => d == 1 && m % 3 == 1,
+        .QuarterEnd => last && m % 3 == 0,
+        .YearStart => d == 1 && m == 1,
+        .YearEnd => last && m == 12,
+    }
+}
+
+/// Groups rows into equal spans of time and aggregates each, including spans without rows.
+/// Spans are counted from midnight before the first time, and labelled by their start.
+pub fn Frame.resample(f: Frame, on: str, step: i64, wanted: [(str, Agg)]) -> Frame fails { Error } {
+    if step <= 0 { fail Error.BadArgument { name: "step" } }
+    let v = times_of(f.column(on)?)?
+    let low = i64.MAX
+    let high = NAT
+    for t in v { if t != NAT { low = std.num.min(low, t); high = std.num.max(high, t) } }
+    let origin = if high == NAT { 0 } else { floor_div(low, DAY) * DAY }
+    let from = if high == NAT { 0 } else { (low - origin) / step }
+    let n = if high == NAT { 0 } else { ((high - origin) / step - from + 1).to_u64() }
+    let ids = [if t == NAT { NONE } else { ((t - origin) / step - from).to_u64() } for t in v]
+    let g = Groups { ids: move ids, first: [0u64 for _ in 0..n], keys: [] }
+    let out = Frame.new()
+    append(mut out, on, Column.Time([origin + (from + i.to_i64()) * step for i in 0..n]))?
+    for w in wanted { append(mut out, "${w.0}_${suffix(w.1)}", reduce(g, f.column(w.0)?, w.0, w.1)?)? }
+    move out
+}

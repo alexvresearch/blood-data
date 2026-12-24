@@ -1,0 +1,269 @@
+/// Operations that turn a column into another of the same length, named as in pandas.
+namespace df
+
+pub fn Column.isna(c: Column) -> Vec<bool> { [missing_at(c, i) for i in 0..c.len()] }
+pub fn Column.notna(c: Column) -> Vec<bool> { [!missing_at(c, i) for i in 0..c.len()] }
+/// The rows that have a value.
+pub fn Column.dropna(c: Column) -> Column { let rows = [i for i in 0..c.len() if !missing_at(c, i)]; take_rows(c, rows) }
+
+/// Replaces missing numbers.
+pub fn Column.fillna(c: Column, value: f64) -> Column fails { Error } {
+    match c {
+        .F64(v) => Column.F64([if x != x { value } else { x } for x in v]),
+        .I64(_) | .Bool(_) => c.clone(),
+        _ => fail Error.BadType { name: c.dtype() },
+    }
+}
+/// Replaces missing text.
+pub fn Column.fillna_str(c: Column, value: str) -> Column fails { Error } {
+    let .Str(v) = c else { fail Error.BadType { name: c.dtype() } }
+    Column.Str([if x is .Some(s) { Option.Some(s.clone()) } else { Option.Some(value.clone()) } for x in v])
+}
+/// Replaces missing values with those of another column of the same type.
+pub fn Column.combine_first(c: Column, other: Column) -> Column fails { Error } {
+    if c.len() != other.len() { fail Error.BadLength { expected: c.len(), actual: other.len() } }
+    let both = concat_two(c, other, c.dtype())?
+    let rows = [if missing_at(c, i) { c.len() + i } else { i } for i in 0..c.len()]
+    take_rows(both, rows)
+}
+/// Carries the last value forward over missing ones, at most `limit` rows.
+pub fn Column.ffill(c: Column, limit: u64 = u64.MAX) -> Column { carry(c, limit, false) }
+pub fn Column.bfill(c: Column, limit: u64 = u64.MAX) -> Column { carry(c, limit, true) }
+priv fn carry(c: Column, limit: u64, backward: bool) -> Column {
+    let n = c.len()
+    let rows = [i for i in 0..n]
+    let last: Option<u64> = .None
+    for k in 0..n {
+        let i = if backward { n - 1 - k } else { k }
+        if !missing_at(c, i) { last = .Some(i); continue }
+        if last is .Some(l) { if (if backward { l - i } else { i - l }) <= limit { rows[i] = l } }
+    }
+    take_rows(c, rows)
+}
+/// Fills gaps on a straight line between their neighbours. Leading gaps stay; trailing gaps
+/// repeat the last value.
+pub fn Column.interpolate(c: Column) -> Column fails { Error } {
+    let v = numbers_of(c)?
+    let last: Option<u64> = .None
+    for i in 0..v.len() {
+        if v[i] != v[i] { continue }
+        if last is .Some(l) { let step = (v[i] - v[l]) / (i - l).to_f64(); let from = v[l]; for k in l + 1..i { v[k] = from + step * (k - l).to_f64() } }
+        last = .Some(i)
+    }
+    if last is .Some(l) { for k in l + 1..v.len() { v[k] = v[l] } }
+    if c is .F64(_) { Column.F64(move v) } else { c.clone() }
+}
+
+/// Moves values down by `periods` rows (up if negative), leaving missing ones behind.
+pub fn Column.shift(c: Column, periods: i64 = 1) -> Column fails { Error } {
+    let n = c.len().to_i64()
+    if c is .Bool(_) && periods != 0 && n > 0 { fail Error.BadType { name: c.dtype() } }
+    let rows = [if periods >= n || periods <= -n || i - periods < 0 || i - periods >= n { NONE } else { (i - periods).to_u64() } for i in 0..n]
+    if periods != 0 { if c is .I64(_) { return take_or_missing(Column.F64(numbers_of(c)?), rows) } }
+    take_or_missing(c, rows)
+}
+/// Each value minus the one `periods` rows before.
+pub fn Column.diff(c: Column, periods: i64 = 1) -> Column fails { Error } {
+    let x = numbers_of(c)?
+    let y = numbers_of(Column.F64(x.clone()).shift(periods)?)?
+    Column.F64([x[i] - y[i] for i in 0..x.len()])
+}
+/// Relative change from `periods` rows before.
+pub fn Column.pct_change(c: Column, periods: i64 = 1) -> Column fails { Error } {
+    let x = numbers_of(c)?
+    let y = numbers_of(Column.F64(x.clone()).shift(periods)?)?
+    Column.F64([x[i] / y[i] - 1.0 for i in 0..x.len()])
+}
+
+priv enum Run { Sum, Prod, Min, Max }
+pub fn Column.cumsum(c: Column) -> Column fails { Error } { running(c, .Sum)? }
+pub fn Column.cumprod(c: Column) -> Column fails { Error } { running(c, .Prod)? }
+pub fn Column.cummin(c: Column) -> Column fails { Error } { running(c, .Min)? }
+pub fn Column.cummax(c: Column) -> Column fails { Error } { running(c, .Max)? }
+@overflow(wrap)
+priv fn running(c: Column, op: Run) -> Column fails { Error } {
+    if c is .I64(v) {
+        let out: Vec<i64> = []
+        for i in 0..v.len() {
+            let x = v[i]
+            out.push(if i == 0 { x } else {
+                let a = out[i - 1]
+                match op { .Sum => a + x, .Prod => a * x, .Min => std.num.min(a, x), .Max => std.num.max(a, x) }
+            })
+        }
+        return Column.I64(move out)
+    }
+    let v = numbers_of(c)?
+    let out: Vec<f64> = []
+    let acc = std.f64.NAN
+    for x in v {
+        if x != x { out.push(x); continue }
+        acc = if acc != acc && !out.is_empty() && any_number(out) { acc } else if acc != acc { x } else {
+            match op { .Sum => acc + x, .Prod => acc * x, .Min => if x < acc { x } else { acc }, .Max => if x > acc { x } else { acc } }
+        }
+        out.push(acc)
+    }
+    Column.F64(move out)
+}
+/// Whether a running total has started, so that `inf - inf` is not mistaken for the start.
+priv fn any_number(v: [f64]) -> bool { for x in v { if x == x { return true } }; false }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Rank { Average, Min, Max, First, Dense }
+/// Position of each value from 1; missing values stay missing. `pct` divides by the number of
+/// values (of distinct values for `Dense`).
+pub fn Column.rank(c: Column, method: Rank = .Average, ascending: bool = true, pct: bool = false) -> Column {
+    let v = rank_of(c, method, ascending)
+    if pct {
+        let most: f64 = 0.0
+        for x in v { if x > most { most = x } }
+        let n = if method == .Dense { most } else { c.count().to_f64() }
+        for i in 0..v.len() { v[i] = v[i] / n }
+    }
+    Column.F64(move v)
+}
+priv fn rank_of(c: Column, method: Rank, ascending: bool) -> Vec<f64> {
+    let order = order_of(c, ascending)
+    let n = c.count()
+    let out: Vec<f64> = [std.f64.NAN for _ in 0..c.len()]
+    let i: u64 = 0
+    let groups: u64 = 0
+    while i < n {
+        let end = i + 1
+        while end < n && cmp_at(c, order[i], order[end]) == .Equal { end = end + 1 }
+        groups = groups + 1
+        for k in i..end {
+            out[order[k]] = match method {
+                .Average => (i + 1 + end).to_f64() / 2.0,
+                .Min => (i + 1).to_f64(),
+                .Max => end.to_f64(),
+                .First => (k + 1).to_f64(),
+                .Dense => groups.to_f64(),
+            }
+        }
+        i = end
+    }
+    move out
+}
+
+/// Limits numbers to `lower..=upper`.
+pub fn Column.clip(c: Column, lower: f64, upper: f64) -> Column fails { Error } {
+    let v = numbers_of(c)?
+    Column.F64([if x < lower { lower } else if x > upper { upper } else { x } for x in v])
+}
+pub fn Column.round(c: Column, decimals: u64 = 0) -> Column fails { Error } {
+    let .F64(v) = c else { let _ = numbers_of(c)?; return c.clone() }
+    let k = (10.0f64).pow(decimals.to_f64())
+    Column.F64([(x * k).round_ties_even() / k for x in v])
+}
+pub fn Column.abs(c: Column) -> Column fails { Error } {
+    match c {
+        .I64(v) => Column.I64([if x < 0 { x.wrapping_neg() } else { x } for x in v]),
+        .F64(v) => Column.F64([x.abs() for x in v]),
+        _ => fail Error.BadType { name: c.dtype() },
+    }
+}
+/// Applies `f` to every number.
+pub fn Column.map(c: Column, f: f64 -> f64) -> Column fails { Error } { let v = numbers_of(c)?; Column.F64([f(x) for x in v]) }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Inclusive { Both, Left, Right, Neither }
+/// Which numbers lie between the two; missing values do not.
+pub fn Column.between(c: Column, left: f64, right: f64, inclusive: Inclusive = .Both) -> Vec<bool> fails { Error } {
+    let low = inclusive == .Both || inclusive == .Left
+    let high = inclusive == .Both || inclusive == .Right
+    [(x > left || (low && x == left)) && (x < right || (high && x == right)) for x in numbers_of(c)?]
+}
+/// Which values occur in `values`, a column of the same type. A missing value matches one.
+pub fn Column.isin(c: Column, values: Column) -> Vec<bool> fails { Error } {
+    let codes = codes(concat_two(c, values, c.dtype())?)
+    let known: Vec<bool> = [false for _ in 0..codes.len()]
+    for i in c.len()..codes.len() { known[codes[i]] = true }
+    [known[codes[i]] for i in 0..c.len()]
+}
+/// Swaps each value found in `from` for the one at the same place in `to`.
+pub fn Column.replace(c: Column, from_values: Column, to_values: Column) -> Column fails { Error } {
+    if from_values.len() != to_values.len() { fail Error.BadLength { expected: from_values.len(), actual: to_values.len() } }
+    let codes = codes(concat_two(c, from_values, c.dtype())?)
+    let at: Vec<u64> = [NONE for _ in 0..codes.len()]
+    for i in 0..from_values.len() { if at[codes[c.len() + i]] == NONE { at[codes[c.len() + i]] = c.len() + i } }
+    let rows = [if at[codes[i]] == NONE { i } else { at[codes[i]] } for i in 0..c.len()]
+    take_rows(concat_two(c, to_values, c.dtype())?, rows)
+}
+/// Keeps values where `mask` is true and leaves the rest missing.
+pub fn Column.where_(c: Column, mask: [bool]) -> Column fails { Error } {
+    if mask.len() != c.len() { fail Error.BadLength { expected: c.len(), actual: mask.len() } }
+    let rows = [if mask[i] { i } else { NONE } for i in 0..c.len()]
+    take_or_missing(c, rows)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Type { F64, I64, Str, Bool }
+/// Converts the column. Missing numbers cannot become whole numbers.
+pub fn Column.astype(c: Column, to: Type) -> Column fails { Error } {
+    if c is .Time(v) { if to == .Str { return Column.Str(time_texts(v)) } }
+    if to == .Str { return Column.Str([if missing_at(c, i) { Option.None } else { Option.Some(text_at(c, i)) } for i in 0..c.len()]) }
+    if c is .Str(v) {
+        let out: Vec<f64> = []
+        for x in v {
+            let .Some(s) = x else { out.push(std.f64.NAN); continue }
+            out.push(try { std.num.parse_f64(s.trim())? } catch { std.Malformed { .. } => fail Error.BadType { name: s.clone() } })
+        }
+        return Column.F64(move out).astype(to)?
+    }
+    if c is .I64(v) && to == .I64 { return Column.I64(v.clone()) }
+    let v = numbers_of(c)?
+    match to {
+        .F64 => Column.F64(move v),
+        .Bool => Column.Bool([x != 0.0 for x in v]),
+        _ => {
+            for x in v { if !(x.abs() < 9.3e18) { fail Error.BadType { name: c.dtype() } } }
+            Column.I64([x.to_i64() for x in v])
+        }
+    }
+}
+/// `pd.to_numeric(errors="coerce")`: text that is not a number becomes missing.
+pub fn Column.to_numeric(c: Column) -> Column fails { Error } {
+    let .Str(v) = c else { let _ = numbers_of(c)?; return c.clone() }
+    Column.F64([if x is .Some(s) { std.num.parse_f64(s.trim()) ?? std.f64.NAN } else { std.f64.NAN } for x in v])
+}
+
+/// Which bin each number falls in, numbered from 0; `-1` is outside every bin or missing. Bins
+/// are open on the left and closed on the right, or the reverse if `right` is off.
+pub fn Column.cut(c: Column, edges: [f64], right: bool = true, include_lowest: bool = false) -> Column fails { Error } {
+    for i in 1..std.num.max(edges.len(), 1) { if !(edges[i - 1] < edges[i] || (edges.len() == 2 && edges[0] == edges[1])) { fail Error.BadArgument { name: "edges" } } }
+    let out: Vec<i64> = []
+    for x in numbers_of(c)? {
+        let at: i64 = -1
+        for b in 1..std.num.max(edges.len(), 1) {
+            if if right { x > edges[b - 1] && x <= edges[b] } else { x >= edges[b - 1] && x < edges[b] } { at = b.to_i64() - 1; break }
+        }
+        if right && include_lowest && !edges.is_empty() && x == edges[0] { at = 0 }
+        out.push(at)
+    }
+    Column.I64(move out)
+}
+/// Splits numbers into `q` groups of about equal size, numbered from 0; `-1` is missing.
+pub fn Column.qcut(c: Column, q: u64) -> Column fails { Error } {
+    if q == 0 { fail Error.BadArgument { name: "q" } }
+    let edges: Vec<f64> = []
+    for k in 0..q + 1 { edges.push(c.quantile(k.to_f64() / q.to_f64())?) }
+    c.cut(edges, true, true)?
+}
+/// Number of each value in ascending order, and the distinct values. Missing is `-1`.
+pub fn Column.factorize(c: Column, sort: bool = false) -> (Column, Column) {
+    let there = [i for i in 0..c.len() if !missing_at(c, i)]
+    let d = take_rows(c, there)
+    let codes = codes(d)
+    let firsts = distinct(d)
+    let values = take_rows(d, firsts)
+    let place = [i for i in 0..firsts.len()]
+    if sort {
+        let order = order_of(values)
+        for i in 0..order.len() { place[order[i]] = i }
+        values = take_rows(values, order)
+    }
+    let out: Vec<i64> = [-1i64 for _ in 0..c.len()]
+    for i in 0..there.len() { out[there[i]] = place[codes[i]].to_i64() }
+    (Column.I64(move out), move values)
+}

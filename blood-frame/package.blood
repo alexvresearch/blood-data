@@ -1,6 +1,6 @@
-/// `df`: typed column tables with CSV, filtering, sorting, group-by and joins.
+/// `df`: a port of pandas: typed column tables with missing values, group-by, merging, reshaping, windows, text, dates and CSV.
 Package {
     name: "df"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [Dep { name: "nd" }, Dep { name: "csv", source: .Blood }]
 }

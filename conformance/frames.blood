@@ -1,0 +1,217 @@
+/// Replays the results recorded from pandas.
+namespace conform
+
+fn hex(b: u8) -> u8 { if b >= 65 { b - 55 } else { b - 48 } }
+fn unescape(s: str) -> str fails { std.Malformed } {
+    if s == "%-" { return "" }
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 37 { out.push(hex(b[i + 1]) * 16 + hex(b[i + 2])); i = i + 3 } else { out.push(b[i]); i = i + 1 }
+    }
+    std.text.from_utf8(out)?
+}
+fn whole_number(s: str) -> i64 fails { std.Malformed } { try { std.num.parse_i64(s)? } catch { std.Overflow {} => 0, _ => ? } }
+
+/// Reads a table from `name:type:cell,cell;..`.
+fn read_table(s: str) -> df.Frame fails { std.Malformed, df.Error } {
+    let out = df.Frame.new()
+    if s.is_empty() { return move out }
+    for part in std.text.split(s, ";") {
+        let p = std.text.split(part, ":")
+        let cells: Vec<str> = if p[2].is_empty() { [] } else { std.text.split(p[2], ",") }
+        let name = unescape(p[0])?
+        let reals: Vec<f64> = []
+        let ints: Vec<i64> = []
+        let words: Vec<Option<str>> = []
+        for c in cells {
+            match p[1] {
+                "f" => reals.push(if c == "~" { std.f64.NAN } else { std.num.parse_f64(c)? }),
+                "i" | "b" | "t" => ints.push(if c == "~" { df.NAT } else { whole_number(c)? }),
+                _ => words.push(if c == "~" { .None } else { .Some(unescape(c)?) }),
+            }
+        }
+        let col = match p[1] {
+            "f" => df.Column.F64(move reals),
+            "i" => df.Column.I64(move ints),
+            "b" => df.Column.Bool([x == 1 for x in ints]),
+            "t" => df.Column.Time(move ints),
+            _ => df.Column.Str(move words),
+        }
+        out = out.with(name, move col)?
+    }
+    move out
+}
+
+fn close(a: f64, b: f64, rtol: f64) -> bool {
+    if a == b || (a != a && b != b) { return true }
+    (a - b).abs() <= rtol * std.f64.max(b.abs(), 1e-3)
+}
+/// Same names in the same order, same types, and the same values within `rtol`.
+fn same_table(a: df.Frame, b: df.Frame, rtol: f64) -> bool fails { df.Error } {
+    if a.names().len() != b.names().len() { return false }
+    for i in 0..a.names().len() {
+        if a.names()[i] != b.names()[i] { return false }
+        let x = a.column(a.names()[i])?
+        let y = b.column(b.names()[i])?
+        if x.dtype() != y.dtype() || x.len() != y.len() { return false }
+        if x is .F64(p) { if y is .F64(q) { for k in 0..p.len() { if !close(p[k], q[k], rtol) { return false } }; continue } }
+        if x != y { return false }
+    }
+    true
+}
+
+fn agg_of(s: str) -> df.Agg fails { std.Malformed } {
+    match s {
+        "sum" => .Sum, "mean" => .Mean, "min" => .Min, "max" => .Max, "count" => .Count, "std" => .Std, "var" => .Var,
+        "sem" => .Sem, "median" => .Median, "prod" => .Prod, "first" => .First, "last" => .Last, "nunique" => .Nunique,
+        "size" => .Size, "skew" => .Skew, "kurt" => .Kurt, "any" => .Any, "all" => .All,
+        _ => .Quantile(std.num.parse_f64(s[1..s.len()].clone())?),
+    }
+}
+fn corr_of(s: str) -> df.Corr { match s { "pearson" => .Pearson, "spearman" => .Spearman, _ => .Kendall } }
+fn how_of(s: str) -> df.How { match s { "inner" => .Inner, "left" => .Left, "right" => .Right, "outer" => .Outer, _ => .Cross } }
+fn keep_of(s: str) -> df.Keep { match s { "first" => .First, "last" => .Last, _ => .Neither } }
+fn maybe(s: str) -> Option<i64> fails { std.Malformed } { if s == "~" { .None } else { .Some(whole_number(s)?) } }
+fn names_of(s: str) -> Vec<str> { if s.is_empty() { [] } else { std.text.split(s, " ") } }
+fn decay_of(kind: str, v: f64) -> df.Decay { match kind { "alpha" => .Alpha(v), "com" => .Com(v), "span" => .Span(v), _ => .Halflife(v) } }
+
+fn numbered(name: str, move c: df.Column) -> df.Frame fails { df.Error } { df.Frame.new().with(name, move c)? }
+fn col(move c: df.Column) -> df.Frame fails { df.Error } { numbered("r", move c)? }
+fn num(x: f64) -> df.Frame fails { df.Error } { col(.F64([x]))? }
+fn int(x: u64) -> df.Frame fails { df.Error } { col(.I64([x.to_i64()]))? }
+fn yes(x: bool) -> df.Frame fails { df.Error } { col(.Bool([x]))? }
+fn flags(move v: Vec<bool>) -> df.Frame fails { df.Error } { col(.Bool(move v))? }
+fn row_or(x: Option<u64>) -> df.Frame fails { df.Error } { col(.I64([if x is .Some(i) { i.to_i64() } else { -1 }]))? }
+/// The single result column under pandas' name for it.
+fn renamed(f: df.Frame, to: str) -> df.Frame fails { df.Error } { let last = f.names()[f.names().len() - 1].clone(); f.rename([(move last, to.clone())])? }
+
+fn on_column(op: str, p: [str], n: [i64], x: df.Column, f: df.Frame) -> Option<df.Frame> fails { df.Error, std.Malformed } {
+    .Some(match op {
+        "sum" => num(x.sum()?)?, "mean" => num(x.mean()?)?, "min" => num(x.min()?)?, "max" => num(x.max()?)?,
+        "median" => num(x.median()?)?, "prod" => num(x.prod()?)?, "skew" => num(x.skew()?)?, "kurt" => num(x.kurt()?)?,
+        "var" => num(x.var(n[0].to_u64())?)?, "std" => num(x.std(n[0].to_u64())?)?, "sem" => num(x.sem(n[0].to_u64())?)?,
+        "quantile" => num(x.quantile(std.num.parse_f64(p[0])?)?)?, "autocorr" => num(x.autocorr(n[0])?)?,
+        "count" => int(x.count())?, "nunique" => int(x.nunique())?, "unique" => col(x.unique())?, "mode" => col(x.mode())?,
+        "is_unique" => yes(x.is_unique())?, "is_mono_inc" => yes(x.is_monotonic_increasing())?, "is_mono_dec" => yes(x.is_monotonic_decreasing())?,
+        "idxmin" => row_or(x.idxmin())?, "idxmax" => row_or(x.idxmax())?,
+        "value_counts" => f.value_counts("x", n[0] == 1, n[1] == 1, n[2] == 1)?,
+        "isna" => flags(x.isna())?, "notna" => flags(x.notna())?, "dropna" => col(x.dropna())?,
+        "ffill" => col(if maybe(p[0])? is .Some(k) { x.ffill(k.to_u64()) } else { x.ffill() })?,
+        "bfill" => col(if maybe(p[0])? is .Some(k) { x.bfill(k.to_u64()) } else { x.bfill() })?,
+        "shift" => col(x.shift(n[0])?)?, "diff" => col(x.diff(n[0])?)?, "pct_change" => col(x.pct_change(n[0])?)?,
+        "rank" => col(x.rank(match p[0] { "average" => .Average, "min" => .Min, "max" => .Max, "first" => .First, _ => .Dense }, n[1] == 1, n[2] == 1))?,
+        "factorize" => { let (c, _) = x.factorize(n[0] == 1); col(move c)? }
+        "cumsum" => col(x.cumsum()?)?, "cumprod" => col(x.cumprod()?)?, "cummin" => col(x.cummin()?)?, "cummax" => col(x.cummax()?)?,
+        "fillna" => col(x.fillna(9.5)?)?, "interpolate" => col(x.interpolate()?)?, "clip" => col(x.clip(-1.0, 1.5)?)?,
+        "abs" => col(x.abs()?)?, "round" => col(x.round(n[0].to_u64())?)?,
+        "between" => flags(x.between(-1.0, 2.0, match p[2] { "both" => .Both, "left" => .Left, "right" => .Right, _ => .Neither })?)?,
+        "cut" => { let e: Vec<f64> = []; for s in std.text.split(p[0], " ") { e.push(std.num.parse_f64(s)?) }; col(x.cut(e, n[1] == 1, n[2] == 1)?)? }
+        "qcut" => col(x.qcut(n[0].to_u64())?)?,
+        "astype" => col(x.astype(match p[0] { "f" => .F64, "i" => .I64, "b" => .Bool, _ => .Str })?)?,
+        "to_numeric" => col(x.to_numeric()?.astype(.F64)?)?,
+        "str_lower" => col(x.str_lower()?)?, "str_upper" => col(x.str_upper()?)?, "str_strip" => col(x.str_strip()?)?,
+        "str_lstrip" => col(x.str_lstrip()?)?, "str_rstrip" => col(x.str_rstrip()?)?, "str_capitalize" => col(x.str_capitalize()?)?,
+        "str_title" => col(x.str_title()?)?, "str_len" => col(x.str_len()?)?,
+        "str_contains" => flags(x.str_contains(unescape(p[0])?)?)?, "str_startswith" => flags(x.str_startswith(unescape(p[0])?)?)?,
+        "str_endswith" => flags(x.str_endswith(unescape(p[0])?)?)?, "str_count" => col(x.str_count(unescape(p[0])?)?)?,
+        "str_find" => col(x.str_find(unescape(p[0])?)?)?, "str_replace" => col(x.str_replace(unescape(p[0])?, p[1])?)?,
+        "str_split_get" => col(x.str_split_get(unescape(p[0])?, n[1])?)?,
+        "str_slice" => col(x.str_slice(maybe(p[0])?, maybe(p[1])?, n[2])?)?, "str_get" => col(x.str_get(n[0])?)?,
+        "str_pad" => col(x.str_pad(n[0].to_u64(), match p[1] { "left" => .Left, "right" => .Right, _ => .Both }, unescape(p[2])?)?)?,
+        "str_zfill" => col(x.str_zfill(n[0].to_u64())?)?, "str_repeat" => col(x.str_repeat(n[0].to_u64())?)?,
+        "str_cat" => col(x.str_cat(f.column("y")?, unescape(p[0])?)?)?,
+        "dt_year" => col(x.dt_year()?)?, "dt_month" => col(x.dt_month()?)?, "dt_day" => col(x.dt_day()?)?, "dt_hour" => col(x.dt_hour()?)?,
+        "dt_minute" => col(x.dt_minute()?)?, "dt_second" => col(x.dt_second()?)?, "dt_microsecond" => col(x.dt_microsecond()?)?,
+        "dt_dayofweek" => col(x.dt_dayofweek()?)?, "dt_dayofyear" => col(x.dt_dayofyear()?)?, "dt_quarter" => col(x.dt_quarter()?)?,
+        "dt_days_in_month" => col(x.dt_days_in_month()?)?, "dt_week" => col(x.dt_week()?)?,
+        "dt_is_leap_year" => flags(x.dt_is_leap_year()?)?, "dt_is_month_start" => flags(x.dt_is_month_start()?)?, "dt_is_month_end" => flags(x.dt_is_month_end()?)?,
+        "dt_is_quarter_start" => flags(x.dt_is_quarter_start()?)?, "dt_is_quarter_end" => flags(x.dt_is_quarter_end()?)?,
+        "dt_is_year_start" => flags(x.dt_is_year_start()?)?, "dt_is_year_end" => flags(x.dt_is_year_end()?)?,
+        "dt_normalize" => col(x.dt_normalize()?)?, "dt_floor" => col(x.dt_floor(n[0] * df.SECOND)?)?, "dt_ceil" => col(x.dt_ceil(n[0] * df.SECOND)?)?,
+        "dt_round" => col(x.dt_round(n[0] * df.SECOND)?)?, "dt_add_months" => col(x.dt_add_months(n[0])?)?,
+        "dt_month_name" => col(x.dt_month_name()?)?, "dt_day_name" => col(x.dt_day_name()?)?, "dt_strftime" => col(x.dt_strftime(unescape(p[0])?)?)?,
+        "dt_seconds_since" => col(x.dt_seconds_since(f.column("y")?)?)?,
+        "to_datetime" => col(x.to_datetime(unescape(p[0])?, n[1] == 1)?)?,
+        "date_range" => {
+            let .Time(t) = x else { return .None }
+            col(df.date_range(t[0], n[1].to_u64(), match p[0] {
+                "day" => .Every(df.DAY), "6h" => .Every(6 * df.HOUR), "B" => .BusinessDay, "W" => .Week, "MS" => .MonthStart, "ME" => .MonthEnd,
+                "QS" => .QuarterStart, "QE" => .QuarterEnd, "YS" => .YearStart, _ => .YearEnd,
+            })?)?
+        }
+        "rolling" => col(x.rolling(n[1].to_u64(), agg_of(p[0])?, if maybe(p[2])? is .Some(k) { Option.Some(k.to_u64()) } else { Option.None }, n[3] == 1)?)?,
+        "expanding" => col(x.expanding(agg_of(p[0])?, n[1].to_u64())?)?,
+        "ewm_mean" => col(x.ewm_mean(decay_of(p[0], std.num.parse_f64(p[1])?), n[2] == 1, n[3] == 1, n[4].to_u64())?)?,
+        "ewm_var" => col(x.ewm_var(decay_of(p[0], std.num.parse_f64(p[1])?), n[2] == 1, n[3] == 1, n[5] == 1, n[4].to_u64())?)?,
+        "ewm_std" => col(x.ewm_std(decay_of(p[0], std.num.parse_f64(p[1])?), n[2] == 1, n[3] == 1, n[5] == 1, n[4].to_u64())?)?,
+        _ => return .None,
+    })
+}
+
+fn on_table(op: str, p: [str], n: [i64], f: df.Frame, g: df.Frame) -> Option<df.Frame> fails { df.Error, csv.Error, std.Malformed } {
+    .Some(match op {
+        "isin" => flags(f.column("x")?.isin(g.column("x")?)?)?,
+        "combine_first" => col(f.column("x")?.combine_first(g.column("x")?)?)?,
+        "where" => { let .Bool(m) = g.column("x")? else { return .None }; col(f.column("x")?.where_(m)?)? }
+        "replace" => col(f.column("x")?.replace(g.column("a")?, g.column("b")?)?)?,
+        "cov" => num(f.column("x")?.cov(f.column("y")?)?)?,
+        "corr" => num(f.column("x")?.corr(f.column("y")?, corr_of(p[0]))?)?,
+        "eq" => flags(f.column("x")?.eq(f.column("y")?)?)?, "ne" => flags(f.column("x")?.ne(f.column("y")?)?)?,
+        "lt" => flags(f.column("x")?.lt(f.column("y")?)?)?, "le" => flags(f.column("x")?.le(f.column("y")?)?)?,
+        "gt" => flags(f.column("x")?.gt(f.column("y")?)?)?, "ge" => flags(f.column("x")?.ge(f.column("y")?)?)?,
+        "add" => col(f.column("x")?.add(f.column("y")?)?)?, "sub" => col(f.column("x")?.sub(f.column("y")?)?)?,
+        "mul" => col(f.column("x")?.mul(f.column("y")?)?)?, "div" => col(f.column("x")?.div(f.column("y")?)?)?,
+        "floordiv" => col(f.column("x")?.floordiv(f.column("y")?)?)?, "mod" => col(f.column("x")?.mod(f.column("y")?)?)?,
+        "pow" => col(f.column("x")?.pow(f.column("y")?)?)?,
+        "frame_corr" => f.corr(corr_of(p[0]))?, "frame_cov" => f.cov()?, "describe" => f.describe()?,
+        "sort_by" => { let row = [i.to_i64() for i in 0..f.rows()]; f.clone().with("row", .I64(move row))?.sort_values(["x"], [n[0] == 1], n[1] == 1)? }
+        "agg" => {
+            let keys = names_of(p[0])
+            renamed(f.agg(keys, [(p[1].clone(), agg_of(p[2])?)], n[3] == 1, n[4] == 1)?, "r")?
+        }
+        "transform" => col(f.transform([p[0].clone()], p[1], agg_of(p[2])?)?)?,
+        "group_map" => col(match p[2] {
+            "cumsum" => f.group_map(["k"], "f") { c => c.cumsum()? }?,
+            "shift" => f.group_map(["k"], "f") { c => c.shift()? }?,
+            "rank" => f.group_map(["k"], "f") { c => c.rank() }?,
+            "diff" => f.group_map(["k"], "f") { c => c.diff()? }?,
+            _ => f.group_map(["k"], "f") { c => c.ffill() }?,
+        })?,
+        "cumcount" => col(f.group_by(["k"])?.cumcount())?, "ngroup" => col(f.group_by(["k"])?.ngroup())?,
+        "group_head" => f.group_head(["k"], 2)?,
+        "frame_dropna" => f.dropna(names_of(p[0]), n[1] == 1)?, "dropna_thresh" => f.dropna_thresh(n[0].to_u64())?,
+        "duplicated" => flags(f.duplicated(names_of(p[0]), keep_of(p[1]))?)?,
+        "drop_duplicates" => f.drop_duplicates(names_of(p[0]), keep_of(p[1]))?,
+        "sort_values" => { let up = [s == "1" for s in names_of(p[1])]; f.sort_values(names_of(p[0]), up, n[2] == 1)? }
+        "head" => f.head(n[0].to_u64()), "tail" => f.tail(n[0].to_u64()),
+        "nlargest" => f.nlargest(n[0].to_u64(), p[1])?, "nsmallest" => f.nsmallest(n[0].to_u64(), p[1])?,
+        "isna_sum" => f.isna_sum(),
+        "melt" => f.melt(names_of(p[0]), names_of(p[1]), p[2], p[3])?,
+        "pivot" => f.pivot(["k"], "c", "i")?, "pivot_table" => f.pivot_table(["k"], "c", p[2], agg_of(p[3])?)?,
+        "crosstab" => f.crosstab("k", "c")?, "get_dummies" => f.get_dummies(names_of(p[0]), n[1] == 1)?,
+        "resample" => f.resample("t", n[1] * df.SECOND, [(p[2].clone(), agg_of(p[3])?)])?,
+        "merge" => f.merge(g, names_of(p[0]), how_of(p[1]))?, "merge_on" => f.merge_on(g, [p[0].clone()], [p[1].clone()], how_of(p[2]))?,
+        "merge_asof" => f.merge_asof(g, p[0], match p[1] { "backward" => .Backward, "forward" => .Forward, _ => .Nearest })?,
+        "concat" => df.concat([f.clone(), g.clone()], n[0] == 1)?,
+        "read_csv" => df.read_csv(unescape(p[0])?, csv.Options.rfc4180(), df.NO_NAMES, n[1] == 1)?,
+        "read_dates" => df.read_csv(unescape(p[0])?, csv.Options.rfc4180(), [p[1].clone()])?,
+        "to_csv" => col(df.text([std.text.from_utf8_slice(f.to_csv(csv.Options.rfc4180(), "NA"))?]))?,
+        _ => { if f.names().is_empty() { return .None }; return on_column(op, p, n, f.column(f.names()[0])?, f)? }
+    })
+}
+
+/// Replays one line of `pandas_cases.txt`.
+pub fn check_table(line: str) -> Verdict fails { std.Malformed, df.Error } {
+    let part = std.text.split(line, "\t")
+    let p = std.text.split(part[1], "|")
+    let n: Vec<i64> = [std.num.parse_i64(s) ?? 0 for s in p]
+    let f = read_table(part[2])?
+    let g = read_table(part[3])?
+    let got: Option<Option<df.Frame>> = try { Option.Some(on_table(part[0], p, n, f, g)?) } catch { _ => Option.None }
+    let .Some(answer) = got else { return if part[4] == "!" { .Same } else { .Different } }
+    let .Some(have) = answer else { return .Unknown }
+    if part[4] == "!" { return .Different }
+    if same_table(have, read_table(part[4])?, std.num.parse_f64(part[5])?)? { .Same } else { .Different }
+}
