@@ -1,6 +1,6 @@
 # blood-data
 
-NumPy, pandas and scikit-learn for the [Blood](https://blood-lang.org) language: the same names, the
+NumPy, pandas, scikit-learn and PyTorch for the [Blood](https://blood-lang.org) language: the same names, the
 same options and, as far as they go, the same answers. Every port is replayed against results
 recorded from the original.
 
@@ -9,7 +9,7 @@ recorded from the original.
 | [`arr`](blood-array) | NumPy 2.5.5, core only | 15,810 of 15,810 |
 | [`df`](blood-frame) | pandas 3.1.2 | 51,468 of 51,468 |
 | [`learn`](blood-learn) | scikit-learn 1.10.0 | 7,565 of 7,565 |
-| [`tensor`](blood-tensor) | none yet: automatic gradients, SGD and Adam | |
+| [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,875 of 4,875, in single and in double precision |
 
 The ports are unofficial and unfinished; [how much is there](#how-much-is-there) counts what is
 missing. Blood itself is pre-alpha.
@@ -20,9 +20,11 @@ missing. Blood itself is pre-alpha.
 blood pkg add github:alexvresearch/blood-data --branch main --path blood-array --name arr
 blood pkg add github:alexvresearch/blood-data --branch main --path blood-frame --name df
 blood pkg add github:alexvresearch/blood-data --branch main --path blood-learn --name learn
+blood pkg add github:alexvresearch/blood-data --branch main --path blood-torch --name torch
 ```
 
-`df` uses `arr`, and `learn` uses both. `arr` is the small array base for the other packages and is not
+`df` and `torch` use `arr`, and `learn` uses `arr` and `df`. `torch` works in 32-bit floats;
+[`torch64`](blood-torch64) is the same code in 64 bits. `arr` is the small array base for the other packages and is not
 growing further; for a wider NumPy, see [blood-numerics](https://github.com/gamenerds/blood-numerics).
 
 ## A quick look
@@ -44,6 +46,29 @@ Options are named and have scikit-learn's defaults. `fit` gives back a new value
 predict, so an unfitted model cannot be used by mistake. Wrong shapes, NaN and
 impossible options are errors you can catch.
 
+A network that learns XOR. Tensors live in a `Graph`, which records what was done to them;
+`zero_grad` clears the last step and keeps the parameters.
+
+```blood
+let g = torch.Graph.new(7)
+let net = torch.Sequential { layers: [
+    .Linear(torch.Linear.new(mut g, "0", 2, 16)?), .Activation(.Tanh), .Linear(torch.Linear.new(mut g, "2", 16, 2)?),
+] }
+let opt = torch.Optimizer.new(g.parameters(), .Adam {}, .Some(0.05))?
+for _ in 0u64..200 {
+    g.zero_grad()
+    let x = g.tensor([0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], [4, 2])?
+    let scores = net.forward(mut g, x)?
+    let loss = g.cross_entropy(scores, [0, 1, 1, 0])?
+    g.backward(loss)?
+    opt.step(mut g)?
+}
+let file = g.state_dict()
+```
+
+Parameters have PyTorch's names and layout, and `state_dict` writes the safetensors format. Matrix
+products need `provide { blas.Ref }`, or `blas.cblas.Sys` and `blas.cblas.Live` for Apple's fast library.
+
 ## Coming from Python
 
 | Python | Blood |
@@ -57,6 +82,9 @@ impossible options are errors you can catch.
 | `f.s.str.extract(r"(\d+)-(\d+)")` | `f.column("s")?.str_extract("(\\d+)-(\\d+)")?` |
 | `Lasso(alpha=0.1).fit(x, y)` | `learn.Lasso { alpha: 0.1 }.fit(x, y)` |
 | `SVC(kernel="rbf", gamma=0.2)` | `learn.SVC { kernel: .Some(.Rbf { gamma: 0.2 }) }` |
+| `x.softmax(-1)`, `a @ b` | `g.softmax(x, -1)?`, `g.matmul(a, b)?` |
+| `F.conv2d(x, w, padding=1)` | `g.conv(x, w, .None, torch.Conv { padding: [1] })?` |
+| `loss.backward(); opt.step()` | `g.backward(loss)?; opt.step(mut g)?` |
 | `cross_val_score(Ridge(), x, y, cv=5)` | `learn.cross_val_score(x, y, folds) { a, b, c, d => .. }` |
 
 Blood has no operator overloading for library types, so it is `a.add(b)`, not `a + b`.
@@ -75,6 +103,18 @@ Blood has no operator overloading for library types, so it is `a.add(b)`, not `a
   NMF, ICA, kernel PCA, Isomap, spectral embedding, covariance with shrinkage
 - **Judging:** over 60 scores, k-fold, stratified, grouped and time-ordered splits, grid search, column selection
 
+## What is in `torch`
+
+- **Tensors:** broadcasting, slicing, gather and scatter, sorting, `einsum`, statistics, linear algebra, with
+  gradients
+- **Layers:** linear, convolutions and their transposes in one to three dimensions, pooling, batch, layer, group,
+  instance and RMS norm, embeddings, RNN, LSTM, GRU, attention, transformers, dropout
+- **Losses:** cross entropy, CTC, KL, Huber, triplet, cosine, margin, Poisson, Gaussian and more
+- **Training:** 14 optimizers from SGD to Muon, L-BFGS, 12 learning rate schedules, clipping, averaging, starting values, batches
+- **Files:** safetensors, reading 64, 32 and both 16-bit floats
+
+There is no GPU support, and no second derivatives.
+
 ## How fast
 
 Same machine (Apple M4 Pro) and the same data, median milliseconds. These are picks; all cases,
@@ -91,8 +131,13 @@ including the ones that lose, are in [BENCHMARKS.md](BENCHMARKS.md).
 | `learn` gradient boosting, 20 trees | 1,349 | 1,402 |
 | `learn` logistic regression, 4 classes | 75.5 | **26.1** |
 | `learn` nearest neighbours, 2000 on 20k rows | 155 | **13.5** |
+| `torch` matmul, 512x512 | 0.11 | 0.11 |
+| `torch` training step, 784-256-10 network | 0.69 | **0.53** |
+| `torch` training step, small CNN | 6.3 | **3.8** |
+| `torch` transformer layer, forward and back | 7.5 | **4.7** |
 
-Blood runs on one thread here. scikit-learn uses several where it can.
+Blood runs on one thread here, apart from Apple's matrix library. scikit-learn uses several where it
+can; PyTorch was held to one. `torch` is slower than PyTorch at almost everything but matrix products.
 
 ## How much is there
 
@@ -101,14 +146,20 @@ that is not there yet. A name that counts can still lack some of its options.
 
 | | Ported |
 |---|---:|
-| NumPy functions | 148 of 389 |
+| NumPy functions | 149 of 389 |
 | `numpy.linalg` | 19 of 32 |
-| pandas `DataFrame` | 133 of 204 |
-| pandas `Series` | 141 of 203 |
+| pandas `DataFrame` | 130 of 204 |
+| pandas `Series` | 138 of 203 |
 | pandas `Series.str` | 53 of 57 |
-| pandas `Series.dt` | 31 of 42 |
+| pandas `Series.dt` | 32 of 42 |
 | scikit-learn estimators | 94 of 207 |
 | `sklearn.metrics` | 62 of 79 |
+| `torch.nn` layers | 98 of 118 |
+| `torch.nn.functional` | 86 of 101 |
+| `torch.optim` | 14 of 15 |
+| `torch.optim.lr_scheduler` | 13 of 15 |
+| `torch.nn.init` | 14 of 14 |
+| `torch.Tensor` methods | 233 of 424 |
 
 Some of what is missing makes no sense in Blood, such as plotting, pickling, printing options and
 aliases. The larger gaps:
@@ -117,7 +168,7 @@ aliases. The larger gaps:
 - `df`: a row index and what depends on it, time zones, categories, nested columns, Parquet and Excel
 - `learn`: pipelines, sparse tables, SGD, histogram boosting, t-SNE, HDBSCAN, and sample weights
   everywhere but single trees
-- `tensor`: a real port of PyTorch, which comes next
+- `torch`: GPUs, sparse, complex and quantized tensors, second derivatives, SVD and eigenvalues with gradients, hooks
 
 ## How it is checked
 

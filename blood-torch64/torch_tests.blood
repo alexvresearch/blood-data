@@ -1,0 +1,372 @@
+// Made by scripts/double.py from blood-torch/torch_tests.blood; change that file instead.
+namespace torch64
+
+fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+fn fails_with(e: Error, name: str) -> bool { "$e".contains(name) }
+
+test "readme example: a small network learns" {
+    provide { blas.Ref } {
+        let g = Graph.new(7)
+        let net = Sequential { layers: [
+            .Linear(Linear.new(mut g, "0", 2, 16)?), .Activation(.Tanh), .Linear(Linear.new(mut g, "2", 16, 2)?),
+        ] }
+        let opt = Optimizer.new(g.parameters(), .Adam {}, .Some(0.05))?
+        let points: Vec<f64> = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+        let loss = 0.0
+        for _ in 0u64..200 {
+            g.zero_grad()
+            let x = g.tensor(points, [4, 2])?
+            let scores = net.forward(mut g, x)?
+            let l = g.cross_entropy(scores, [0, 1, 1, 0])?
+            g.backward(l)?
+            opt.step(mut g)?
+            loss = g.item(l)?
+        }
+        assert loss < 0.01
+        let x = g.tensor(points, [4, 2])?
+        let scores = net.forward(mut g, x)?
+        assert g.argmax(scores, 1)? == [0, 1, 1, 0]
+    }
+}
+
+test "tensors of an earlier step are refused, parameters stay" {
+    provide { blas.Ref } {
+        let g = Graph.new()
+        let w = g.parameter("w", [1.0, 2.0], [2])?
+        let x = g.tensor([3.0, 4.0], [2])?
+        let y = g.mul(w, x)?
+        let s = g.sum(y)?
+        g.backward(s)?
+        let .Some(d) = g.grad(w)? else { assert false; return }
+        assert d.to_vec() == [3.0, 4.0]
+        assert g.grad(x)?.is_none()
+        g.zero_grad()
+        assert g.grad(w)?.is_none()
+        assert g.values(w)?.to_vec() == [1.0, 2.0]
+        let z = g.tensor([5.0], [1])?
+        let old = try { g.item(x)?; false } catch { Error.Stale => true, _ => false }
+        assert old
+        let other = Graph.new()
+        let foreign = try { other.item(z)?; false } catch { Error.Stale => true, _ => false }
+        assert foreign
+        assert g.item(z)? == 5.0
+    }
+}
+
+test "gradients add up, also over several uses and backward calls" {
+    provide { blas.Ref } {
+        let g = Graph.new()
+        let w = g.parameter("w", [3.0], [1])?
+        let a = g.mul(w, w)?
+        let b = g.add(a, w)?
+        g.backward(b)?
+        g.backward(b)?
+        let .Some(d) = g.grad(w)? else { assert false; return }
+        assert d[0] == 14.0
+        let c = g.detach(w)?
+        let e = g.mul(c, c)?
+        let none = try { g.backward(e)?; false } catch { Error.BadArgument { .. } => true, _ => false }
+        assert none
+        let pair = g.tensor([1.0, 2.0], [2], true)?
+        let wrong = try { g.backward(pair)?; false } catch { Error.NotScalar { size } => size == 2, _ => false }
+        assert wrong
+        g.grad_enabled = false
+        let f = g.mul(w, w)?
+        let off = try { g.backward(f)?; false } catch { Error.BadArgument { .. } => true, _ => false }
+        assert off
+    }
+}
+
+test "gradients of values in between are kept on request" {
+    provide { blas.Ref } {
+        let g = Graph.new()
+        let x = g.tensor([2.0], [1], true)?
+        let y = g.square(x)?
+        g.retain_grad(y)?
+        let z = g.square(y)?
+        g.backward(z)?
+        let .Some(d) = g.grad(y)? else { assert false; return }
+        assert d[0] == 8.0
+        let .Some(e) = g.grad(x)? else { assert false; return }
+        assert e[0] == 32.0
+    }
+}
+
+test "frozen parameters are left alone" {
+    provide { blas.Ref } {
+        let g = Graph.new()
+        let a = g.parameter("a", [1.0], [1])?
+        let b = g.parameter("b", [1.0], [1])?
+        g.requires_grad(a, false)?
+        assert g.parameters() == [b]
+        let o = Optimizer.new([a, b], .Sgd {}, .Some(0.5))?
+        let p = g.mul(a, b)?
+        g.backward(p)?
+        o.step(mut g)?
+        assert g.values(a)?[0] == 1.0
+        assert g.values(b)?[0] == 0.5
+        // Freezing after the gradient was made counts too.
+        g.requires_grad(b, false)?
+        o.step(mut g)?
+        assert g.values(b)?[0] == 0.5
+    }
+}
+
+test "models survive a trip through a file" {
+    let g = Graph.new(1)
+    let _ = Linear.new(mut g, "body \"x\"", 3, 2)?
+    let _ = BatchNorm.new(mut g, "norm", 2)?
+    let file = g.state_dict()
+    let h = Graph.new(2)
+    let _ = Linear.new(mut h, "body \"x\"", 3, 2)?
+    let _ = BatchNorm.new(mut h, "norm", 2)?
+    let w = h.named("body \"x\".weight")?
+    assert g.values(w)?.to_vec() != h.values(w)?.to_vec()
+    assert h.load_state_dict(file)? == 6
+    for n in g.names() { let a = g.named(n)?; assert g.values(a)?.to_vec() == h.values(a)?.to_vec() }
+    let k = Graph.new()
+    let _ = Linear.new(mut k, "other", 3, 2)?
+    let strict = try { let _ = k.load_state_dict(file)?; false } catch { Error.BadFile { .. } => true, _ => false }
+    assert strict
+    assert k.load_state_dict(file, false)? == 0
+    let m = Graph.new()
+    let _ = Linear.new(mut m, "body \"x\"", 2, 2)?
+    let shape = try { let _ = m.load_state_dict(file, false)?; false } catch { Error.Shape { .. } => true, _ => false }
+    assert shape
+}
+
+test "damaged files are refused and change nothing" {
+    let g = Graph.new(1)
+    let w = g.parameter("w", [1.0, 2.0], [2])?
+    let file = g.state_dict()
+    for cut in 0..file.len() {
+        let broken = try { let _ = g.load_state_dict(file[0..cut])?; false } catch { _ => true }
+        assert broken
+    }
+    for i in 0u64..8 {
+        let bad = file.clone()
+        bad[i] = 255
+        let broken = try { let _ = g.load_state_dict(bad)?; false } catch { _ => true }
+        assert broken
+    }
+    assert g.values(w)?.to_vec() == [1.0, 2.0]
+}
+
+test "half precision files are read" {
+    // 1.5, -2, the smallest subnormal and infinity.
+    let head = "{\"w\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[0,8]}}"
+    let file: Vec<u8> = [head.len().to_u8(), 0, 0, 0, 0, 0, 0, 0]
+    for b in std.bytes.of_str(head) { file.push(b) }
+    for b in [0u8, 62, 0, 192, 1, 0, 0, 124] { file.push(b) }
+    let g = Graph.new()
+    let w = g.parameter("w", [0.0, 0.0, 0.0, 0.0], [4])?
+    assert g.load_state_dict(file)? == 1
+    let v = g.values(w)?
+    assert wide(v[0]) == 1.5 && wide(v[1]) == -2.0 && wide(v[2]) == 5.960464477539063e-8 && wide(v[3]) == std.f64.INFINITY
+}
+
+test "bfloat16 and double files are read" {
+    let g = Graph.new()
+    let w = g.parameter("w", [0.0, 0.0], [2])?
+    // 1.5 and -2 in both.
+    let halves: Vec<u8> = [192, 63, 0, 192]
+    let doubles: Vec<u8> = [0, 0, 0, 0, 0, 0, 248, 63, 0, 0, 0, 0, 0, 0, 0, 192]
+    for c in [("BF16", halves), ("F64", doubles)] {
+        let head = "{\"w\":{\"dtype\":\"${c.0}\",\"shape\":[2],\"data_offsets\":[0,${c.1.len()}]}}"
+        let file: Vec<u8> = [head.len().to_u8(), 0, 0, 0, 0, 0, 0, 0]
+        for b in std.bytes.of_str(head) { file.push(b) }
+        for b in c.1 { file.push(b) }
+        g.assign(w, [0.0, 0.0])?
+        assert g.load_state_dict(file)? == 1
+        assert g.values(w)?.to_vec() == [1.5, -2.0]
+    }
+}
+
+test "dropout keeps the mean, and only acts while training" {
+    let g = Graph.new(3)
+    let x = g.ones([100, 200])
+    let y = g.dropout(x, 0.3)?
+    let v = g.values(y)?
+    let zeros: u64 = 0
+    let sum = 0.0
+    for e in v { if e == 0.0 { zeros = zeros + 1 }; sum = sum + wide(e) }
+    assert near(zeros.to_f64() / 20000.0, 0.3, 0.02)
+    assert near(sum / 20000.0, 1.0, 0.03)
+    let c = g.feature_dropout(x, 0.5)?
+    let w = g.values(c)?
+    for i in 0..w.len() { assert w[i] == w[i] && (w[i] == 0.0 || w[i] == 2.0) }
+    let r = g.randn([200, 100])
+    let a = g.alpha_dropout(r, 0.2)?
+    let m = g.mean(a)?
+    let s = g.std(a)?
+    assert near(g.item(m)?, 0.0, 0.05)
+    assert near(g.item(s)?, 1.0, 0.05)
+    let f = g.rrelu(r)?
+    let p = g.values(r)?
+    let q = g.values(f)?
+    for i in 0..p.len() { assert if p[i] >= 0.0 { q[i] == p[i] } else { q[i] <= p[i] * 0.1249 && q[i] >= p[i] * 0.3334 } }
+    g.training = false
+    let z = g.dropout(x, 0.3)?
+    assert z == x
+}
+
+test "starting values have the right spread" {
+    let g = Graph.new(5)
+    let v = g.parameter("v", [0.0 for _ in 0u64..20000], [100, 200])?
+    let spread_of = [
+        (Init.XavierUniform { gain: 1.0 }, (2.0f64 / 300.0).sqrt()), (Init.XavierNormal { gain: 2.0 }, 2.0 * (2.0f64 / 300.0).sqrt()),
+        (Init.KaimingUniform { gain: 1.0, fan_out: false }, (1.0f64 / 200.0).sqrt()), (Init.KaimingNormal { gain: 1.0, fan_out: true }, (1.0f64 / 100.0).sqrt()),
+        (Init.Uniform { lo: -1.0, hi: 1.0 }, (1.0f64 / 3.0).sqrt()), (Init.Normal { mean: 0.0, std: 0.3 }, 0.3),
+    ]
+    for c in spread_of {
+        g.init(v, c.0)?
+        let s = g.std(v)?
+        let m = g.mean(v)?
+        assert near(g.item(s)? / c.1, 1.0, 0.03)
+        assert near(g.item(m)? / c.1, 0.0, 0.03)
+    }
+    g.init(v, .TruncNormal { mean: 0.0, std: 1.0, lo: -0.5, hi: 1.0 })?
+    for x in g.values(v)? { assert x >= -0.5 && x <= 1.0 }
+    g.init(v, .Sparse { share: 0.25, std: 1.0 })?
+    assert g.count_nonzero(v)? == 15000
+    provide { blas.Ref } {
+        g.init(v, .Orthogonal { gain: 2.0 })?
+        let t = g.t(v)?
+        let p = g.matmul(v, t)?
+        let e = g.eye(100)
+        let f = g.mul_scalar(e, 4.0)?
+        assert g.allclose(p, f, 1e-4, 1e-4)?
+    }
+    let k = g.parameter("k", [0.0 for _ in 0u64..36], [2, 2, 3, 3])?
+    g.init(k, .Dirac)?
+    assert g.nonzero(k)? == [[0, 0, 1, 1], [1, 1, 1, 1]]
+}
+
+test "random draws follow their chances" {
+    let g = Graph.new(9)
+    let p = g.tensor([1.0, 0.0, 3.0], [3])?
+    let hits = [0u64, 0, 0]
+    for r in g.multinomial(p, 4000, true)? { for i in r { hits[i] = hits[i] + 1 } }
+    assert hits[1] == 0 && near(hits[2].to_f64() / 4000.0, 0.75, 0.03)
+    let one_pass = g.multinomial(p, 2)?
+    assert one_pass[0][0] + one_pass[0][1] == 2
+    let none = try { let _ = g.multinomial(p, 3)?; false } catch { Error.BadArgument { .. } => true, _ => false }
+    assert none
+    let q = g.full([10000], 0.2)
+    let b = g.bernoulli(q)?
+    let m = g.mean(b)?
+    assert near(g.item(m)?, 0.2, 0.02)
+    let logits = g.tensor([0.0, 1.0986122886681098], [1, 2])?
+    let ones = 0.0
+    for _ in 0u64..3000 { let s = g.gumbel_softmax(logits, 1.0, true)?; ones = ones + wide(g.values(s)?[1]) }
+    assert near(ones / 3000.0, 0.75, 0.03)
+}
+
+test "batches cover every row once" {
+    let g = Graph.new(2)
+    let seen: Vec<bool> = [false for _ in 0u64..23]
+    let b = g.batches(23, 5)?
+    assert b.len() == 5 && b[4].len() == 3
+    for part in b { for i in part { assert !seen[i]; seen[i] = true } }
+    for s in seen { assert s }
+    assert g.batches(23, 5, false, true)?.len() == 4
+    let s = g.random_split(10, [7, 3])?
+    assert s[0].len() == 7 && s[1].len() == 3
+}
+
+test "averages of parameters" {
+    let g = Graph.new()
+    let w = g.parameter("w", [0.0], [1])?
+    let mean = Averaged.new()
+    let ema = Averaged.new(.Some(0.5))
+    for x in [1.0f64, 2.0, 6.0] { g.assign(w, [real(x)])?; mean.update(g, [w])?; ema.update(g, [w])? }
+    assert near(wide(mean.values[0][0]), 3.0, 1e-6)
+    assert near(wide(ema.values[0][0]), 3.75, 1e-6)
+}
+
+test "the slope of a determinant exists without an inverse" {
+    provide { blas.Ref } {
+        let g = Graph.new()
+        let x = g.tensor([1.0, 2.0, 2.0, 4.0], [2, 2], true)?
+        let d = g.det(x)?
+        g.backward(d)?
+        assert g.item(d)? == 0.0
+        let .Some(s) = g.grad(x)? else { assert false; return }
+        for p in [(0u64, 4.0f64), (1u64, -2.0f64), (2u64, -2.0f64), (3u64, 1.0f64)] { assert near(wide(s[p.0]), p.1, 1e-5) }
+    }
+}
+
+test "layers made with new run and train" {
+    provide { blas.Ref } {
+        let g = Graph.new(4)
+        let net = Sequential { layers: [
+            .Conv(ConvLayer.new(mut g, "c", 1, 4, [3, 3], Conv { padding: [1] })?), .BatchNorm(BatchNorm.new(mut g, "b", 4)?), .Activation(.Relu),
+            .MaxPool { kernel: [2], stride: [], padding: [0] }, .GroupNorm(GroupNorm.new(mut g, "g", 2, 4)?), .Dropout(0.1), .Flatten, .Linear(Linear.new(mut g, "l", 64, 8)?),
+            .LayerNorm(LayerNorm.new(mut g, "n", [8])?), .RMSNorm(RMSNorm.new(mut g, "r", [8])?),
+        ] }
+        let up = ConvTransposeLayer.new(mut g, "u", 8, 1, [2, 2], Conv { stride: [2] })?
+        let words = Embedding.new(mut g, "e", 10, 8, .Some(0))?
+        let lstm = Recurrent.new(mut g, "s", .Lstm, 8, 6, RecurrentOptions { num_layers: 2, bidirectional: true })?
+        let former = Transformer.new(mut g, "t", 8, 2, 1, 1, TransformerOptions { dim_feedforward: 16 })?
+        let pair = Bilinear.new(mut g, "p", 8, 8, 1)?
+        let o = Optimizer.new(g.parameters(), .AdamW {}, .Some(0.01))?
+        let first = 0.0
+        let last = 0.0
+        for i in 0u64..12 {
+            g.zero_grad()
+            let x = g.linspace(-1.0, 1.0, 128)
+            let v = g.reshape(x, [2, 1, 8, 8])?
+            let h = net.forward(mut g, v)?
+            let sq = g.reshape(h, [2, 8, 1, 1])?
+            let im = up.forward(mut g, sq)?
+            let w = words.forward(mut g, [1, 2, 3, 0, 5, 6], [3, 2])?
+            let (seq, _) = lstm.forward(mut g, w)?
+            let tr = former.forward(mut g, w, w)?
+            let b = pair.forward(mut g, h, h)?
+            let parts: Vec<Tensor> = []
+            for t in [im, seq, tr, b] { let gap = g.add_scalar(t, -1.0)?; let q = g.square(gap)?; parts.push(g.mean(q)?) }
+            let all_ = g.stack(parts)?
+            let l = g.sum(all_)?
+            g.backward(l)?
+            for p in g.parameters() { assert g.grad(p)?.is_some() }
+            let .Some(row) = g.grad(words.weight)? else { assert false; return }
+            for k in 0u64..8 { assert row[k] == 0.0 }
+            o.step(mut g)?
+            if i == 0 { first = g.item(l)? }
+            last = g.item(l)?
+        }
+        assert last < first * 0.8
+        let _ = g.named("t.encoder.layers.0.self_attn.in_proj_weight")?
+        let _ = g.named("s.weight_hh_l1_reverse")?
+    }
+}
+
+test "wrong arguments are refused" {
+    provide { blas.Ref } {
+        let g = Graph.new()
+        let x = g.ones([2, 3])
+        assert try { let _ = g.tensor([1.0], [2])?; false } catch { Error.Shape { .. } => true, _ => false }
+        assert try { let _ = g.softmax(x, 2)?; false } catch { Error.BadArgument { .. } => true, _ => false }
+        assert try { let _ = g.dropout(x, 1.5)?; false } catch { Error.BadArgument { .. } => true, _ => false }
+        assert try { let _ = g.cross_entropy(x, [0, 3])?; false } catch { Error.BadArgument { .. } => true, _ => false }
+        assert try { let _ = Optimizer.new([x], .Sgd { nesterov: true })?; false } catch { Error.BadArgument { .. } => true, _ => false }
+        assert try { let _ = MultiheadAttention.new(mut g, "m", 5, 2)?; false } catch { Error.BadArgument { .. } => true, _ => false }
+        assert try { let _ = g.einsum("ij,jk->il", [x, x])?; false } catch { Error.BadArgument { .. } => true, _ => false }
+        let _ = g.parameter("w", [1.0], [1])?
+        assert try { let _ = g.parameter("w", [1.0], [1])?; false } catch { Error.BadArgument { .. } => true, _ => false }
+    }
+}
+
+test "maximizing climbs, and small gradients are not clipped" {
+    provide { blas.Ref } {
+        let g = Graph.new()
+        let w = g.parameter("w", [1.0, 2.0], [2])?
+        let up = Optimizer.new([w], .Sgd {}, .Some(0.5), .None, true)?
+        g.backward_from(w, [0.5, -0.25])?
+        assert near(g.clip_grad_norm([w], 10.0)?, 0.5590169943749475, 1e-6)
+        let .Some(d) = g.grad(w)? else { assert false; return }
+        assert d.to_vec() == [0.5, -0.25]
+        up.step(mut g)?
+        assert g.values(w)?.to_vec() == [1.25, 1.875]
+    }
+}

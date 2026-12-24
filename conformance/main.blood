@@ -4,16 +4,18 @@ namespace conform
 pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound, df.Error, arr.Error } {
     provide { std.sys.Host } {
     let args = std.os.args()
+    let double = args.len() > 1 && args[1] == "double"
     let same: u64 = 0
     let bad: u64 = 0
     for line in std.text.split(std.sys.Fs.read_text(args[0])?, "\n") {
         if line.is_empty() { continue }
-        match (if args[0].contains("pandas") { check_table(line)? } else if args[0].contains("sklearn") { check_model(line)? } else { check(line)? }) {
+        match (if args[0].contains("pandas") { check_table(line)? } else if args[0].contains("sklearn") { check_model(line)? } else if double { check_tensor64(line)? } else if args[0].contains("torch") { check_tensor(line)? } else { check(line)? }) {
             .Same => same = same + 1,
             .Different => {
                 bad = bad + 1
                 std.sys.Stdio.write_out("DIFFERENT\t$line\n")?
                 if args[0].contains("sklearn") { std.sys.Stdio.write_out("GOT\t${show_model(line)?}\n")? }
+                if double { std.sys.Stdio.write_out("GOT\t${show_tensor64(line)}\n")? } else if args[0].contains("torch") { std.sys.Stdio.write_out("GOT\t${show_tensor(line)}\n")? }
             },
             .Unknown => { bad = bad + 1; std.sys.Stdio.write_out("UNKNOWN\t$line\n")? },
         }

@@ -1,0 +1,277 @@
+/// Functions of single elements and their slopes. Where a function has a corner, the slope is the
+/// one PyTorch uses.
+namespace torch
+
+@derive(Copy)
+priv enum Unary {
+    Neg, Abs, Exp, Exp2, Expm1, Log, Log2, Log10, Log1p, Sqrt, Rsqrt, Square, Reciprocal,
+    Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Sinc,
+    Sigmoid, LogSigmoid, Relu, Relu6, Selu, Gelu, GeluTanh, Silu, Mish, Softsign, Tanhshrink, Hardsigmoid, Hardswish,
+    Erf, Erfc, Floor, Ceil, Round, Trunc, Sign, Frac, Logit, Lgamma, Digamma, Erfinv,
+    /// A square root whose slope at 0 is 0, for norms.
+    Root,
+    Scale(f32), Shift(f32), Pow(f32), LeakyRelu(f32), Elu(f32), Celu(f32), Softshrink(f32), Hardshrink(f32),
+    Clamp(f32, f32), Hardtanh(f32, f32), Softplus(f32, f32), Threshold(f32, f32),
+}
+@derive(Copy)
+priv enum Binary { Add, Sub, Mul, Div, Max, Min, Pow, Atan2, Remainder, Hypot }
+
+priv const SELU_ALPHA: f32 = 1.6732632423543772
+priv const SELU_SCALE: f32 = 1.0507009873554805
+priv const ROOT_2_OVER_PI: f32 = 0.7978845608028654
+priv const PI: f32 = 3.141592653589793
+
+@inline(always) priv fn sigmoid(x: f32) -> f32 { if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) } }
+@inline(always) priv fn softplus(x: f32) -> f32 { if x > 0.0 { x + (-x).exp().log1p() } else { x.exp().log1p() } }
+@inline(always) priv fn signum(x: f32) -> f32 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x } }
+@inline(always) priv fn normal_below(x: f32) -> f32 { 0.5 * (-x * 0.7071067811865476).erfc() }
+@inline(always) priv fn normal_height(x: f32) -> f32 { 0.3989422804014327 * (-0.5 * x * x).exp() }
+
+priv fn unary(f: Unary, x: [f32]) -> Vec<f32> {
+    match f {
+        .Neg => [-v for v in x], .Abs => [v.abs() for v in x], .Exp => [v.exp() for v in x], .Exp2 => [v.exp2() for v in x], .Expm1 => [v.expm1() for v in x],
+        .Log => [v.ln() for v in x], .Log2 => [v.log2() for v in x], .Log10 => [v.log10() for v in x], .Log1p => [v.log1p() for v in x],
+        .Sqrt | .Root => [v.sqrt() for v in x], .Rsqrt => [1.0 / v.sqrt() for v in x], .Square => [v * v for v in x], .Reciprocal => [1.0 / v for v in x],
+        .Sin => [v.sin() for v in x], .Cos => [v.cos() for v in x], .Tan => [v.tan() for v in x], .Asin => [v.asin() for v in x], .Acos => [v.acos() for v in x], .Atan => [v.atan() for v in x],
+        .Sinh => [v.sinh() for v in x], .Cosh => [v.cosh() for v in x], .Tanh => [v.tanh() for v in x],
+        .Asinh => [signum(v) * (v.abs() + (v * v) / (1.0 + (v * v + 1.0).sqrt())).log1p() for v in x],
+        .Acosh => [(v + ((v - 1.0) * (v + 1.0)).sqrt()).ln() for v in x],
+        .Atanh => [0.5 * (2.0 * v / (1.0 - v)).log1p() for v in x],
+        .Sinc => [if v == 0.0 { 1.0 } else { (PI * v).sin() / (PI * v) } for v in x],
+        .Sigmoid => [sigmoid(v) for v in x], .LogSigmoid => [-softplus(-v) for v in x],
+        .Relu => [if v > 0.0 { v } else if v == v { 0.0 } else { v } for v in x],
+        .Relu6 => [if v < 0.0 { 0.0 } else if v > 6.0 { 6.0 } else { v } for v in x],
+        .Selu => [SELU_SCALE * (if v > 0.0 { v } else { SELU_ALPHA * v.expm1() }) for v in x],
+        .Gelu => [v * normal_below(v) for v in x],
+        .GeluTanh => [0.5 * v * (1.0 + (ROOT_2_OVER_PI * (v + 0.044715 * v * v * v)).tanh()) for v in x],
+        .Silu => [v * sigmoid(v) for v in x], .Mish => [v * softplus(v).tanh() for v in x],
+        .Softsign => [v / (1.0 + v.abs()) for v in x], .Tanhshrink => [v - v.tanh() for v in x],
+        .Hardsigmoid => [if v <= -3.0 { 0.0 } else if v >= 3.0 { 1.0 } else { v / 6.0 + 0.5 } for v in x],
+        .Hardswish => [if v <= -3.0 { 0.0 } else if v >= 3.0 { v } else { v * (v + 3.0) / 6.0 } for v in x],
+        .Erf => [v.erf() for v in x], .Erfc => [v.erfc() for v in x],
+        .Floor => [v.floor() for v in x], .Ceil => [v.ceil() for v in x], .Round => [v.round_ties_even() for v in x], .Trunc => [v.trunc() for v in x],
+        .Sign => [signum(v) for v in x], .Frac => [v - v.trunc() for v in x], .Logit => [(v / (1.0 - v)).ln() for v in x],
+        .Lgamma => [real(log_gamma(wide(v))) for v in x], .Digamma => [real(psi(wide(v))) for v in x], .Erfinv => [real(erf_inverse(wide(v))) for v in x],
+        .Scale(k) => [v * k for v in x], .Shift(k) => [v + k for v in x], .Pow(p) => [power(v, p) for v in x],
+        .LeakyRelu(k) => [if v > 0.0 { v } else { k * v } for v in x],
+        .Elu(k) => [if v > 0.0 { v } else { k * v.expm1() } for v in x], .Celu(k) => [if v > 0.0 { v } else { k * (v / k).expm1() } for v in x],
+        .Softshrink(k) => [if v > k { v - k } else if v < -k { v + k } else { 0.0 } for v in x],
+        .Hardshrink(k) => [if v >= -k && v <= k { 0.0 } else { v } for v in x],
+        .Clamp(lo, hi) => [if v < lo { lo } else if v > hi { hi } else { v } for v in x],
+        .Hardtanh(lo, hi) => [if v < lo { lo } else if v > hi { hi } else { v } for v in x],
+        .Softplus(b, t) => [if v * b > t { v } else { softplus(v * b) / b } for v in x],
+        .Threshold(t, to) => [if v > t { v } else { to } for v in x],
+    }
+}
+@inline(always) priv fn power(x: f32, p: f32) -> f32 {
+    if p == 2.0 { return x * x }
+    if p == 0.5 { return x.sqrt() }
+    if p == 3.0 { return x * x * x }
+    x.pow(p)
+}
+
+/// The gradient of the input, from the input `x`, the output `z` and the output's gradient `d`.
+priv fn unary_slope(f: Unary, x: [f32], z: [f32], d: [f32]) -> Vec<f32> {
+    let n = x.len()
+    match f {
+        .Neg => [-v for v in d], .Abs => [d[i] * (if x[i] > 0.0 { 1.0 } else if x[i] < 0.0 { -1.0 } else { 0.0 }) for i in 0..n],
+        .Exp => [d[i] * z[i] for i in 0..n], .Exp2 => [d[i] * z[i] * 0.6931471805599453 for i in 0..n], .Expm1 => [d[i] * (z[i] + 1.0) for i in 0..n],
+        .Log => [d[i] / x[i] for i in 0..n], .Log2 => [d[i] / (x[i] * 0.6931471805599453) for i in 0..n], .Log10 => [d[i] / (x[i] * 2.302585092994046) for i in 0..n], .Log1p => [d[i] / (x[i] + 1.0) for i in 0..n],
+        .Sqrt => [d[i] / (2.0 * z[i]) for i in 0..n], .Root => [if z[i] == 0.0 { 0.0 } else { d[i] / (2.0 * z[i]) } for i in 0..n], .Rsqrt => [-0.5 * d[i] * z[i] * z[i] * z[i] for i in 0..n], .Square => [d[i] * 2.0 * x[i] for i in 0..n], .Reciprocal => [-d[i] * z[i] * z[i] for i in 0..n],
+        .Sin => [d[i] * x[i].cos() for i in 0..n], .Cos => [-d[i] * x[i].sin() for i in 0..n], .Tan => [d[i] * (1.0 + z[i] * z[i]) for i in 0..n],
+        .Asin => [d[i] / (1.0 - x[i] * x[i]).sqrt() for i in 0..n], .Acos => [-d[i] / (1.0 - x[i] * x[i]).sqrt() for i in 0..n], .Atan => [d[i] / (1.0 + x[i] * x[i]) for i in 0..n],
+        .Sinh => [d[i] * x[i].cosh() for i in 0..n], .Cosh => [d[i] * x[i].sinh() for i in 0..n], .Tanh => [d[i] * (1.0 - z[i] * z[i]) for i in 0..n],
+        .Asinh => [d[i] / (x[i] * x[i] + 1.0).sqrt() for i in 0..n], .Acosh => [d[i] / (x[i] * x[i] - 1.0).sqrt() for i in 0..n], .Atanh => [d[i] / (1.0 - x[i] * x[i]) for i in 0..n],
+        .Sinc => [if x[i] == 0.0 { 0.0 } else { d[i] * ((PI * x[i]).cos() - z[i]) / x[i] } for i in 0..n],
+        .Sigmoid => [d[i] * z[i] * (1.0 - z[i]) for i in 0..n], .LogSigmoid => [d[i] * sigmoid(-x[i]) for i in 0..n],
+        .Relu => [if x[i] > 0.0 { d[i] } else { 0.0 } for i in 0..n], .Relu6 => [if x[i] > 0.0 && x[i] < 6.0 { d[i] } else { 0.0 } for i in 0..n],
+        .Selu => [d[i] * (if x[i] > 0.0 { SELU_SCALE } else { z[i] + SELU_ALPHA * SELU_SCALE }) for i in 0..n],
+        .Gelu => [d[i] * (normal_below(x[i]) + x[i] * normal_height(x[i])) for i in 0..n],
+        .GeluTanh => [d[i] * gelu_tanh_slope(x[i]) for i in 0..n],
+        .Silu => [{ let s = sigmoid(x[i]); d[i] * s * (1.0 + x[i] * (1.0 - s)) } for i in 0..n],
+        .Mish => [{ let t = softplus(x[i]).tanh(); d[i] * (t + x[i] * sigmoid(x[i]) * (1.0 - t * t)) } for i in 0..n],
+        .Softsign => [{ let s = 1.0 + x[i].abs(); d[i] / (s * s) } for i in 0..n], .Tanhshrink => [{ let t = x[i].tanh(); d[i] * t * t } for i in 0..n],
+        .Hardsigmoid => [if x[i] > -3.0 && x[i] < 3.0 { d[i] / 6.0 } else { 0.0 } for i in 0..n],
+        .Hardswish => [if x[i] <= -3.0 { 0.0 } else if x[i] < 3.0 { d[i] * (x[i] / 3.0 + 0.5) } else { d[i] } for i in 0..n],
+        .Erf => [d[i] * 1.1283791670955126 * (-x[i] * x[i]).exp() for i in 0..n], .Erfc => [-d[i] * 1.1283791670955126 * (-x[i] * x[i]).exp() for i in 0..n],
+        .Floor | .Ceil | .Round | .Trunc | .Sign => Vec.filled(n, 0.0), .Frac => d.to_vec(), .Logit => [d[i] / (x[i] * (1.0 - x[i])) for i in 0..n],
+        .Lgamma => [d[i] * real(psi(wide(x[i]))) for i in 0..n], .Digamma => [d[i] * real(psi_slope(wide(x[i]))) for i in 0..n], .Erfinv => [d[i] * 0.886226925452758 * (z[i] * z[i]).exp() for i in 0..n],
+        .Scale(k) => [v * k for v in d], .Shift(_) => d.to_vec(), .Pow(p) => [if p == 0.0 { 0.0 } else { d[i] * p * power(x[i], p - 1.0) } for i in 0..n],
+        .LeakyRelu(k) => [if x[i] > 0.0 { d[i] } else { k * d[i] } for i in 0..n],
+        .Elu(k) => [if x[i] > 0.0 { d[i] } else { d[i] * (z[i] + k) } for i in 0..n], .Celu(k) => [if x[i] > 0.0 { d[i] } else { d[i] * (x[i] / k).exp() } for i in 0..n],
+        .Softshrink(k) | .Hardshrink(k) => [if x[i] >= -k && x[i] <= k { 0.0 } else { d[i] } for i in 0..n],
+        .Clamp(lo, hi) => [if x[i] >= lo && x[i] <= hi { d[i] } else { 0.0 } for i in 0..n], .Hardtanh(lo, hi) => [if x[i] > lo && x[i] < hi { d[i] } else { 0.0 } for i in 0..n],
+        .Softplus(b, t) => [if x[i] * b > t { d[i] } else { d[i] * sigmoid(x[i] * b) } for i in 0..n],
+        .Threshold(t, _) => [if x[i] > t { d[i] } else { 0.0 } for i in 0..n],
+    }
+}
+priv fn gelu_tanh_slope(x: f32) -> f32 {
+    let t = (ROOT_2_OVER_PI * (x + 0.044715 * x * x * x)).tanh()
+    0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * ROOT_2_OVER_PI * (1.0 + 3.0 * 0.044715 * x * x)
+}
+
+priv fn binary(f: Binary, x: [f32], y: [f32]) -> Vec<f32> {
+    let n = x.len()
+    match f {
+        .Add => [x[i] + y[i] for i in 0..n], .Sub => [x[i] - y[i] for i in 0..n], .Mul => [x[i] * y[i] for i in 0..n], .Div => [x[i] / y[i] for i in 0..n],
+        .Max => [if x[i] > y[i] || x[i] != x[i] { x[i] } else { y[i] } for i in 0..n], .Min => [if x[i] < y[i] || x[i] != x[i] { x[i] } else { y[i] } for i in 0..n],
+        .Pow => [x[i].pow(y[i]) for i in 0..n], .Atan2 => [x[i].atan2(y[i]) for i in 0..n], .Remainder => [x[i] - (x[i] / y[i]).floor() * y[i] for i in 0..n],
+        .Hypot => [x[i].hypot(y[i]) for i in 0..n],
+    }
+}
+priv fn left_slope(f: Binary, x: [f32], y: [f32], z: [f32], d: [f32]) -> Vec<f32> {
+    let n = x.len()
+    match f {
+        .Add | .Sub | .Remainder => d.to_vec(), .Mul => [d[i] * y[i] for i in 0..n], .Div => [d[i] / y[i] for i in 0..n],
+        .Max => [if x[i] > y[i] { d[i] } else if x[i] == y[i] { 0.5 * d[i] } else { 0.0 } for i in 0..n],
+        .Min => [if x[i] < y[i] { d[i] } else if x[i] == y[i] { 0.5 * d[i] } else { 0.0 } for i in 0..n],
+        .Pow => [if y[i] == 0.0 { 0.0 } else { d[i] * y[i] * x[i].pow(y[i] - 1.0) } for i in 0..n],
+        .Atan2 => [d[i] * y[i] / (x[i] * x[i] + y[i] * y[i]) for i in 0..n], .Hypot => [d[i] * x[i] / z[i] for i in 0..n],
+    }
+}
+priv fn right_slope(f: Binary, x: [f32], y: [f32], z: [f32], d: [f32]) -> Vec<f32> {
+    let n = x.len()
+    match f {
+        .Add => d.to_vec(), .Sub => [-v for v in d], .Mul => [d[i] * x[i] for i in 0..n], .Div => [-d[i] * z[i] / y[i] for i in 0..n],
+        .Max => [if x[i] < y[i] { d[i] } else if x[i] == y[i] { 0.5 * d[i] } else { 0.0 } for i in 0..n],
+        .Min => [if x[i] > y[i] { d[i] } else if x[i] == y[i] { 0.5 * d[i] } else { 0.0 } for i in 0..n],
+        .Pow => [if x[i] == 0.0 && y[i] >= 0.0 { 0.0 } else { d[i] * z[i] * x[i].ln() } for i in 0..n],
+        .Atan2 => [-d[i] * x[i] / (x[i] * x[i] + y[i] * y[i]) for i in 0..n], .Remainder => [-d[i] * (x[i] / y[i]).floor() for i in 0..n],
+        .Hypot => [d[i] * y[i] / z[i] for i in 0..n],
+    }
+}
+
+// --- On tensors ---
+
+priv fn one(mut g: Graph, x: Tensor, f: Unary) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let out = unary(f, g.nodes[a].data)
+    let dims = g.nodes[a].dims.clone()
+    let needs = g.nodes[a].needs
+    put(mut g, move out, move dims, .Unary { a, f }, needs)
+}
+priv fn two(mut g: Graph, x: Tensor, y: Tensor, f: Binary) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let b = at(g, y)?
+    let to = common(g.nodes[a].dims, g.nodes[b].dims)?
+    let one_: Vec<f32> = []
+    let two_: Vec<f32> = []
+    let out = binary(f, stretched(g.nodes[a].data, g.nodes[a].dims, to, mut one_), stretched(g.nodes[b].data, g.nodes[b].dims, to, mut two_))
+    let needs = g.nodes[a].needs || g.nodes[b].needs
+    put(mut g, move out, move to, .Binary { a, b, f }, needs)
+}
+pub fn Graph.neg(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Neg)? }
+pub fn Graph.abs(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Abs)? }
+pub fn Graph.exp(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Exp)? }
+pub fn Graph.exp2(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Exp2)? }
+pub fn Graph.expm1(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Expm1)? }
+pub fn Graph.log(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Log)? }
+pub fn Graph.log2(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Log2)? }
+pub fn Graph.log10(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Log10)? }
+pub fn Graph.log1p(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Log1p)? }
+pub fn Graph.sqrt(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Sqrt)? }
+/// `1 / sqrt(x)`.
+pub fn Graph.rsqrt(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Rsqrt)? }
+pub fn Graph.square(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Square)? }
+pub fn Graph.reciprocal(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Reciprocal)? }
+pub fn Graph.sin(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Sin)? }
+pub fn Graph.cos(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Cos)? }
+pub fn Graph.tan(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Tan)? }
+pub fn Graph.asin(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Asin)? }
+pub fn Graph.acos(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Acos)? }
+pub fn Graph.atan(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Atan)? }
+pub fn Graph.sinh(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Sinh)? }
+pub fn Graph.cosh(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Cosh)? }
+pub fn Graph.tanh(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Tanh)? }
+pub fn Graph.asinh(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Asinh)? }
+pub fn Graph.acosh(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Acosh)? }
+pub fn Graph.atanh(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Atanh)? }
+/// `sin(pi x) / (pi x)`.
+pub fn Graph.sinc(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Sinc)? }
+pub fn Graph.sigmoid(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Sigmoid)? }
+pub fn Graph.logsigmoid(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .LogSigmoid)? }
+pub fn Graph.relu(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Relu)? }
+pub fn Graph.relu6(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Relu6)? }
+pub fn Graph.selu(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Selu)? }
+pub fn Graph.gelu(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Gelu)? }
+/// `gelu` with `approximate='tanh'`.
+pub fn Graph.gelu_tanh(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .GeluTanh)? }
+pub fn Graph.silu(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Silu)? }
+pub fn Graph.mish(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Mish)? }
+pub fn Graph.softsign(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Softsign)? }
+pub fn Graph.tanhshrink(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Tanhshrink)? }
+pub fn Graph.hardsigmoid(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Hardsigmoid)? }
+pub fn Graph.hardswish(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Hardswish)? }
+pub fn Graph.erf(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Erf)? }
+pub fn Graph.erfc(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Erfc)? }
+pub fn Graph.floor(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Floor)? }
+pub fn Graph.ceil(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Ceil)? }
+/// To the nearest whole number, halves to the even one.
+pub fn Graph.round(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Round)? }
+pub fn Graph.trunc(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Trunc)? }
+pub fn Graph.sign(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Sign)? }
+pub fn Graph.frac(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Frac)? }
+pub fn Graph.logit(mut g: Graph, x: Tensor) -> Tensor fails { Error } { one(mut g, x, .Logit)? }
+/// Two tensors of shapes that broadcast.
+pub fn Graph.add(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Add)? }
+pub fn Graph.sub(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Sub)? }
+pub fn Graph.mul(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Mul)? }
+pub fn Graph.div(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Div)? }
+pub fn Graph.maximum(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Max)? }
+pub fn Graph.minimum(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Min)? }
+pub fn Graph.pow_tensor(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Pow)? }
+pub fn Graph.atan2(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Atan2)? }
+/// `x - floor(x / y) * y`, which has the sign of `y`.
+pub fn Graph.remainder(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Remainder)? }
+pub fn Graph.hypot(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { two(mut g, x, y, .Hypot)? }
+pub fn Graph.add_scalar(mut g: Graph, x: Tensor, k: f64) -> Tensor fails { Error } { one(mut g, x, .Shift(real(k)))? }
+pub fn Graph.sub_scalar(mut g: Graph, x: Tensor, k: f64) -> Tensor fails { Error } { one(mut g, x, .Shift(real(-k)))? }
+pub fn Graph.mul_scalar(mut g: Graph, x: Tensor, k: f64) -> Tensor fails { Error } { one(mut g, x, .Scale(real(k)))? }
+pub fn Graph.div_scalar(mut g: Graph, x: Tensor, k: f64) -> Tensor fails { Error } { one(mut g, x, .Scale(real(1.0 / k)))? }
+/// Every element to the power `p`.
+pub fn Graph.pow(mut g: Graph, x: Tensor, p: f64) -> Tensor fails { Error } { one(mut g, x, .Pow(real(p)))? }
+/// `x + w * (y - x)`.
+pub fn Graph.lerp(mut g: Graph, x: Tensor, y: Tensor, w: f64) -> Tensor fails { Error } { let d = g.sub(y, x)?; let s = g.mul_scalar(d, w)?; g.add(x, s)? }
+pub fn Graph.leaky_relu(mut g: Graph, x: Tensor, negative_slope: f64 = 0.01) -> Tensor fails { Error } { one(mut g, x, .LeakyRelu(real(negative_slope)))? }
+pub fn Graph.elu(mut g: Graph, x: Tensor, alpha: f64 = 1.0) -> Tensor fails { Error } { one(mut g, x, .Elu(real(alpha)))? }
+pub fn Graph.celu(mut g: Graph, x: Tensor, alpha: f64 = 1.0) -> Tensor fails { Error } { one(mut g, x, .Celu(real(alpha)))? }
+pub fn Graph.softshrink(mut g: Graph, x: Tensor, lambda: f64 = 0.5) -> Tensor fails { Error } { one(mut g, x, .Softshrink(real(lambda)))? }
+pub fn Graph.hardshrink(mut g: Graph, x: Tensor, lambda: f64 = 0.5) -> Tensor fails { Error } { one(mut g, x, .Hardshrink(real(lambda)))? }
+pub fn Graph.clamp(mut g: Graph, x: Tensor, min: Option<f64> = .None, max: Option<f64> = .None) -> Tensor fails { Error } { one(mut g, x, .Clamp(real(min ?? -std.f64.INFINITY), real(max ?? std.f64.INFINITY)))? }
+pub fn Graph.hardtanh(mut g: Graph, x: Tensor, min_val: f64 = -1.0, max_val: f64 = 1.0) -> Tensor fails { Error } { one(mut g, x, .Hardtanh(real(min_val), real(max_val)))? }
+pub fn Graph.softplus(mut g: Graph, x: Tensor, beta: f64 = 1.0, threshold: f64 = 20.0) -> Tensor fails { Error } { one(mut g, x, .Softplus(real(beta), real(threshold)))? }
+pub fn Graph.threshold(mut g: Graph, x: Tensor, threshold: f64, value: f64) -> Tensor fails { Error } { one(mut g, x, .Threshold(real(threshold), real(value)))? }
+/// Gated linear unit: the first half along `dim` times the sigmoid of the second half.
+pub fn Graph.glu(mut g: Graph, x: Tensor, dim: i64 = -1) -> Tensor fails { Error } {
+    let parts = g.chunk(x, 2, dim)?
+    if parts.len() != 2 || g.shape(parts[0])? != g.shape(parts[1])? { fail Error.BadArgument { name: "dim" } }
+    let s = g.sigmoid(parts[1])?
+    g.mul(parts[0], s)?
+}
+/// Leaky ReLU with a trained slope, one for all channels or one each (along dimension 1).
+pub fn Graph.prelu(mut g: Graph, x: Tensor, weight: Tensor) -> Tensor fails { Error } {
+    let rank = g.shape(x)?.len()
+    let k = g.numel(weight)?
+    let dims: Vec<u64> = [if i == 1 { k } else { 1 } for i in 0..rank]
+    let w = if k == 1 { weight } else { view_as(mut g, weight, dims)? }
+    let neg = minimum_zero(mut g, x)?
+    let pos = g.relu(x)?
+    let scaled = g.mul(neg, w)?
+    g.add(pos, scaled)?
+}
+priv fn minimum_zero(mut g: Graph, x: Tensor) -> Tensor fails { Error } { let r = g.relu(x)?; g.sub(x, r)? }
+
+/// Where `mask` is true the element of `x`, otherwise that of `y`. `mask` has the common shape.
+pub fn Graph.where_(mut g: Graph, mask: [bool], x: Tensor, y: Tensor) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let b = at(g, y)?
+    let to = common(g.nodes[a].dims, g.nodes[b].dims)?
+    if mask.len() != count(to) { fail Error.Shape { left: move to, right: [mask.len()] } }
+    let p = spread(g.nodes[a].data, g.nodes[a].dims, to)
+    let q = spread(g.nodes[b].data, g.nodes[b].dims, to)
+    let out: Vec<f32> = [if mask[i] { p[i] } else { q[i] } for i in 0..mask.len()]
+    let needs = g.nodes[a].needs || g.nodes[b].needs
+    put(mut g, move out, move to, .Where { a, b, mask: mask.to_vec() }, needs)
+}
+/// Puts `value` wherever `mask` is true.
+pub fn Graph.masked_fill(mut g: Graph, x: Tensor, mask: [bool], value: f64) -> Tensor fails { Error } { let v = g.scalar(value); g.where_(mask, v, x)? }

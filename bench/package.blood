@@ -6,7 +6,7 @@ Package {
         Dep { name: "arr" },
         Dep { name: "df" },
         Dep { name: "learn" },
-        Dep { name: "tensor" },
+        Dep { name: "torch" },
         Dep { name: "csv", source: .Blood },
         Dep { name: "blas", source: .Blood },
         Dep { name: "blas.cblas", source: .Blood, allow_ffi: true },

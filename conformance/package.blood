@@ -3,5 +3,5 @@ Package {
     name: "conform"
     version: "0.1.0"
     entry: "conform.main"
-    deps: [Dep { name: "arr" }, Dep { name: "df" }, Dep { name: "learn" }, Dep { name: "csv", source: .Blood }]
+    deps: [Dep { name: "arr" }, Dep { name: "df" }, Dep { name: "learn" }, Dep { name: "torch" }, Dep { name: "torch64" }, Dep { name: "blas", source: .Blood }, Dep { name: "csv", source: .Blood }]
 }

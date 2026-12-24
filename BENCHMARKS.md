@@ -26,9 +26,9 @@ blood build bench.main --release -o /tmp/bench && /tmp/bench       # everything
 | frame sort 1M | 188.28 | 27.08 |  |
 | frame join 1M x 1000 | 10.42 | 14.56 |  |
 | frame filter 1M | 3.83 | 4.08 |  |
-| tensor train step 256x64x64 | 5.67 | 4.20 |  |
+| torch train step 256x64x64 | 5.67 | 4.20 |  |
 | array matmul 500x500 (Accelerate) | 0.60 | 0.31 |  |
-| tensor train step 256x64x64 (Accelerate) | 0.15 | 0.09 |  |
+| torch train step 256x64x64 (Accelerate) | 0.15 | 0.09 |  |
 
 Notes:
 
@@ -138,3 +138,32 @@ DIR`, then `bench models DIR`.
 Both sides gave the same results to the digits compared, with three exceptions. Logistic regression stops at
 scikit-learn's default tolerance there and at the exact answer here. The Gaussian mixture is cut
 off after 10 rounds from different starting weights. Random forests draw different random numbers.
+
+## Against PyTorch
+
+PyTorch 2.16.0 on the CPU, same machine and the same data, 32-bit floats, median of 15 runs in milliseconds.
+`torch` uses one thread, apart from matrix products, which both sides give to Apple's Accelerate. To
+repeat: `python bench/torch_bench.py 1`, then `bench tensors`.
+
+| Case | `torch` | PyTorch, 1 thread | PyTorch, all threads |
+|---|---:|---:|---:|
+| add, 1000x1000 + 1000 | 0.53 | 0.08 | 0.08 |
+| exp, 1M | 1.98 | 0.71 | 0.27 |
+| gelu, 1M | 5.78 | 0.45 | 0.17 |
+| softmax, 1000x1000 | 1.80 | 1.08 | 0.36 |
+| sum over rows, 1000x1000 | 0.08 | 0.04 | 0.07 |
+| permute, 100x100x100 | 0.58 | 0.57 | 0.19 |
+| sort, 1M | 86.21 | 40.31 | 40.31 |
+| matmul, 512x512 | 0.11 | 0.11 | 0.11 |
+| conv2d 3x3, 16x32x32x32 | 3.65 | 1.28 | 0.61 |
+| max_pool2d, 32x32x64x64 | 9.34 | 6.64 | 2.02 |
+| layer_norm, 1000x1000 | 0.35 | 0.22 | 0.10 |
+| cross_entropy, 10000x100 | 1.94 | 0.96 | 0.42 |
+| MLP step, 784-256-10, batch 128, Adam | 0.69 | 0.53 | 1.30 |
+| CNN step, 2 conv layers, batch 32 | 6.27 | 3.80 | 3.08 |
+| LSTM step, 32 steps, hidden 64 | 3.43 | 2.51 | 6.32 |
+| Transformer layer step, 16x64x128 | 7.47 | 4.66 | 5.19 |
+
+The steps include the gradients, and for the first two networks Adam. PyTorch is faster at almost
+everything: its loops use hand-written vector code, while `gelu`, `exp` and pooling here handle one
+element at a time. Results without random starting weights agreed.

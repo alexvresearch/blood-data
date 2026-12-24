@@ -1,0 +1,563 @@
+// Made by scripts/double.py from blood-torch/optim.blood; change that file instead.
+/// `torch.optim`: ways to change parameters after `backward`, and schedules for the learning rate.
+namespace torch64
+
+/// The method and its settings; missing ones have PyTorch's defaults.
+@derive(Copy, std.Eq, std.Show)
+pub enum Method {
+    Sgd { momentum: f64 = 0.0, dampening: f64 = 0.0, nesterov: bool = false },
+    Adam { beta1: f64 = 0.9, beta2: f64 = 0.999, eps: f64 = 1e-8, amsgrad: bool = false },
+    /// Adam with weight decay applied to the parameter itself.
+    AdamW { beta1: f64 = 0.9, beta2: f64 = 0.999, eps: f64 = 1e-8, amsgrad: bool = false },
+    Adamax { beta1: f64 = 0.9, beta2: f64 = 0.999, eps: f64 = 1e-8 },
+    NAdam { beta1: f64 = 0.9, beta2: f64 = 0.999, eps: f64 = 1e-8, momentum_decay: f64 = 0.004 },
+    RAdam { beta1: f64 = 0.9, beta2: f64 = 0.999, eps: f64 = 1e-8 },
+    Adagrad { lr_decay: f64 = 0.0, initial: f64 = 0.0, eps: f64 = 1e-10 },
+    Adadelta { rho: f64 = 0.9, eps: f64 = 1e-6 },
+    RMSprop { alpha: f64 = 0.99, eps: f64 = 1e-8, momentum: f64 = 0.0, centered: bool = false },
+    Rprop { eta_minus: f64 = 0.5, eta_plus: f64 = 1.2, step_min: f64 = 1e-6, step_max: f64 = 50.0 },
+    Asgd { lambd: f64 = 1e-4, alpha: f64 = 0.75, t0: f64 = 1e6 },
+    Adafactor { eps2: f64 = 1e-3, clip: f64 = 1.0, decay: f64 = -0.8 },
+    /// Steps of near equal size in every direction, for the matrices inside a network; use another
+    /// method for everything else. PyTorch rounds to 16 bits inside this one; here nothing is rounded.
+    Muon { momentum: f64 = 0.95, nesterov: bool = true, eps: f64 = 1e-7, ns_steps: u64 = 5 },
+}
+/// The learning rate PyTorch starts from if none is given.
+pub fn Method.usual_lr(m: Method) -> f64 {
+    match m { .Adagrad { .. } | .RMSprop { .. } | .Rprop { .. } | .Asgd { .. } | .Adafactor { .. } => 0.01, .Adadelta { .. } => 1.0, .Adamax { .. } | .NAdam { .. } => 0.002, _ => 0.001 }
+}
+/// What is remembered about one parameter.
+priv struct Memory { step: u64, a: Vec<f64>, b: Vec<f64>, c: Vec<f64>, k: f64, j: f64 }
+pub struct Optimizer {
+    pub method: Method, pub lr: f64, pub weight_decay: f64,
+    /// Climb instead of descending.
+    pub maximize: bool,
+    priv params: Vec<Tensor>, priv memory: Vec<Memory>,
+}
+pub fn Optimizer.new(params: [Tensor], method: Method, lr: Option<f64> = .None, weight_decay: Option<f64> = .None, maximize: bool = false) -> Optimizer fails { Error } {
+    let rate = lr ?? method.usual_lr()
+    let usual_decay = match method { .AdamW { .. } => 0.01, .Muon { .. } => 0.1, _ => 0.0 }
+    let w = weight_decay ?? usual_decay
+    if rate < 0.0 || w < 0.0 { fail Error.BadArgument { name: "lr" } }
+    if method is .Sgd { momentum, dampening, nesterov } { if nesterov && (momentum <= 0.0 || dampening != 0.0) { fail Error.BadArgument { name: "nesterov" } } }
+    let memory: Vec<Memory> = [Memory { step: 0, a: [], b: [], c: [], k: 0.0, j: 0.0 } for _ in params]
+    Optimizer { method, lr: rate, weight_decay: w, maximize, params: params.to_vec(), memory: move memory }
+}
+/// The smoothed parameter an ASGD keeps.
+pub fn Optimizer.averaged(o: Optimizer, i: u64) -> [f64] from { o } { o.memory[i].a.view_of() }
+priv fn blank(n: u64, x: f64 = 0.0) -> Vec<f64> { Vec.filled(n, real(x)) }
+/// `m = beta * m + (1 - beta) * g`, or of the square of `g`.
+priv fn smooth(mut m: Vec<f64>, g: [f64], beta: f64, squared: bool) {
+    let b = real(beta)
+    let r = real(1.0 - beta)
+    if squared { for i in 0..g.len() { m[i] = m[i] * b + r * g[i] * g[i] } } else { for i in 0..g.len() { m[i] = m[i] + r * (g[i] - m[i]) } }
+}
+/// Changes every parameter that has a gradient.
+pub fn Optimizer.step(mut o: Optimizer, mut g: Graph) fails { Error } {
+    for i in 0..o.params.len() {
+        let v = o.params[i]
+        let .Some(raw) = g.grad(v)? else { continue }
+        let d: Vec<f64> = if o.maximize { [-x for x in raw] } else { raw.to_vec() }
+        let id = at(g, v)?
+        if !g.nodes[id].needs { continue }
+        let dims = g.nodes[id].dims.clone()
+        if o.method is .Muon { .. } { if dims.len() != 2 { fail Error.BadArgument { name: "params" } } }
+        o.memory[i].step = o.memory[i].step + 1
+        move_by(o.method, o.lr, o.weight_decay, mut o.memory[i], mut g.nodes[id].data, move d, dims)
+    }
+}
+priv fn move_by(m: Method, lr: f64, decay: f64, mut s: Memory, mut p: Vec<f64>, move d: Vec<f64>, dims: [u64]) {
+    let n = p.len()
+    let t = s.step.to_f64()
+    let first = s.step == 1
+    let decoupled = match m { .AdamW { .. } | .Adafactor { .. } | .Muon { .. } => true, _ => false }
+    // Adafactor measures the parameter before it is made smaller.
+    let size = 0.0
+    if m is .Adafactor { .. } { for x in p { size = size + wide(x) * wide(x) } }
+    if decoupled { if decay != 0.0 { let k = real(1.0 - lr * decay); for i in 0..n { p[i] = p[i] * k } } }
+    else if decay != 0.0 { let k = real(decay); for i in 0..n { d[i] = d[i] + k * p[i] } }
+    match m {
+        .Sgd { momentum, dampening, nesterov } => {
+            let r = real(lr)
+            if momentum == 0.0 { for i in 0..n { p[i] = p[i] - r * d[i] }; return }
+            let mu = real(momentum)
+            let new = real(1.0 - dampening)
+            if first { s.a = d.clone() } else { for i in 0..n { s.a[i] = mu * s.a[i] + new * d[i] } }
+            if nesterov { for i in 0..n { p[i] = p[i] - r * (d[i] + mu * s.a[i]) } } else { for i in 0..n { p[i] = p[i] - r * s.a[i] } }
+        }
+        .Adam { beta1, beta2, eps, amsgrad } | .AdamW { beta1, beta2, eps, amsgrad } => {
+            if first { s.a = blank(n); s.b = blank(n); if amsgrad { s.c = blank(n) } }
+            smooth(mut s.a, d, beta1, false)
+            smooth(mut s.b, d, beta2, true)
+            let r = real(lr / (1.0 - beta1.pow(t)))
+            let root = real((1.0 - beta2.pow(t)).sqrt())
+            let e = real(eps)
+            if amsgrad { for i in 0..n { if s.b[i] > s.c[i] { s.c[i] = s.b[i] }; p[i] = p[i] - r * s.a[i] / (s.c[i].sqrt() / root + e) } }
+            else { for i in 0..n { p[i] = p[i] - r * s.a[i] / (s.b[i].sqrt() / root + e) } }
+        }
+        .Adamax { beta1, beta2, eps } => {
+            if first { s.a = blank(n); s.b = blank(n) }
+            smooth(mut s.a, d, beta1, false)
+            let r = real(lr / (1.0 - beta1.pow(t)))
+            let b = real(beta2)
+            let e = real(eps)
+            for i in 0..n { let u = s.b[i] * b; let w = d[i].abs() + e; s.b[i] = if u > w { u } else { w }; p[i] = p[i] - r * s.a[i] / s.b[i] }
+        }
+        .NAdam { beta1, beta2, eps, momentum_decay } => {
+            if first { s.a = blank(n); s.b = blank(n); s.k = 1.0 }
+            let mu = beta1 * (1.0 - 0.5 * (0.96f64).pow(t * momentum_decay))
+            let next = beta1 * (1.0 - 0.5 * (0.96f64).pow((t + 1.0) * momentum_decay))
+            s.k = s.k * mu
+            smooth(mut s.a, d, beta1, false)
+            smooth(mut s.b, d, beta2, true)
+            let c = real(1.0 - beta2.pow(t))
+            let x = real(lr * (1.0 - mu) / (1.0 - s.k))
+            let y = real(lr * next / (1.0 - s.k * next))
+            let e = real(eps)
+            for i in 0..n { let u = (s.b[i] / c).sqrt() + e; p[i] = p[i] - x * d[i] / u - y * s.a[i] / u }
+        }
+        .RAdam { beta1, beta2, eps } => {
+            if first { s.a = blank(n); s.b = blank(n) }
+            smooth(mut s.a, d, beta1, false)
+            smooth(mut s.b, d, beta2, true)
+            let r = lr / (1.0 - beta1.pow(t))
+            let c = 1.0 - beta2.pow(t)
+            let most = 2.0 / (1.0 - beta2) - 1.0
+            let now = most - 2.0 * t * beta2.pow(t) / c
+            if now > 5.0 {
+                let k = real(r * ((now - 4.0) * (now - 2.0) * most / ((most - 4.0) * (most - 2.0) * now)).sqrt() * c.sqrt())
+                let e = real(eps)
+                for i in 0..n { p[i] = p[i] - k * s.a[i] / (s.b[i].sqrt() + e) }
+            } else { let k = real(r); for i in 0..n { p[i] = p[i] - k * s.a[i] } }
+        }
+        .Adagrad { lr_decay, initial, eps } => {
+            if first { s.a = blank(n, initial) }
+            let r = real(lr / (1.0 + (t - 1.0) * lr_decay))
+            let e = real(eps)
+            for i in 0..n { s.a[i] = s.a[i] + d[i] * d[i]; p[i] = p[i] - r * d[i] / (s.a[i].sqrt() + e) }
+        }
+        .Adadelta { rho, eps } => {
+            if first { s.a = blank(n); s.b = blank(n) }
+            smooth(mut s.a, d, rho, true)
+            let e = real(eps)
+            let r = real(lr)
+            let k = real(rho)
+            let q = real(1.0 - rho)
+            for i in 0..n {
+                let u = (s.b[i] + e).sqrt() / (s.a[i] + e).sqrt() * d[i]
+                s.b[i] = s.b[i] * k + q * u * u
+                p[i] = p[i] - r * u
+            }
+        }
+        .RMSprop { alpha, eps, momentum, centered } => {
+            if first { s.a = blank(n); s.b = blank(n); s.c = blank(n) }
+            smooth(mut s.a, d, alpha, true)
+            if centered { smooth(mut s.b, d, alpha, false) }
+            let e = real(eps)
+            let r = real(lr)
+            let mu = real(momentum)
+            for i in 0..n {
+                let v = if centered { s.a[i] - s.b[i] * s.b[i] } else { s.a[i] }
+                let u = d[i] / (v.sqrt() + e)
+                if momentum > 0.0 { s.c[i] = mu * s.c[i] + u; u = s.c[i] }
+                p[i] = p[i] - r * u
+            }
+        }
+        .Rprop { eta_minus, eta_plus, step_min, step_max } => {
+            if first { s.a = blank(n); s.b = blank(n, lr) }
+            for i in 0..n {
+                let turn = d[i] * s.a[i]
+                let k = if turn > 0.0 { real(eta_plus) } else if turn < 0.0 { real(eta_minus) } else { 1.0 }
+                let w = s.b[i] * k
+                s.b[i] = if w < real(step_min) { real(step_min) } else if w > real(step_max) { real(step_max) } else { w }
+                let u: f64 = if turn < 0.0 { 0.0 } else { d[i] }
+                p[i] = p[i] - signum(u) * s.b[i]
+                s.a[i] = u
+            }
+        }
+        .Asgd { lambd, alpha, t0 } => {
+            if first { s.a = blank(n); s.k = lr; s.j = 1.0 }
+            let shrink = real(1.0 - lambd * s.k)
+            let r = real(s.k)
+            for i in 0..n { p[i] = p[i] * shrink - r * d[i] }
+            if s.j == 1.0 { s.a = p.clone() } else { let k = real(s.j); for i in 0..n { s.a[i] = s.a[i] + (p[i] - s.a[i]) * k } }
+            s.k = lr / (1.0 + lambd * lr * t).pow(alpha)
+            s.j = 1.0 / std.f64.max(1.0, t - t0)
+        }
+        .Muon { momentum, nesterov, eps, ns_steps } => {
+            let rows = dims[0]
+            let cols = n / rows
+            if first { s.a = blank(n) }
+            smooth(mut s.a, d, momentum, false)
+            let mu = real(momentum)
+            let u: Vec<f64> = if nesterov { [d[i] + mu * (s.a[i] - d[i]) for i in 0..n] } else { s.a.clone() }
+            let q = straightened(u, rows, cols, ns_steps, eps)
+            let r = real(lr * std.f64.max(1.0, rows.to_f64() / cols.to_f64()).sqrt())
+            for i in 0..n { p[i] = p[i] - r * q[i] }
+        }
+        .Adafactor { eps2, clip, decay: slope } => {
+            // Large tables remember the squares only by row and column.
+            let eps1 = 1.1920928955078125e-07
+            let one_minus = t.pow(slope)
+            let r = std.f64.max(eps2, size.sqrt() / n.to_f64().sqrt()) * std.f64.min(lr, 1.0 / t.sqrt())
+            let u: Vec<f64> = []
+            if dims.len() > 1 {
+                let cols = dims[dims.len() - 1]
+                let rows = dims[dims.len() - 2]
+                let tables = n / (rows * cols)
+                if first { s.a = blank(tables * rows); s.b = blank(tables * cols) }
+                let by_row: Vec<f64> = Vec.filled(tables * rows, 0.0)
+                let by_col: Vec<f64> = Vec.filled(tables * cols, 0.0)
+                for i in 0..n { let q = wide(d[i]) * wide(d[i]); by_row[i / cols] = by_row[i / cols] + q / cols.to_f64(); let c = i / (rows * cols) * cols + i % cols; by_col[c] = by_col[c] + q / rows.to_f64() }
+                for i in 0..by_row.len() { s.a[i] = real(wide(s.a[i]) + one_minus * (by_row[i] - wide(s.a[i]))) }
+                for i in 0..by_col.len() { s.b[i] = real(wide(s.b[i]) + one_minus * (by_col[i] - wide(s.b[i]))) }
+                for i in 0..n {
+                    let table_ = i / (rows * cols)
+                    let mean = 0.0
+                    if i % (rows * cols) == 0 { s.k = 0.0; for q in 0..rows { s.k = s.k + wide(s.a[table_ * rows + q]) / rows.to_f64() } }
+                    mean = std.f64.max(s.k, eps1)
+                    let v = wide(s.a[i / cols]) * wide(s.b[table_ * cols + i % cols]) / mean
+                    u.push(real(wide(d[i]) / std.f64.max(v, eps1 * eps1).sqrt()))
+                }
+            } else {
+                if first { s.a = blank(n) }
+                for i in 0..n { s.a[i] = real(wide(s.a[i]) + one_minus * (wide(d[i]) * wide(d[i]) - wide(s.a[i]))); u.push(real(wide(d[i]) / std.f64.max(wide(s.a[i]), eps1 * eps1).sqrt())) }
+            }
+            let length = 0.0
+            for x in u { length = length + wide(x) * wide(x) }
+            let k = real(r / std.f64.max(1.0, length.sqrt() / (n.to_f64().sqrt() * clip)))
+            for i in 0..n { p[i] = p[i] - k * u[i] }
+        }
+    }
+}
+
+/// Brings all singular values of a matrix near 1, by a few steps of Newton and Schulz.
+priv fn straightened(u: [f64], rows: u64, cols: u64, steps: u64, eps: f64) -> Vec<f64> {
+    let flip = rows > cols
+    let r = if flip { cols } else { rows }
+    let c = if flip { rows } else { cols }
+    let x: Vec<f64> = [wide(if flip { u[(i % c) * cols + i / c] } else { u[i] }) for i in 0..r * c]
+    let size = 0.0
+    for v in x { size = size + v * v }
+    size = std.f64.max(size.sqrt(), eps)
+    for i in 0..x.len() { x[i] = x[i] / size }
+    for _ in 0..steps {
+        let gram: Vec<f64> = Vec.filled(r * r, 0.0)
+        for i in 0..r { for j in 0..r { let s = 0.0; for k in 0..c { s = s + x[i * c + k] * x[j * c + k] }; gram[i * r + j] = s } }
+        let mix: Vec<f64> = Vec.filled(r * r, 0.0)
+        for i in 0..r { for j in 0..r { let s = 0.0; for k in 0..r { s = s + gram[i * r + k] * gram[k * r + j] }; mix[i * r + j] = -4.775 * gram[i * r + j] + 2.0315 * s } }
+        let next: Vec<f64> = [3.4445 * v for v in x]
+        for i in 0..r { for k in 0..r { let m = mix[i * r + k]; for j in 0..c { next[i * c + j] = next[i * c + j] + m * x[k * c + j] } } }
+        x = move next
+    }
+    [real(if flip { x[(i % cols) * c + i / cols] } else { x[i] }) for i in 0..rows * cols]
+}
+
+/// `torch.optim.LBFGS`: steps along a direction learnt from past gradients, for smooth losses and all
+/// data at once.
+pub struct Lbfgs {
+    pub lr: f64 = 1.0, pub max_iter: u64 = 20, pub max_eval: Option<u64> = .None, pub tolerance_grad: f64 = 1e-7, pub tolerance_change: f64 = 1e-9, pub history_size: u64 = 100,
+    /// Search along each direction for a step that meets the strong Wolfe conditions.
+    pub strong_wolfe: bool = false,
+    /// What it has learnt so far; leave it out.
+    pub past: Curvature = Curvature {},
+}
+pub struct Curvature { priv s: Vec<Vec<f64>> = [], priv y: Vec<Vec<f64>> = [], priv d: Vec<f64> = [], priv old: Vec<f64> = [], priv scale: f64 = 1.0, priv t: f64 = 0.0, priv iter: u64 = 0 }
+priv fn gather_all(g: Graph, params: [Tensor], grad: bool) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = []
+    for p in params {
+        if !grad { for x in g.values(p)? { out.push(wide(x)) }; continue }
+        if g.grad(p)? is .Some(d) { for x in d { out.push(wide(x)) } } else { for _ in 0..g.numel(p)? { out.push(0.0) } }
+    }
+    move out
+}
+priv fn place_all(mut g: Graph, params: [Tensor], x: [f64], d: [f64], t: f64) fails { Error } {
+    let k: u64 = 0
+    for p in params { let n = g.numel(p)?; let v: Vec<f64> = [real(x[k + i] + t * d[k + i]) for i in 0..n]; g.assign(p, v)?; k = k + n }
+}
+priv fn along_all(a: [f64], b: [f64]) -> f64 { let s = 0.0; for i in 0..a.len() { s = s + a[i] * b[i] }; s }
+priv fn widest(a: [f64]) -> f64 { let m = 0.0; for x in a { m = std.f64.max(m, x.abs()) }; m }
+/// Runs up to `max_iter` steps. `loss` builds the loss from the parameters. Gives the loss before the
+/// first step.
+pub fn Lbfgs.step<E>(mut o: Lbfgs, mut g: Graph, params: [Tensor], loss: (mut Graph) -> Tensor fails E) -> f64 needs { blas.Blas } fails { Error, blas.Error, E } {
+    let most = o.max_eval ?? o.max_iter * 5 / 4
+    let (first, grad) = measure<E>(mut g, params, loss)?
+    let now = first
+    let evals: u64 = 1
+    if widest(grad) <= o.tolerance_grad { return first }
+    for _ in 0..o.max_iter {
+        o.past.iter = o.past.iter + 1
+        if o.past.iter == 1 { o.past.d = [-x for x in grad]; o.past.scale = 1.0; o.past.s = []; o.past.y = [] } else {
+            let y: Vec<f64> = [grad[i] - o.past.old[i] for i in 0..grad.len()]
+            let s: Vec<f64> = [x * o.past.t for x in o.past.d]
+            let ys = along_all(y, s)
+            if ys > 1e-10 {
+                if o.past.s.len() == o.history_size { let _ = o.past.s.remove(0) ?? []; let _ = o.past.y.remove(0) ?? [] }
+                o.past.scale = ys / along_all(y, y)
+                o.past.s.push(move s)
+                o.past.y.push(move y)
+            }
+            let q: Vec<f64> = [-x for x in grad]
+            let n = o.past.s.len()
+            let al: Vec<f64> = [0.0f64 for _ in 0..n]
+            for j in 0..n { let i = n - 1 - j; al[i] = along_all(o.past.s[i], q) / along_all(o.past.y[i], o.past.s[i]); for k in 0..q.len() { q[k] = q[k] - al[i] * o.past.y[i][k] } }
+            for k in 0..q.len() { q[k] = q[k] * o.past.scale }
+            for i in 0..n { let b = along_all(o.past.y[i], q) / along_all(o.past.y[i], o.past.s[i]); for k in 0..q.len() { q[k] = q[k] + o.past.s[i][k] * (al[i] - b) } }
+            o.past.d = move q
+        }
+        o.past.old = grad.clone()
+        let before = now
+        let size = 0.0
+        for x in grad { size = size + x.abs() }
+        o.past.t = if o.past.iter == 1 { std.f64.min(1.0, 1.0 / size) * o.lr } else { o.lr }
+        let slope = along_all(grad, o.past.d)
+        if slope > -o.tolerance_change { break }
+        let x = gather_all(g, params, false)?
+        let used: u64 = 1
+        if o.strong_wolfe {
+            let r = wolfe<E>(mut g, params, loss, x, o.past.t, o.past.d, now, grad, slope, o.tolerance_change)?
+            now = r.loss
+            grad = r.grad.clone()
+            o.past.t = r.t
+            used = r.evals
+            place_all(mut g, params, x, o.past.d, o.past.t)?
+        } else {
+            place_all(mut g, params, x, o.past.d, o.past.t)?
+            let (l, e) = measure<E>(mut g, params, loss)?
+            now = l
+            grad = move e
+        }
+        evals = evals + used
+        if evals >= most || widest(grad) <= o.tolerance_grad || widest(o.past.d) * o.past.t.abs() <= o.tolerance_change || (now - before).abs() < o.tolerance_change { break }
+    }
+    first
+}
+priv fn measure<E>(mut g: Graph, params: [Tensor], loss: (mut Graph) -> Tensor fails E) -> (f64, Vec<f64>) needs { blas.Blas } fails { Error, blas.Error, E } {
+    g.zero_grad()
+    let l = loss(mut g)?
+    g.backward(l)?
+    (g.item(l)?, gather_all(g, params, true)?)
+}
+priv struct Spot { t: f64, loss: f64, grad: Vec<f64>, slope: f64 }
+priv struct Landing { t: f64, loss: f64, grad: Vec<f64>, evals: u64 }
+/// The lowest point of the cubic through two points with these slopes, kept inside `lo..hi`.
+priv fn cubic_low(a: (f64, f64, f64), b: (f64, f64, f64), bounds: Option<(f64, f64)>) -> f64 {
+    let (lo, hi) = bounds ?? (if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) })
+    let u = a.2 + b.2 - 3.0 * (a.1 - b.1) / (a.0 - b.0)
+    let q = u * u - a.2 * b.2
+    if q < 0.0 { return (lo + hi) / 2.0 }
+    let r = q.sqrt()
+    let m = if a.0 <= b.0 { b.0 - (b.0 - a.0) * ((b.2 + r - u) / (b.2 - a.2 + 2.0 * r)) } else { a.0 - (a.0 - b.0) * ((a.2 + r - u) / (a.2 - b.2 + 2.0 * r)) }
+    std.f64.min(std.f64.max(m, lo), hi)
+}
+priv fn wolfe<E>(mut g: Graph, params: [Tensor], loss: (mut Graph) -> Tensor fails E, x: [f64], start: f64, d: [f64], f0: f64, g0: [f64], s0: f64, tol: f64) -> Landing needs { blas.Blas } fails { Error, blas.Error, E } {
+    let c1 = 1e-4
+    let c2 = 0.9
+    let size = widest(d)
+    let t = start
+    place_all(mut g, params, x, d, t)?
+    let (f, e) = measure<E>(mut g, params, loss)?
+    let slope = along_all(e, d)
+    let evals: u64 = 1
+    let last = Spot { t: 0.0, loss: f0, grad: g0.to_vec(), slope: s0 }
+    let here = Spot { t, loss: f, grad: move e, slope }
+    let ends: Vec<Spot> = []
+    let done = false
+    let turns: u64 = 0
+    while turns < 25 {
+        if here.loss > f0 + c1 * here.t * s0 || (turns > 1 && here.loss >= last.loss) { ends = [copy_spot(last), copy_spot(here)]; break }
+        if here.slope.abs() <= -c2 * s0 { ends = [copy_spot(here)]; done = true; break }
+        if here.slope >= 0.0 { ends = [copy_spot(last), copy_spot(here)]; break }
+        let next = cubic_low((last.t, last.loss, last.slope), (here.t, here.loss, here.slope), .Some((here.t + 0.01 * (here.t - last.t), here.t * 10.0)))
+        last = copy_spot(here)
+        place_all(mut g, params, x, d, next)?
+        let (f, e) = measure<E>(mut g, params, loss)?
+        let sl = along_all(e, d)
+        here = Spot { t: next, loss: f, grad: move e, slope: sl }
+        evals = evals + 1
+        turns = turns + 1
+    }
+    if ends.is_empty() { ends = [Spot { t: 0.0, loss: f0, grad: g0.to_vec(), slope: s0 }, copy_spot(here)] }
+    let stuck = false
+    let (low, high): (u64, u64) = if ends.len() == 1 || ends[0].loss <= ends[1].loss { (0, 1) } else { (1, 0) }
+    while !done && turns < 25 {
+        if (ends[1].t - ends[0].t).abs() * size < tol { break }
+        let next = cubic_low((ends[0].t, ends[0].loss, ends[0].slope), (ends[1].t, ends[1].loss, ends[1].slope), .None)
+        let lo = std.f64.min(ends[0].t, ends[1].t)
+        let hi = std.f64.max(ends[0].t, ends[1].t)
+        let edge = 0.1 * (hi - lo)
+        if std.f64.min(hi - next, next - lo) < edge {
+            if stuck || next >= hi || next <= lo { next = if (next - hi).abs() < (next - lo).abs() { hi - edge } else { lo + edge }; stuck = false } else { stuck = true }
+        } else { stuck = false }
+        place_all(mut g, params, x, d, next)?
+        let (f, e) = measure<E>(mut g, params, loss)?
+        let sl = along_all(e, d)
+        let new = Spot { t: next, loss: f, grad: move e, slope: sl }
+        evals = evals + 1
+        turns = turns + 1
+        if f > f0 + c1 * next * s0 || f >= ends[low].loss {
+            ends[high] = move new
+            if ends[0].loss <= ends[1].loss { low = 0; high = 1 } else { low = 1; high = 0 }
+        } else {
+            if sl.abs() <= -c2 * s0 { done = true } else if sl * (ends[high].t - ends[low].t) >= 0.0 { ends[high] = copy_spot(ends[low]) }
+            ends[low] = move new
+        }
+    }
+    let b = copy_spot(ends[low])
+    Landing { t: b.t, loss: b.loss, grad: b.grad.clone(), evals }
+}
+priv fn copy_spot(s: Spot) -> Spot { Spot { t: s.t, loss: s.loss, grad: s.grad.clone(), slope: s.slope } }
+
+// --- Gradient clipping and averages ---
+
+/// The norm of all gradients together.
+pub fn Graph.grad_norm(g: Graph, params: [Tensor], norm_type: f64 = 2.0) -> f64 fails { Error } {
+    let s = 0.0
+    for p in params { if g.grad(p)? is .Some(d) { for x in d { let v = wide(x).abs(); s = if norm_type == std.f64.INFINITY { std.f64.max(s, v) } else if norm_type == 2.0 { s + v * v } else { s + v.pow(norm_type) } } } }
+    if norm_type == std.f64.INFINITY { s } else if norm_type == 2.0 { s.sqrt() } else { s.pow(1.0 / norm_type) }
+}
+/// Shrinks all gradients so that their common norm is at most `max_norm`; gives the norm before.
+pub fn Graph.clip_grad_norm(mut g: Graph, params: [Tensor], max_norm: f64, norm_type: f64 = 2.0) -> f64 fails { Error } {
+    let n = g.grad_norm(params, norm_type)?
+    let k = max_norm / (n + 1e-6)
+    if k < 1.0 { for p in params { let i = at(g, p)?; if i < g.grads.len() { for j in 0..g.grads[i].len() { g.grads[i][j] = g.grads[i][j] * real(k) } } } }
+    n
+}
+/// Cuts every element of the gradients to `-limit..limit`.
+pub fn Graph.clip_grad_value(mut g: Graph, params: [Tensor], limit: f64) fails { Error } {
+    let k = real(limit)
+    for p in params { let i = at(g, p)?; if i < g.grads.len() { for j in 0..g.grads[i].len() { let x = g.grads[i][j]; g.grads[i][j] = if x > k { k } else if x < -k { -k } else { x } } } }
+}
+/// A running average of parameters, as in `torch.optim.swa_utils.AveragedModel`: the plain mean, or an
+/// exponential one with `decay`.
+pub struct Averaged { pub values: Vec<Vec<f64>>, pub steps: u64, pub decay: Option<f64> }
+pub fn Averaged.new(decay: Option<f64> = .None) -> Averaged { Averaged { values: [], steps: 0, decay } }
+pub fn Averaged.update(mut a: Averaged, g: Graph, params: [Tensor]) fails { Error } {
+    if a.steps == 0 { for p in params { a.values.push(g.values(p)?.to_vec()) } } else {
+        let k = real(if a.decay is .Some(d) { 1.0 - d } else { 1.0 / (a.steps + 1).to_f64() })
+        for i in 0..params.len() { let v = g.values(params[i])?; for j in 0..v.len() { a.values[i][j] = a.values[i][j] + (v[j] - a.values[i][j]) * k } }
+    }
+    a.steps = a.steps + 1
+}
+
+// --- Learning rate schedules ---
+
+@derive(std.Eq, std.Show)
+pub enum Schedule {
+    Step { step_size: u64, gamma: f64 = 0.1 },
+    MultiStep { milestones: Vec<u64>, gamma: f64 = 0.1 },
+    Constant { factor: f64 = 0.3333333333333333, total_iters: u64 = 5 },
+    Linear { start_factor: f64 = 0.3333333333333333, end_factor: f64 = 1.0, total_iters: u64 = 5 },
+    Exponential { gamma: f64 },
+    Polynomial { total_iters: u64 = 5, power: f64 = 1.0 },
+    CosineAnnealing { t_max: u64, eta_min: f64 = 0.0 },
+    CosineWarmRestarts { t_0: u64, t_mult: u64 = 1, eta_min: f64 = 0.0 },
+    OneCycle { max_lr: f64, total_steps: u64, pct_start: f64 = 0.3, linear: bool = false, div_factor: f64 = 25.0, final_div_factor: f64 = 10000.0, three_phase: bool = false },
+    /// `mode` 1 halves the height every cycle, `mode` 2 multiplies it by `gamma` every step.
+    Cyclic { base_lr: f64, max_lr: f64, step_size_up: u64 = 2000, step_size_down: Option<u64> = .None, mode: u64 = 0, gamma: f64 = 1.0 },
+    /// One schedule after another; each starts counting at its milestone.
+    Sequence { parts: Vec<Schedule>, milestones: Vec<u64> },
+    /// The product of schedules that run at the same time.
+    Chained { parts: Vec<Schedule> },
+}
+/// The learning rate after `t` steps of the schedule, for an optimizer that began with `base`.
+pub fn Schedule.at(s: Schedule, base: f64, t: u64) -> f64 {
+    let x = t.to_f64()
+    match s {
+        .Step { step_size, gamma } => base * gamma.pow((t / std.num.max(step_size, 1)).to_f64()),
+        .MultiStep { milestones, gamma } => { let k: u64 = 0; for m in milestones { if t >= m { k = k + 1 } }; base * gamma.pow(k.to_f64()) }
+        .Constant { factor, total_iters } => if t < total_iters { base * factor } else { base },
+        .Linear { start_factor, end_factor, total_iters } => base * (start_factor + (end_factor - start_factor) * std.num.min(t, total_iters).to_f64() / std.num.max(total_iters, 1).to_f64()),
+        .Exponential { gamma } => base * gamma.pow(x),
+        .Polynomial { total_iters, power: p } => base * (1.0 - std.num.min(t, total_iters).to_f64() / std.num.max(total_iters, 1).to_f64()).pow(p),
+        .CosineAnnealing { t_max, eta_min } => eta_min + (base - eta_min) * (1.0 + (3.141592653589793 * x / t_max.to_f64()).cos()) / 2.0,
+        .CosineWarmRestarts { t_0, t_mult, eta_min } => {
+            let left = t
+            let size = std.num.max(t_0, 1)
+            while left >= size { left = left - size; size = size * std.num.max(t_mult, 1) }
+            eta_min + (base - eta_min) * (1.0 + (3.141592653589793 * left.to_f64() / size.to_f64()).cos()) / 2.0
+        }
+        .OneCycle { max_lr, total_steps, pct_start, linear, div_factor, final_div_factor, three_phase } => {
+            let low = max_lr / div_factor
+            let floor = low / final_div_factor
+            let n = total_steps.to_f64()
+            let up = pct_start * n - 1.0
+            let ends: Vec<(f64, f64, f64)> = if three_phase { [(up, low, max_lr), (2.0 * pct_start * n - 2.0, max_lr, low), (n - 1.0, low, floor)] } else { [(up, low, max_lr), (n - 1.0, max_lr, floor)] }
+            let from_here = 0.0
+            for i in 0..ends.len() {
+                let (end, a, b) = ends[i]
+                if x <= end || i + 1 == ends.len() {
+                    let p = (x - from_here) / (end - from_here)
+                    return if linear { a + (b - a) * p } else { b + (a - b) / 2.0 * (1.0 + (3.141592653589793 * p).cos()) }
+                }
+                from_here = end
+            }
+            low
+        }
+        .Cyclic { base_lr, max_lr, step_size_up, step_size_down, mode, gamma } => {
+            let up = step_size_up.to_f64()
+            let total = up + (step_size_down ?? step_size_up).to_f64()
+            let cycle = (1.0 + x / total).floor()
+            let y = 1.0 + x / total - cycle
+            let share = up / total
+            let k = if y <= share { y / share } else { (y - 1.0) / (share - 1.0) }
+            let h = (max_lr - base_lr) * k
+            base_lr + (if mode == 1 { h / (2.0f64).pow(cycle - 1.0) } else if mode == 2 { h * gamma.pow(x) } else { h })
+        }
+        .Sequence { parts, milestones } => {
+            let k: u64 = 0
+            while k < milestones.len() && k + 1 < parts.len() && t >= milestones[k] { k = k + 1 }
+            parts[k].at(base, if k == 0 { t } else { t - milestones[k - 1] })
+        }
+        .Chained { parts } => { let r = base; for p in parts { r = r * p.at(base, t) / base }; r }
+    }
+}
+/// Moves the learning rate of an optimizer along a schedule. Call `step` after each epoch or batch.
+pub struct Scheduler { pub schedule: Schedule, pub base: f64, pub t: u64 }
+pub fn Scheduler.new(mut o: Optimizer, move s: Schedule) -> Scheduler { let base = o.lr; o.lr = s.at(base, 0); Scheduler { schedule: move s, base, t: 0 } }
+pub fn Scheduler.step(mut s: Scheduler, mut o: Optimizer) { s.t = s.t + 1; o.lr = s.schedule.at(s.base, s.t) }
+/// Lowers the learning rate when a number stops getting better.
+pub struct ReduceLROnPlateau {
+    /// Whether larger numbers are better.
+    pub max: bool = false,
+    pub factor: f64 = 0.1, pub patience: u64 = 10, pub threshold: f64 = 1e-4, pub absolute: bool = false, pub cooldown: u64 = 0, pub min_lr: f64 = 0.0, pub eps: f64 = 1e-8,
+    /// What it has seen so far; leave it out.
+    pub past: Plateau = Plateau {},
+}
+pub struct Plateau { priv best: Option<f64> = .None, priv bad: u64 = 0, priv rest: u64 = 0 }
+pub fn ReduceLROnPlateau.step(mut s: ReduceLROnPlateau, metric: f64, mut o: Optimizer) {
+    let better = if s.past.best is .Some(b) {
+        if s.absolute { if s.max { metric > b + s.threshold } else { metric < b - s.threshold } } else if s.max { metric > b * (1.0 + s.threshold) } else { metric < b * (1.0 - s.threshold) }
+    } else { metric == metric }
+    if better { s.past.best = .Some(metric); s.past.bad = 0 } else { s.past.bad = s.past.bad + 1 }
+    if s.past.rest > 0 { s.past.rest = s.past.rest - 1; s.past.bad = 0 }
+    if s.past.bad > s.patience {
+        let new = std.f64.max(o.lr * s.factor, s.min_lr)
+        if o.lr - new > s.eps { o.lr = new }
+        s.past.rest = s.cooldown
+        s.past.bad = 0
+    }
+}
+
+// --- Data ---
+
+/// Row numbers for every batch of a pass over `n` rows, as a `DataLoader` hands them out.
+pub fn Graph.batches(mut g: Graph, n: u64, batch_size: u64, shuffle: bool = true, drop_last: bool = false) -> Vec<Vec<u64>> fails { Error } {
+    if batch_size == 0 { fail Error.BadArgument { name: "batch_size" } }
+    let order: Vec<u64> = if shuffle { g.randperm(n) } else { [i for i in 0..n] }
+    let out: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < n { let end = std.num.min(i + batch_size, n); if end - i == batch_size || !drop_last { out.push(order[i..end].to_vec()) }; i = end }
+    move out
+}
+/// Splits `n` rows at random into parts of these sizes.
+pub fn Graph.random_split(mut g: Graph, n: u64, sizes: [u64]) -> Vec<Vec<u64>> fails { Error } {
+    let total: u64 = 0
+    for s in sizes { total = total + s }
+    if total != n { fail Error.BadArgument { name: "sizes" } }
+    let order = g.randperm(n)
+    let out: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    for s in sizes { out.push(order[i..i + s].to_vec()); i = i + s }
+    move out
+}

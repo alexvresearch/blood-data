@@ -1,0 +1,6 @@
+/// The number type of this package. `torch64` is made from the same source with `f64` in its place;
+/// see `scripts/double.py`.
+namespace torch
+
+@inline(always) priv fn real(x: f64) -> f32 { x.to_f32() }
+@inline(always) priv fn wide(x: f32) -> f64 { x.to_f64() }

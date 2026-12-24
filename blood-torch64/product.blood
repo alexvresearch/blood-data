@@ -1,0 +1,702 @@
+// Made by scripts/double.py from blood-torch/product.blood; change that file instead.
+/// Matrix products and convolutions, both done by BLAS.
+namespace torch64
+
+/// Products of `m x k` by `k x n` matrices; pair `i` starts at `left[i]` and `right[i]`.
+/// With `turned`, the right ones are stored as `n x k`.
+priv struct Product { turned: bool, m: u64, k: u64, n: u64, left: Vec<u64>, right: Vec<u64>, left_len: u64, right_len: u64 }
+
+priv fn product_run(p: Product, a: [f64], b: [f64]) -> Vec<f64> needs { blas.Blas } fails { blas.Error } {
+    let size = p.m * p.n
+    let out: Vec<f64> = Vec.filled(size * p.left.len(), 0.0)
+    if out.is_empty() || p.k == 0 { return move out }
+    let (way, step): (blas.Transpose, u64) = if p.turned { (.Trans, p.k) } else { (.NoTrans, p.n) }
+    for i in 0..p.left.len() {
+        let dst = out.slice_mut(i * size, (i + 1) * size)
+        blas.Blas.dgemm(.NoTrans, way, p.m, p.n, p.k, 1.0, a[p.left[i]..p.left[i] + p.m * p.k], p.k, b[p.right[i]..p.right[i] + p.k * p.n], step, 0.0, mut dst, p.n)?
+    }
+    move out
+}
+priv fn product_left(p: Product, d: [f64], b: [f64]) -> Vec<f64> needs { blas.Blas } fails { blas.Error } {
+    let size = p.m * p.n
+    let out: Vec<f64> = Vec.filled(p.left_len, 0.0)
+    if out.is_empty() || size == 0 { return move out }
+    let (way, step): (blas.Transpose, u64) = if p.turned { (.NoTrans, p.k) } else { (.Trans, p.n) }
+    for i in 0..p.left.len() {
+        let dst = out.slice_mut(p.left[i], p.left[i] + p.m * p.k)
+        blas.Blas.dgemm(.NoTrans, way, p.m, p.k, p.n, 1.0, d[i * size..(i + 1) * size], p.n, b[p.right[i]..p.right[i] + p.k * p.n], step, 1.0, mut dst, p.k)?
+    }
+    move out
+}
+priv fn product_right(p: Product, a: [f64], d: [f64]) -> Vec<f64> needs { blas.Blas } fails { blas.Error } {
+    let size = p.m * p.n
+    let out: Vec<f64> = Vec.filled(p.right_len, 0.0)
+    if out.is_empty() || size == 0 { return move out }
+    for i in 0..p.left.len() {
+        let dst = out.slice_mut(p.right[i], p.right[i] + p.k * p.n)
+        let x = a[p.left[i]..p.left[i] + p.m * p.k]
+        let e = d[i * size..(i + 1) * size]
+        if p.turned { blas.Blas.dgemm(.Trans, .NoTrans, p.n, p.k, p.m, 1.0, e, p.n, x, p.k, 1.0, mut dst, p.k)? }
+        else { blas.Blas.dgemm(.Trans, .NoTrans, p.k, p.n, p.m, 1.0, x, p.k, e, p.n, 1.0, mut dst, p.n)? }
+    }
+    move out
+}
+/// `x @ w^T` for one matrix `w`, without turning it over first.
+priv fn times_turned(mut g: Graph, x: Tensor, w: Tensor) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let a = at(g, x)?
+    let b = at(g, w)?
+    let d = dims_of(g, x)?
+    let e = dims_of(g, w)?
+    if e.len() != 2 || d.is_empty() || d[d.len() - 1] != e[1] { fail Error.Shape { left: move d, right: move e } }
+    let k = e[1]
+    let n = e[0]
+    let plan = Product { turned: true, m: count(d[0..d.len() - 1]), k, n, left: [0], right: [0], left_len: count(d), right_len: n * k }
+    let out = product_run(plan, g.nodes[a].data, g.nodes[b].data)?
+    let last = d.len() - 1
+    d[last] = n
+    let needs = g.nodes[a].needs || g.nodes[b].needs
+    put(mut g, move out, move d, .MatMul { a, b, plan: move plan }, needs)
+}
+
+/// The matrix product, as in PyTorch: vectors are allowed on either side, and leading dimensions
+/// broadcast.
+pub fn Graph.matmul(mut g: Graph, x: Tensor, y: Tensor) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let da = dims_of(g, x)?
+    let db = dims_of(g, y)?
+    if da.is_empty() || db.is_empty() { fail Error.Shape { left: move da, right: move db } }
+    if da.len() == 1 {
+        let up = g.unsqueeze(x, 0)?
+        let r = g.matmul(up, y)?
+        return if db.len() == 1 { r } else { g.squeeze_dim(r, -2)? }
+    }
+    if db.len() == 1 { let up = g.unsqueeze(y, 1)?; let r = g.matmul(up_left(x), up)?; return g.squeeze_dim(r, -1)? }
+    let a = at(g, x)?
+    let b = at(g, y)?
+    let ra = da.len()
+    let rb = db.len()
+    let m = da[ra - 2]
+    let k = da[ra - 1]
+    let n = db[rb - 1]
+    if db[rb - 2] != k { fail Error.Shape { left: move da, right: move db } }
+    let outer_a = da[0..ra - 2].to_vec()
+    let outer_b = db[0..rb - 2].to_vec()
+    let outer = common(outer_a, outer_b)?
+    let plan = if count(outer_b) == 1 && count(outer_a) == count(outer) {
+        // One matrix on the right: a single tall product.
+        Product { turned: false, m: m * count(outer), k, n, left: [0], right: [0], left_len: count(da), right_len: count(db) }
+    } else {
+        Product {
+            turned: false, m, k, n,
+            left: [p * m * k for p in positions(outer, spread_steps(outer_a, outer), 0)],
+            right: [p * k * n for p in positions(outer, spread_steps(outer_b, outer), 0)],
+            left_len: count(da), right_len: count(db),
+        }
+    }
+    let out = product_run(plan, g.nodes[a].data, g.nodes[b].data)?
+    let dims = outer.clone()
+    dims.push(m)
+    dims.push(n)
+    let needs = g.nodes[a].needs || g.nodes[b].needs
+    put(mut g, move out, move dims, .MatMul { a, b, plan: move plan }, needs)
+}
+priv fn up_left(x: Tensor) -> Tensor { x }
+/// `beta * x + alpha * (a @ b)`.
+pub fn Graph.addmm(mut g: Graph, x: Tensor, a: Tensor, b: Tensor, beta: f64 = 1.0, alpha: f64 = 1.0) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let p = g.matmul(a, b)?
+    let q = g.mul_scalar(p, alpha)?
+    let r = g.mul_scalar(x, beta)?
+    g.add(r, q)?
+}
+/// Every element of `x` times every element of `y`.
+pub fn Graph.outer(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } { let c = g.unsqueeze(x, 1)?; g.mul(c, y)? }
+/// The product of one row of values with another, summed.
+pub fn Graph.dot(mut g: Graph, x: Tensor, y: Tensor) -> Tensor fails { Error } {
+    let a = dims_of(g, x)?
+    let b = dims_of(g, y)?
+    if a.len() != 1 || a != b { fail Error.Shape { left: move a, right: move b } }
+    let p = g.mul(x, y)?
+    g.sum(p)?
+}
+/// Sums products of tensors as described by letters, for example `"bij,bjk->bik"`.
+pub fn Graph.einsum(mut g: Graph, rule: str, parts: [Tensor]) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let bad = Error.BadArgument { name: "rule" }
+    let text: Vec<u8> = [c for c in std.bytes.of_str(rule) if c != 32]
+    let sides: Vec<Vec<u8>> = [[]]
+    let result: Vec<u8> = []
+    let explicit = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == 45 && i + 1 < text.len() && text[i + 1] == 62 && !explicit { explicit = true; i = i + 2; continue }
+        if c == 44 && !explicit { sides.push([]) }
+        else if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) { if explicit { result.push(c) } else { let last = sides.len() - 1; sides[last].push(c) } }
+        else { fail move bad }
+        i = i + 1
+    }
+    if sides.len() != parts.len() { fail move bad }
+    let letters: Vec<u8> = []
+    let sizes: Vec<u64> = []
+    for p in 0..parts.len() {
+        let d = dims_of(g, parts[p])?
+        if d.len() != sides[p].len() { fail move bad }
+        for j in 0..d.len() {
+            let c = sides[p][j]
+            let seen = false
+            for q in 0..letters.len() { if letters[q] == c { seen = true; if sizes[q] != d[j] { fail move bad } } }
+            if !seen { letters.push(c); sizes.push(d[j]) }
+        }
+    }
+    if !explicit {
+        let sorted = letters.clone()
+        sorted.sort()
+        for c in sorted {
+            let uses: u64 = 0
+            for s in sides { for e in s { if e == c { uses = uses + 1 } } }
+            if uses == 1 { result.push(c) }
+        }
+    }
+    let acc = parts[0]
+    let have = sides[0].clone()
+    let first = one_each(mut g, acc, have)?
+    acc = first.0
+    have = first.1.clone()
+    for p in 1..parts.len() {
+        let (next, names) = one_each(mut g, parts[p], sides[p])?
+        // Letters in both and still wanted run along; those wanted no more are multiplied away.
+        let batch: Vec<u8> = []
+        let left: Vec<u8> = []
+        let gone: Vec<u8> = []
+        for c in have {
+            let later = has(result, c)
+            for q in p + 1..parts.len() { later = later || has(sides[q], c) }
+            if !has(names, c) { left.push(c) } else if later { batch.push(c) } else { gone.push(c) }
+        }
+        let right: Vec<u8> = [c for c in names if !has(have, c)]
+        let a = arranged(mut g, acc, have, batch, left, gone, letters, sizes)?
+        let b = arranged(mut g, next, names, batch, gone, right, letters, sizes)?
+        let r = g.matmul(a, b)?
+        have = batch.clone()
+        for c in left { have.push(c) }
+        for c in right { have.push(c) }
+        let shape: Vec<u64> = [size_of(c, letters, sizes) for c in have]
+        acc = view_as(mut g, r, shape)?
+    }
+    let drop: Vec<i64> = [j.to_i64() for j in 0..have.len() if !has(result, have[j])]
+    if !drop.is_empty() { acc = g.sum(acc, drop)?; have = [c for c in have if has(result, c)] }
+    if have.len() != result.len() { fail move bad }
+    let order: Vec<i64> = []
+    for c in result { for j in 0..have.len() { if have[j] == c { order.push(j.to_i64()) } } }
+    g.permute(acc, order)?
+}
+priv fn has(v: [u8], c: u8) -> bool { for e in v { if e == c { return true } }; false }
+priv fn size_of(c: u8, letters: [u8], sizes: [u64]) -> u64 { for q in 0..letters.len() { if letters[q] == c { return sizes[q] } }; 1 }
+/// Takes the diagonal wherever a letter appears twice.
+priv fn one_each(mut g: Graph, x: Tensor, names: [u8]) -> (Tensor, Vec<u8>) fails { Error } {
+    let out = x
+    let n = names.to_vec()
+    let j: u64 = 0
+    while j < n.len() {
+        let twin: u64 = 0
+        for q in j + 1..n.len() { if n[q] == n[j] { twin = q; break } }
+        if twin == 0 { j = j + 1; continue }
+        out = g.diagonal(out, 0, j.to_i64(), twin.to_i64())?
+        let c = n[j]
+        n = [n[q] for q in 0..n.len() if q != j && q != twin]
+        n.push(c)
+        j = 0
+    }
+    (out, move n)
+}
+/// The tensor as `[batch.., rows, columns]`.
+priv fn arranged(mut g: Graph, x: Tensor, names: [u8], batch: [u8], rows: [u8], cols: [u8], letters: [u8], sizes: [u64]) -> Tensor fails { Error } {
+    let order: Vec<i64> = []
+    let shape: Vec<u64> = []
+    for c in batch { shape.push(size_of(c, letters, sizes)) }
+    let r: u64 = 1
+    let k: u64 = 1
+    for c in rows { r = r * size_of(c, letters, sizes) }
+    for c in cols { k = k * size_of(c, letters, sizes) }
+    shape.push(r)
+    shape.push(k)
+    for group in [batch, rows, cols] { for c in group { for j in 0..names.len() { if names[j] == c { order.push(j.to_i64()) } } } }
+    let p = g.permute(x, order)?
+    view_as(mut g, p, shape)?
+}
+
+// --- Convolution ---
+
+/// A convolution over up to three dimensions; unused ones have size 1.
+priv struct Window {
+    batch: u64, groups: u64, into: u64, from_c: u64,
+    size: [u64; 3], kernel: [u64; 3], out: [u64; 3], stride: [u64; 3], pad: [u64; 3], dilation: [u64; 3],
+}
+priv fn volume(d: [u64; 3]) -> u64 { d[0] * d[1] * d[2] }
+/// For kernel place `k`, the outputs `lo..hi` whose input lies inside, and the input of output 0.
+priv fn reach(p: Window, axis: u64, k: u64) -> (u64, u64, i64) {
+    let s = p.stride[axis]
+    let base = (k * p.dilation[axis]).to_i64() - p.pad[axis].to_i64()
+    let lo = if base >= 0 { 0 } else { ((-base).to_u64() + s - 1) / s }
+    let room = p.size[axis].to_i64() - base
+    let hi = if room <= 0 { 0 } else { std.num.min((room.to_u64() + s - 1) / s, p.out[axis]) }
+    (std.num.min(lo, hi), hi, base)
+}
+/// Copies between an image and the matrix whose columns are the kernel's views of it.
+priv fn columns(p: Window, image: [f64], mut cols: [f64]) {
+    let o2 = p.out[2]
+    let plane = p.size[1] * p.size[2]
+    let s2 = p.stride[2]
+    let n = volume(p.out)
+    let row: u64 = 0
+    for c in 0..p.from_c / p.groups { for k0 in 0..p.kernel[0] { let r0 = reach(p, 0, k0); for k1 in 0..p.kernel[1] { let r1 = reach(p, 1, k1); for k2 in 0..p.kernel[2] {
+        let r2 = reach(p, 2, k2)
+        for i in row * n..(row + 1) * n { cols[i] = 0.0 }
+        for a in r0.0..r0.1 { for b in r1.0..r1.1 {
+            let y0 = (r0.2 + (a * p.stride[0]).to_i64()).to_u64()
+            let y1 = (r1.2 + (b * p.stride[1]).to_i64()).to_u64()
+            let line = c * p.size[0] * plane + y0 * plane + y1 * p.size[2]
+            let to = row * n + (a * p.out[1] + b) * o2
+            if r2.0 < r2.1 {
+                let first = line + (r2.2 + (r2.0 * s2).to_i64()).to_u64()
+                let len = r2.1 - r2.0
+                for j in 0..len { cols[to + r2.0 + j] = image[first + j * s2] }
+            }
+        } }
+        row = row + 1
+    } } } }
+}
+/// The reverse of `columns`: adds every entry back to where it came from.
+priv fn uncolumns(p: Window, cols: [f64], mut image: [f64]) {
+    let o2 = p.out[2]
+    let plane = p.size[1] * p.size[2]
+    let s2 = p.stride[2]
+    let n = volume(p.out)
+    let row: u64 = 0
+    for c in 0..p.from_c / p.groups { for k0 in 0..p.kernel[0] { let r0 = reach(p, 0, k0); for k1 in 0..p.kernel[1] { let r1 = reach(p, 1, k1); for k2 in 0..p.kernel[2] {
+        let r2 = reach(p, 2, k2)
+        for a in r0.0..r0.1 { for b in r1.0..r1.1 {
+            let y0 = (r0.2 + (a * p.stride[0]).to_i64()).to_u64()
+            let y1 = (r1.2 + (b * p.stride[1]).to_i64()).to_u64()
+            let line = c * p.size[0] * plane + y0 * plane + y1 * p.size[2]
+            let at_ = row * n + (a * p.out[1] + b) * o2
+            if r2.0 < r2.1 {
+                let first = line + (r2.2 + (r2.0 * s2).to_i64()).to_u64()
+                for j in 0..r2.1 - r2.0 { image[first + j * s2] = image[first + j * s2] + cols[at_ + r2.0 + j] }
+            }
+        } }
+        row = row + 1
+    } } } }
+}
+/// A kernel of one place, moved one step at a time, needs no copying.
+priv fn plain(p: Window) -> bool {
+    volume(p.kernel) == 1 && p.stride[0] == 1 && p.stride[1] == 1 && p.stride[2] == 1 && p.pad[0] + p.pad[1] + p.pad[2] == 0
+        && p.size[0] == p.out[0] && p.size[1] == p.out[1] && p.size[2] == p.out[2]
+}
+priv fn conv_run(p: Window, x: [f64], w: [f64]) -> Vec<f64> needs { blas.Blas } fails { blas.Error } {
+    let n = volume(p.out)
+    let ci = p.from_c / p.groups
+    let co = p.into / p.groups
+    let rows = ci * volume(p.kernel)
+    let area = volume(p.size)
+    let out: Vec<f64> = Vec.filled(p.batch * p.into * n, 0.0)
+    if out.is_empty() { return move out }
+    let cols: Vec<f64> = Vec.filled(if plain(p) { 0 } else { rows * n }, 0.0)
+    for b in 0..p.batch { for k in 0..p.groups {
+        let image = x[(b * p.from_c + k * ci) * area..(b * p.from_c + (k + 1) * ci) * area]
+        let to = (b * p.into + k * co) * n
+        if !plain(p) { columns(p, image, mut cols) }
+        let src = if plain(p) { image } else { cols.view_of() }
+        let dst = out.slice_mut(to, to + co * n); blas.Blas.dgemm(.NoTrans, .NoTrans, co, n, rows, 1.0, w[k * co * rows..(k + 1) * co * rows], rows, src, n, 0.0, mut dst, n)?
+    } }
+    move out
+}
+/// The gradient of the input, which is also what a transposed convolution computes.
+priv fn conv_back(p: Window, d: [f64], w: [f64]) -> Vec<f64> needs { blas.Blas } fails { blas.Error } {
+    let n = volume(p.out)
+    let ci = p.from_c / p.groups
+    let co = p.into / p.groups
+    let rows = ci * volume(p.kernel)
+    let area = volume(p.size)
+    let out: Vec<f64> = Vec.filled(p.batch * p.from_c * area, 0.0)
+    if d.is_empty() || out.is_empty() { return move out }
+    let cols: Vec<f64> = Vec.filled(if plain(p) { 0 } else { rows * n }, 0.0)
+    for b in 0..p.batch { for k in 0..p.groups {
+        let to = (b * p.from_c + k * ci) * area
+        let part = d[(b * p.into + k * co) * n..(b * p.into + (k + 1) * co) * n]
+        let kernel = w[k * co * rows..(k + 1) * co * rows]
+        if plain(p) { let dst = out.slice_mut(to, to + ci * area); blas.Blas.dgemm(.Trans, .NoTrans, rows, n, co, 1.0, kernel, rows, part, n, 0.0, mut dst, n)?; continue }
+        blas.Blas.dgemm(.Trans, .NoTrans, rows, n, co, 1.0, kernel, rows, part, n, 0.0, mut cols, n)?
+        let image = out.slice_mut(to, to + ci * area)
+        uncolumns(p, cols, mut image)
+    } }
+    move out
+}
+priv fn conv_weight(p: Window, x: [f64], d: [f64]) -> Vec<f64> needs { blas.Blas } fails { blas.Error } {
+    let n = volume(p.out)
+    let ci = p.from_c / p.groups
+    let co = p.into / p.groups
+    let rows = ci * volume(p.kernel)
+    let area = volume(p.size)
+    let out: Vec<f64> = Vec.filled(p.into * rows, 0.0)
+    if d.is_empty() { return move out }
+    let cols: Vec<f64> = Vec.filled(if plain(p) { 0 } else { rows * n }, 0.0)
+    for b in 0..p.batch { for k in 0..p.groups {
+        let image = x[(b * p.from_c + k * ci) * area..(b * p.from_c + (k + 1) * ci) * area]
+        if !plain(p) { columns(p, image, mut cols) }
+        let src = if plain(p) { image } else { cols.view_of() }
+        let dst = out.slice_mut(k * co * rows, (k + 1) * co * rows); blas.Blas.dgemm(.NoTrans, .Trans, co, rows, n, 1.0, d[(b * p.into + k * co) * n..(b * p.into + (k + 1) * co) * n], n, src, n, 1.0, mut dst, rows)?
+    } }
+    move out
+}
+
+/// How a kernel moves. Give one number for all dimensions, or one for each.
+pub struct Conv { pub stride: Vec<u64> = [1], pub padding: Vec<u64> = [0], pub dilation: Vec<u64> = [1], pub groups: u64 = 1 }
+
+/// Three numbers from one or `n`, filled up in front with `blank`.
+priv fn three(v: [u64], n: u64, blank: u64, name: str) -> [u64; 3] fails { Error } {
+    if v.len() != 1 && v.len() != n { fail Error.BadArgument { name: name.clone() } }
+    let out: [u64; 3] = [blank, blank, blank]
+    for i in 0..n { out[3 - n + i] = if v.len() == 1 { v[0] } else { v[i] } }
+    out
+}
+/// Convolution over the 1, 2 or 3 last dimensions of `x`, which has the shape
+/// `[batch, channels, ..]`. `weight` has the shape `[out, channels / groups, kernel..]`.
+pub fn Graph.conv(mut g: Graph, x: Tensor, weight: Tensor, bias: Option<Tensor> = .None, how: Conv = Conv {}) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let a = at(g, x)?
+    let w = at(g, weight)?
+    let dx = dims_of(g, x)?
+    let dw = dims_of(g, weight)?
+    let n = dw.len() - std.num.min(dw.len(), 2)
+    if n == 0 || n > 3 || dx.len() != dw.len() || how.groups == 0 || dx[1] != dw[1] * how.groups || dw[0] % how.groups != 0 { fail Error.Shape { left: move dx, right: move dw } }
+    let size = three(dx[2..n + 2], n, 1, "x")?
+    let kernel = three(dw[2..n + 2], n, 1, "weight")?
+    let stride = three(how.stride, n, 1, "stride")?
+    let pad = three(how.padding, n, 0, "padding")?
+    let dilation = three(how.dilation, n, 1, "dilation")?
+    let out: [u64; 3] = [1, 1, 1]
+    for i in 0..3 {
+        if stride[i] == 0 || kernel[i] == 0 || dilation[i] == 0 || size[i] + 2 * pad[i] < dilation[i] * (kernel[i] - 1) + 1 { fail Error.Shape { left: move dx, right: move dw } }
+        out[i] = (size[i] + 2 * pad[i] - dilation[i] * (kernel[i] - 1) - 1) / stride[i] + 1
+    }
+    let plan = Window { batch: dx[0], groups: how.groups, into: dw[0], from_c: dx[1], size, kernel, out, stride, pad, dilation }
+    let data = conv_run(plan, g.nodes[a].data, g.nodes[w].data)?
+    let dims: Vec<u64> = [dx[0], dw[0]]
+    for i in 3 - n..3 { dims.push(out[i]) }
+    let needs = g.nodes[a].needs || g.nodes[w].needs
+    let r = put(mut g, move data, move dims, .Conv { x: a, w, plan: move plan }, needs)
+    with_bias(mut g, r, bias)?
+}
+priv fn with_bias(mut g: Graph, x: Tensor, bias: Option<Tensor>) -> Tensor fails { Error } {
+    let .Some(b) = bias else { return x }
+    let rank = dims_of(g, x)?.len()
+    let k = g.numel(b)?
+    let dims: Vec<u64> = [if i == 1 { k } else { 1 } for i in 0..rank]
+    let c = view_as(mut g, b, dims)?
+    g.add(x, c)?
+}
+/// The reverse of a convolution's shape change. `weight` is `[channels, out / groups, kernel..]`.
+pub fn Graph.conv_transpose(mut g: Graph, x: Tensor, weight: Tensor, bias: Option<Tensor> = .None, how: Conv = Conv {}, output_padding: [u64] = ZERO) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let a = at(g, x)?
+    let w = at(g, weight)?
+    let dx = dims_of(g, x)?
+    let dw = dims_of(g, weight)?
+    let n = dw.len() - std.num.min(dw.len(), 2)
+    if n == 0 || n > 3 || dx.len() != dw.len() || how.groups == 0 || dx[1] != dw[0] || dw[0] % how.groups != 0 { fail Error.Shape { left: move dx, right: move dw } }
+    let small = three(dx[2..n + 2], n, 1, "x")?
+    let kernel = three(dw[2..n + 2], n, 1, "weight")?
+    let stride = three(how.stride, n, 1, "stride")?
+    let pad = three(how.padding, n, 0, "padding")?
+    let dilation = three(how.dilation, n, 1, "dilation")?
+    let extra = three(output_padding, n, 0, "output_padding")?
+    let size: [u64; 3] = [1, 1, 1]
+    for i in 0..3 {
+        let full = small[i] * stride[i] + dilation[i] * (std.num.max(kernel[i], 1) - 1) + 1 + extra[i]
+        if stride[i] == 0 || kernel[i] == 0 || small[i] == 0 || full <= stride[i] + 2 * pad[i] || (extra[i] > 0 && extra[i] >= std.num.max(stride[i], dilation[i])) { fail Error.BadArgument { name: "output_padding" } }
+        size[i] = full - stride[i] - 2 * pad[i]
+    }
+    let c = dw[1] * how.groups
+    let plan = Window { batch: dx[0], groups: how.groups, into: dw[0], from_c: c, size, kernel, out: small, stride, pad, dilation }
+    let data = conv_back(plan, g.nodes[a].data, g.nodes[w].data)?
+    let dims: Vec<u64> = [dx[0], c]
+    for i in 3 - n..3 { dims.push(size[i]) }
+    let needs = g.nodes[a].needs || g.nodes[w].needs
+    let r = put(mut g, move data, move dims, .ConvBack { x: a, w, plan: move plan }, needs)
+    with_bias(mut g, r, bias)?
+}
+pub const ZERO: [u64; 1] = [0]
+pub const ONE: [u64; 1] = [1]
+/// Stands for "as large as the kernel".
+pub const KERNEL: [u64; 0] = []
+
+// --- Pooling ---
+
+/// Every window of the last dimensions: input places, `NONE` outside, one row per output element.
+priv fn windows(d: [u64], n: u64, size: [u64; 3], kernel: [u64; 3], out: [u64; 3], stride: [u64; 3], pad: [u64; 3], dilation: [u64; 3]) -> Vec<u64> {
+    let images = count(d[0..d.len() - n])
+    let area = volume(size)
+    let one_image: Vec<u64> = []
+    for a in 0..out[0] { for b in 0..out[1] { for c in 0..out[2] {
+        for i in 0..kernel[0] { for j in 0..kernel[1] { for k in 0..kernel[2] {
+            let y0 = (a * stride[0] + i * dilation[0]).to_i64() - pad[0].to_i64()
+            let y1 = (b * stride[1] + j * dilation[1]).to_i64() - pad[1].to_i64()
+            let y2 = (c * stride[2] + k * dilation[2]).to_i64() - pad[2].to_i64()
+            let inside = y0 >= 0 && y1 >= 0 && y2 >= 0 && y0 < size[0].to_i64() && y1 < size[1].to_i64() && y2 < size[2].to_i64()
+            one_image.push(if inside { (y0.to_u64() * size[1] + y1.to_u64()) * size[2] + y2.to_u64() } else { NONE })
+        } } }
+    } } }
+    let all: Vec<u64> = Vec.with_capacity<u64>(images * one_image.len())
+    for m in 0..images { for p in one_image { all.push(if p == NONE { NONE } else { p + m * area }) } }
+    move all
+}
+priv fn pooled(size: u64, kernel: u64, stride: u64, pad: u64, dilation: u64, ceil_mode: bool) -> u64 fails { Error } {
+    if kernel == 0 || stride == 0 || dilation == 0 || pad * 2 > kernel { fail Error.BadArgument { name: "kernel_size" } }
+    let have = size + 2 * pad + (if ceil_mode { stride - 1 } else { 0 })
+    let reach_ = dilation * (kernel - 1) + 1
+    if have < reach_ { fail Error.BadArgument { name: "kernel_size" } }
+    let n = (have - reach_) / stride + 1
+    if ceil_mode && (n - 1) * stride >= size + pad { n - 1 } else { n }
+}
+priv fn like(d: [u64], n: u64, out: [u64; 3]) -> Vec<u64> { let r = d[0..d.len() - n].to_vec(); for i in 3 - n..3 { r.push(out[i]) }; move r }
+priv fn spatial(d: [u64], kernel: [u64]) -> u64 fails { Error } {
+    let n = if kernel.len() == 1 { d.len() - std.num.min(d.len(), 2) } else { kernel.len() }
+    if n == 0 || n > 3 || d.len() <= n { fail Error.BadArgument { name: "kernel_size" } }
+    n
+}
+/// The largest element of every window, and its place in its image.
+pub fn Graph.max_pool_indices(mut g: Graph, x: Tensor, kernel: [u64], stride: [u64] = KERNEL, padding: [u64] = ZERO, dilation: [u64] = ONE, ceil_mode: bool = false) -> (Tensor, Vec<u64>) fails { Error } {
+    let a = at(g, x)?
+    let d = dims_of(g, x)?
+    let n = spatial(d, kernel)?
+    let size = three(d[d.len() - n..d.len()], n, 1, "x")?
+    let k = three(kernel, n, 1, "kernel_size")?
+    let s = three(if stride.is_empty() { kernel } else { stride }, n, 1, "stride")?
+    let p = three(padding, n, 0, "padding")?
+    let e = three(dilation, n, 1, "dilation")?
+    let out: [u64; 3] = [1, 1, 1]
+    for i in 0..3 { out[i] = pooled(size[i], k[i], s[i], p[i], e[i], ceil_mode)? }
+    let v = g.nodes[a].data.view_of()
+    let images = count(d[0..d.len() - n])
+    let area = volume(size)
+    let best_at: Vec<u64> = Vec.with_capacity<u64>(images * volume(out))
+    for m in 0..images {
+        let image = v[m * area..(m + 1) * area]
+        for a in 0..out[0] { for b in 0..out[1] { for c in 0..out[2] {
+            let top: f64 = -std.f64.INFINITY
+            let place = NONE
+            for i in 0..k[0] {
+                let y0 = a * s[0] + i * e[0]
+                if y0 < p[0] || y0 - p[0] >= size[0] { continue }
+                for j in 0..k[1] {
+                    let y1 = b * s[1] + j * e[1]
+                    if y1 < p[1] || y1 - p[1] >= size[1] { continue }
+                    let line = ((y0 - p[0]) * size[1] + y1 - p[1]) * size[2]
+                    for l in 0..k[2] {
+                        let y2 = c * s[2] + l * e[2]
+                        if y2 < p[2] || y2 - p[2] >= size[2] { continue }
+                        let q = line + y2 - p[2]
+                        if place == NONE || image[q] > top || (image[q] != image[q] && top == top) { top = image[q]; place = q }
+                    }
+                }
+            }
+            best_at.push(place)
+        } } }
+    }
+    let each = volume(out)
+    let full: Vec<u64> = [best_at[i] + (i / each) * area for i in 0..best_at.len()]
+    (pick(mut g, x, move full, like(d, n, out))?, move best_at)
+}
+pub fn Graph.max_pool(mut g: Graph, x: Tensor, kernel: [u64], stride: [u64] = KERNEL, padding: [u64] = ZERO, dilation: [u64] = ONE, ceil_mode: bool = false) -> Tensor fails { Error } { let (r, _) = g.max_pool_indices(x, kernel, stride, padding, dilation, ceil_mode)?; r }
+/// Puts the elements back where `max_pool_indices` found them, with zeros elsewhere. `size` is the
+/// shape of the image.
+pub fn Graph.max_unpool(mut g: Graph, x: Tensor, indices: [u64], size: [u64]) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let n = size.len()
+    if indices.len() != count(d) || n >= d.len() { fail Error.Shape { left: move d, right: [indices.len()] } }
+    let area = count(size)
+    let each = count(d[d.len() - n..d.len()])
+    for i in indices { if i >= area { fail Error.BadArgument { name: "indices" } } }
+    let p: Vec<u64> = Vec.filled(count(d[0..d.len() - n]) * area, NONE)
+    for i in 0..indices.len() { p[(i / each) * area + indices[i]] = i }
+    let to = d[0..d.len() - n].to_vec()
+    for s in size { to.push(s) }
+    pick(mut g, x, move p, move to)?
+}
+/// The mean of every window. `divisor` 0 stands for the size of the window.
+pub fn Graph.avg_pool(mut g: Graph, x: Tensor, kernel: [u64], stride: [u64] = KERNEL, padding: [u64] = ZERO, ceil_mode: bool = false, count_include_pad: bool = true, divisor: u64 = 0) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let n = spatial(d, kernel)?
+    let size = three(d[d.len() - n..d.len()], n, 1, "x")?
+    let k = three(kernel, n, 1, "kernel_size")?
+    let s = three(if stride.is_empty() { kernel } else { stride }, n, 1, "stride")?
+    let p = three(padding, n, 0, "padding")?
+    let out: [u64; 3] = [1, 1, 1]
+    for i in 0..3 { out[i] = pooled(size[i], k[i], s[i], p[i], 1, ceil_mode)? }
+    let places = windows(d, n, size, k, out, s, p, [1, 1, 1])
+    let per: Vec<f64> = []
+    let each = volume(k)
+    let block = volume(out)
+    for i in 0..places.len() / each {
+        let cells: u64 = 0
+        if divisor > 0 { cells = divisor }
+        else if count_include_pad {
+            // The window clipped to the image and its padding.
+            let c = i % block
+            let o: [u64; 3] = [c / (out[1] * out[2]), (c / out[2]) % out[1], c % out[2]]
+            cells = 1
+            for q in 0..3 { cells = cells * (std.num.min(o[q] * s[q] + k[q], size[q] + 2 * p[q]) - o[q] * s[q]) }
+        } else { for q in i * each..(i + 1) * each { if places[q] != NONE { cells = cells + 1 } } }
+        per.push(1.0 / real(std.num.max(cells, 1).to_f64()))
+    }
+    averaged(mut g, x, move places, move per, like(d, n, out))?
+}
+priv fn averaged(mut g: Graph, x: Tensor, move places: Vec<u64>, move per: Vec<f64>, move dims: Vec<u64>) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let v = g.nodes[a].data.view_of()
+    let each = places.len() / std.num.max(per.len(), 1)
+    let out: Vec<f64> = Vec.with_capacity<f64>(per.len())
+    for i in 0..per.len() {
+        let s: f64 = 0.0
+        for q in i * each..(i + 1) * each { let p = places[q]; if p != NONE { s = s + v[p] } }
+        out.push(s * per[i])
+    }
+    let needs = g.nodes[a].needs
+    put(mut g, move out, move dims, .AvgPool { a, at: move places, per: move per }, needs)
+}
+/// Pooling to a fixed output size, whatever the size of the image.
+priv fn adaptive(d: [u64], output: [u64]) -> (Vec<u64>, u64, Vec<u64>) fails { Error } {
+    let n = output.len()
+    if n == 0 || n > 3 || d.len() <= n { fail Error.BadArgument { name: "output_size" } }
+    let size = three(d[d.len() - n..d.len()], n, 1, "x")?
+    let out = three(output, n, 1, "output_size")?
+    let most: u64 = 1
+    let from_to: Vec<Vec<(u64, u64)>> = []
+    for i in 0..3 {
+        if out[i] == 0 || size[i] == 0 { fail Error.BadArgument { name: "output_size" } }
+        let r: Vec<(u64, u64)> = [(o * size[i] / out[i], ((o + 1) * size[i] + out[i] - 1) / out[i]) for o in 0..out[i]]
+        let widest: u64 = 1
+        for q in r { widest = std.num.max(widest, q.1 - q.0) }
+        most = most * widest
+        from_to.push(move r)
+    }
+    let area = volume(size)
+    let places: Vec<u64> = []
+    for m in 0..count(d[0..d.len() - n]) { for a in from_to[0] { for b in from_to[1] { for c in from_to[2] {
+        let used: u64 = 0
+        for i in a.0..a.1 { for j in b.0..b.1 { for k in c.0..c.1 { places.push(m * area + (i * size[1] + j) * size[2] + k); used = used + 1 } } }
+        for _ in used..most { places.push(NONE) }
+    } } } }
+    (move places, most, like(d, n, out))
+}
+pub fn Graph.adaptive_avg_pool(mut g: Graph, x: Tensor, output: [u64]) -> Tensor fails { Error } {
+    let (places, each, dims) = adaptive(dims_of(g, x)?, output)?
+    let per: Vec<f64> = []
+    for i in 0..places.len() / each { let c: u64 = 0; for q in i * each..(i + 1) * each { if places[q] != NONE { c = c + 1 } }; per.push(1.0 / real(c.to_f64())) }
+    averaged(mut g, x, move places, move per, move dims)?
+}
+pub fn Graph.adaptive_max_pool(mut g: Graph, x: Tensor, output: [u64]) -> Tensor fails { Error } {
+    let (places, each, dims) = adaptive(dims_of(g, x)?, output)?
+    let v = g.values(x)?
+    let best_at: Vec<u64> = []
+    for i in 0..places.len() / each { let b = places[i * each]; for q in i * each..(i + 1) * each { let p = places[q]; if p != NONE && v[p] > v[b] { b = p } }; best_at.push(b) }
+    pick(mut g, x, move best_at, move dims)?
+}
+/// The `p`-norm of every window.
+pub fn Graph.lp_pool(mut g: Graph, x: Tensor, p: f64, kernel: [u64], stride: [u64] = KERNEL, ceil_mode: bool = false) -> Tensor fails { Error } {
+    let q = g.pow(x, p)?
+    let s = g.avg_pool(q, kernel, stride, ZERO, ceil_mode, true, 1)?
+    g.pow(s, 1.0 / p)?
+}
+/// Every window of an image `[batch, channels, height, width]` as a column: `[batch, channels * kernel, windows]`.
+pub fn Graph.unfold(mut g: Graph, x: Tensor, kernel: [u64], how: Conv = Conv {}) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() != 4 { fail Error.BadArgument { name: "x" } }
+    let (places, dims) = blocks([d[0], d[1]], d[2..4], kernel, how)?
+    pick(mut g, x, move places, move dims)?
+}
+/// Adds the columns `unfold` makes back into an image of `size`.
+pub fn Graph.fold(mut g: Graph, x: Tensor, size: [u64], kernel: [u64], how: Conv = Conv {}) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let k = three(kernel, 2, 1, "kernel_size")?
+    if d.len() != 3 || size.len() != 2 || d[1] % volume(k) != 0 { fail Error.BadArgument { name: "x" } }
+    let c = d[1] / volume(k)
+    let (places, dims) = blocks([d[0], c], size, kernel, how)?
+    if dims != d { fail Error.Shape { left: move d, right: move dims } }
+    let p = how.padding.clone()
+    // Padding is cut off again by adding it to a border that is dropped.
+    let total = d[0] * c * size[0] * size[1]
+    let room: Vec<u64> = [if q == NONE { total } else { q } for q in places]
+    let sums = spill(mut g, x, move room, [total + 1])?
+    let kept = g.slice(sums, 0, 0, total.to_i64())?
+    let _ = p
+    view_as(mut g, kept, [d[0], c, size[0], size[1]])?
+}
+priv fn blocks(front: [u64], size: [u64], kernel: [u64], how: Conv) -> (Vec<u64>, Vec<u64>) fails { Error } {
+    let k = three(kernel, 2, 1, "kernel_size")?
+    let s = three(how.stride, 2, 1, "stride")?
+    let p = three(how.padding, 2, 0, "padding")?
+    let e = three(how.dilation, 2, 1, "dilation")?
+    let z = three(size, 2, 1, "size")?
+    let out: [u64; 3] = [1, 1, 1]
+    for i in 0..3 {
+        if k[i] == 0 || s[i] == 0 || e[i] == 0 || z[i] + 2 * p[i] < e[i] * (k[i] - 1) + 1 { fail Error.BadArgument { name: "kernel_size" } }
+        out[i] = (z[i] + 2 * p[i] - e[i] * (k[i] - 1) - 1) / s[i] + 1
+    }
+    let full: Vec<u64> = [front[0], front[1], size[0], size[1]]
+    let w = windows(full, 2, z, k, out, s, p, e)
+    let each = volume(k)
+    let n = volume(out)
+    let places: Vec<u64> = Vec.with_capacity<u64>(w.len())
+    for m in 0..front[0] * front[1] { for q in 0..each { for o in 0..n { places.push(w[(m * n + o) * each + q]) } } }
+    (move places, [front[0], front[1] * each, n])
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Interpolation { Nearest, NearestExact, Linear, Cubic, Area }
+/// Resizes the dimensions after the first two to `size`. `Linear` covers PyTorch's linear, bilinear
+/// and trilinear, `Cubic` its bicubic.
+pub fn Graph.interpolate(mut g: Graph, x: Tensor, size: [u64], mode: Interpolation = .Nearest, align_corners: bool = false) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() != size.len() + 2 { fail Error.BadArgument { name: "size" } }
+    if mode == .Area { return g.adaptive_avg_pool(x, size)? }
+    let out = x
+    for a in 0..size.len() {
+        let from_n = d[a + 2]
+        let to_n = size[a]
+        if to_n == 0 || from_n == 0 { fail Error.BadArgument { name: "size" } }
+        let dim = (a + 2).to_i64()
+        let ratio = from_n.to_f64() / to_n.to_f64()
+        if mode == .Nearest || mode == .NearestExact {
+            let half = if mode == .NearestExact { 0.5 } else { 0.0 }
+            let index: Vec<u64> = [std.num.min(((i.to_f64() + half) * ratio).floor().to_u64(), from_n - 1) for i in 0..to_n]
+            out = g.index_select(out, dim, index)?
+            continue
+        }
+        let taps: u64 = if mode == .Linear { 2 } else { 4 }
+        let spots: Vec<Vec<u64>> = [[] for _ in 0..taps]
+        let shares: Vec<Vec<f64>> = [[] for _ in 0..taps]
+        for i in 0..to_n {
+            let c = if align_corners { if to_n == 1 { 0.0 } else { i.to_f64() * (from_n - 1).to_f64() / (to_n - 1).to_f64() } } else { (i.to_f64() + 0.5) * ratio - 0.5 }
+            if mode == .Linear && c < 0.0 { c = 0.0 }
+            let base = c.floor()
+            let t = c - base
+            for k in 0..taps {
+                let place = base.to_i64() + k.to_i64() - (if taps == 4 { 1 } else { 0 })
+                spots[k].push(std.num.min(std.num.max(place, 0), from_n.to_i64() - 1).to_u64())
+                shares[k].push(real(if taps == 2 { if k == 0 { 1.0 - t } else { t } } else { cubic(match k { 0 => 1.0 + t, 1 => t, 2 => 1.0 - t, _ => 2.0 - t }) }))
+            }
+        }
+        let shape: Vec<u64> = [if j == a + 2 { to_n } else { 1 } for j in 0..d.len()]
+        let sum: Option<Tensor> = .None
+        for k in 0..taps {
+            let p = g.index_select(out, dim, spots[k])?
+            let w = g.tensor(shares[k], shape)?
+            let q = g.mul(p, w)?
+            sum = .Some(match sum { .Some(s) => g.add(s, q)?, .None => q })
+        }
+        out = sum ?? out
+    }
+    out
+}
+priv fn cubic(t: f64) -> f64 {
+    let a = -0.75
+    if t <= 1.0 { ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0 } else if t < 2.0 { a * (((t - 5.0) * t + 8.0) * t - 4.0) } else { 0.0 }
+}

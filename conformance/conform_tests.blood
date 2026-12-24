@@ -70,3 +70,39 @@ test "wrong models are noticed" {
     assert check_model("mse\t\t2x1:1.0 2.0;1x1:1.0\t!\t1e-09")? == Verdict.Same
     assert check_model("nothing\t\t1x1:1.0;1x1:1.0\t!\t1e-09")? == Verdict.Unknown
 }
+
+test "every recorded PyTorch result is reproduced in double precision" {
+    provide { std.sys.Host } {
+        let same: u64 = 0
+        for line in std.text.split(std.sys.Fs.read_text("conformance/torch_cases.txt")?, "\n") {
+            if line.is_empty() { continue }
+            if check_tensor64(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
+            same = same + 1
+        }
+        assert same == 4875
+    }
+}
+
+test "every recorded PyTorch result is reproduced in single precision" {
+    provide { std.sys.Host } {
+        let same: u64 = 0
+        for line in std.text.split(std.sys.Fs.read_text("conformance/torch_cases.txt")?, "\n") {
+            if line.is_empty() { continue }
+            if check_tensor(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
+            same = same + 1
+        }
+        assert same == 4875
+    }
+}
+
+test "wrong tensors are noticed" {
+    let ask = "neg\t\t:0.5\t"
+    assert check_tensor64("${ask}-0.5 1.15\t1e-09\t0.0002")? == Verdict.Same
+    assert check_tensor("${ask}-0.5 1.15\t1e-09\t0.0002")? == Verdict.Same
+    assert check_tensor64("${ask}-0.500001 1.15\t1e-09\t0.0002")? == Verdict.Different
+    assert check_tensor64("${ask}-0.5 1.150001\t1e-09\t0.0002")? == Verdict.Different
+    assert check_tensor("${ask}-0.51 1.15\t1e-09\t0.0002")? == Verdict.Different
+    assert check_tensor64("${ask}-0.5\t1e-09\t0.0002")? == Verdict.Different
+    assert check_tensor64("${ask}!\t1e-09\t0.0002")? == Verdict.Different
+    assert check_tensor64("nothing\t\t:0.5\t!\t1e-09\t0.0002")? == Verdict.Unknown
+}

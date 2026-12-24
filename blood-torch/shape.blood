@@ -1,0 +1,899 @@
+/// Moving, choosing and summing elements. Nearly everything here is a `Pick` (every output element
+/// is one input element) or a `Spill` (every input element is added to one output element), which
+/// are each other's gradients.
+namespace torch
+
+/// How a dimension lies in memory: `outer` blocks of `len` runs of `inner` elements.
+@derive(Copy)
+priv struct Lane { outer: u64, len: u64, inner: u64 }
+
+priv fn dim_of(dim: i64, rank: u64) -> u64 fails { Error } {
+    let n = std.num.max(rank, 1).to_i64()
+    if dim < -n || dim >= n { fail Error.BadArgument { name: "dim" } }
+    (if dim < 0 { dim + n } else { dim }).to_u64()
+}
+priv fn lane_of(dims: [u64], k: u64) -> Lane {
+    if dims.is_empty() { return Lane { outer: 1, len: 1, inner: 1 } }
+    Lane { outer: count(dims[0..k]), len: dims[k], inner: count(dims[k + 1..dims.len()]) }
+}
+priv fn strides_of(dims: [u64]) -> Vec<i64> {
+    let out: Vec<i64> = [0i64 for _ in dims]
+    let s: i64 = 1
+    for j in 0..dims.len() { let k = dims.len() - 1 - j; out[k] = s; s = s * dims[k].to_i64() }
+    move out
+}
+/// The memory position of every element of a view with these steps, in row-major order.
+priv fn positions(dims: [u64], steps: [i64], start: i64) -> Vec<u64> {
+    let total = count(dims)
+    let out: Vec<u64> = Vec.with_capacity<u64>(total)
+    if total == 0 { return move out }
+    let rank = dims.len()
+    if rank == 0 { out.push(start.to_u64()); return move out }
+    let index: Vec<u64> = [0u64 for _ in dims]
+    let run = dims[rank - 1]
+    let step = steps[rank - 1]
+    let base = start
+    loop {
+        let p = base
+        for _ in 0..run { out.push(p.to_u64()); p = p + step }
+        let k = rank - 1
+        while k > 0 {
+            k = k - 1
+            index[k] = index[k] + 1
+            base = base + steps[k]
+            if index[k] < dims[k] { break }
+            base = base - steps[k] * dims[k].to_i64()
+            index[k] = 0
+            if k == 0 { return move out }
+        }
+        if rank == 1 { return move out }
+    }
+}
+/// Joins dimensions that lie one after another in memory.
+priv fn joined(dims: [u64], steps: [i64]) -> (Vec<u64>, Vec<i64>) {
+    let d: Vec<u64> = []
+    let s: Vec<i64> = []
+    for k in 0..dims.len() {
+        if dims[k] == 1 { continue }
+        let n = d.len()
+        if n > 0 && s[n - 1] == steps[k] * dims[k].to_i64() { d[n - 1] = d[n - 1] * dims[k]; s[n - 1] = steps[k] } else { d.push(dims[k]); s.push(steps[k]) }
+    }
+    if d.is_empty() { d.push(1); s.push(1) }
+    (move d, move s)
+}
+/// The elements of a view with these steps, in row-major order.
+priv fn gathered(x: [f32], dims: [u64], steps: [i64], start: i64) -> Vec<f32> {
+    let total = count(dims)
+    let out: Vec<f32> = Vec.filled(total, 0.0)
+    if total == 0 { return move out }
+    let (d, s) = joined(dims, steps)
+    let last = d.len() - 1
+    let run = d[last]
+    let step = s[last]
+    let starts = positions(d[0..last], s[0..last], start)
+    for r in 0..starts.len() {
+        let dst = out.slice_mut(r * run, (r + 1) * run)
+        let from_here = starts[r]
+        if step == 1 { let _ = std.slice.copy_from(mut dst, x[from_here..from_here + run]) }
+        else if step == 0 { std.slice.fill(mut dst, x[from_here]) }
+        else { let p = from_here.to_i64(); for j in 0..run { dst[j] = x[p.to_u64()]; p = p + step } }
+    }
+    move out
+}
+/// Adds elements back to where `gathered` read them.
+priv fn scattered(d: [f32], dims: [u64], steps: [i64], start: i64, mut into: Vec<f32>) {
+    if d.is_empty() { return }
+    let (e, s) = joined(dims, steps)
+    let last = e.len() - 1
+    let run = e[last]
+    let step = s[last]
+    let starts = positions(e[0..last], s[0..last], start)
+    for r in 0..starts.len() {
+        let src = d[r * run..(r + 1) * run]
+        let from_here = starts[r]
+        if step == 1 { let dst = into.slice_mut(from_here, from_here + run); for j in 0..run { dst[j] = dst[j] + src[j] } }
+        else if step == 0 { into[from_here] = into[from_here] + total_of(src) }
+        else { let p = from_here.to_i64(); for j in 0..run { into[p.to_u64()] = into[p.to_u64()] + src[j]; p = p + step } }
+    }
+}
+/// A sum in double precision, eight at a time.
+priv fn total_of(x: [f32]) -> f32 { real(total_wide(x)) }
+priv fn total_wide(x: [f32]) -> f64 {
+    let s: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let blocks_ = x.len() / 8
+    for b in 0..blocks_ { let y = x[b * 8..b * 8 + 8]; for k in 0u64..8 { s[k] = s[k] + wide(y[k]) } }
+    for i in blocks_ * 8..x.len() { s[0] = s[0] + wide(x[i]) }
+    s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7]
+}
+/// The shape two tensors broadcast to.
+priv fn common(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let n = std.num.max(a.len(), b.len())
+    let out: Vec<u64> = []
+    for i in 0..n {
+        let x = if i + a.len() < n { 1 } else { a[i + a.len() - n] }
+        let y = if i + b.len() < n { 1 } else { b[i + b.len() - n] }
+        if x != y && x != 1 && y != 1 { fail Error.Shape { left: a.to_vec(), right: b.to_vec() } }
+        out.push(if x == 1 { y } else { x })
+    }
+    move out
+}
+/// Steps for reading a tensor of shape `dims` as if it had the shape `to`.
+priv fn spread_steps(dims: [u64], to: [u64]) -> Vec<i64> {
+    let s = strides_of(dims)
+    let gap = to.len() - dims.len()
+    [if i < gap || dims[i - gap] != to[i] { 0 } else { s[i - gap] } for i in 0..to.len()]
+}
+/// Whether two shapes are the same.
+priv fn alike(a: [u64], b: [u64]) -> bool { if a.len() != b.len() { return false }; for i in 0..a.len() { if a[i] != b[i] { return false } }; true }
+/// The data repeated to a larger shape, borrowed if there is nothing to repeat.
+priv fn stretched(data: [f32], dims: [u64], to: [u64], mut scratch: Vec<f32>) -> [f32] from { data, scratch } {
+    if data.len() == count(to) { return data }
+    scratch = spread(data, dims, to)
+    scratch.view_of()
+}
+priv fn spread(data: [f32], dims: [u64], to: [u64]) -> Vec<f32> {
+    if data.is_empty() { return [] }
+    if data.len() == 1 { return Vec.filled(count(to), data[0]) }
+    gathered(data, to, spread_steps(dims, to), 0)
+}
+/// Sums a gradient of shape `from_dims` back to the shape it was repeated from.
+priv fn fold(move d: Vec<f32>, from_dims: [u64], to: [u64]) -> Vec<f32> {
+    let n = count(to)
+    if n == d.len() { return move d }
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    if d.is_empty() || n == 0 { return move out }
+    scattered(d, from_dims, spread_steps(to, from_dims), 0, mut out)
+    move out
+}
+priv fn picked(x: [f32], at: [u64], blank: f32) -> Vec<f32> { [if p == NONE { blank } else { x[p] } for p in at] }
+priv fn spilled(x: [f32], at: [u64], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..x.len() { let p = at[i]; if p != NONE { out[p] = out[p] + x[i] } }
+    move out
+}
+
+priv fn pick(mut g: Graph, x: Tensor, move at_: Vec<u64>, move dims: Vec<u64>, blank: f32 = 0.0) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let out = picked(g.nodes[a].data, at_, blank)
+    let needs = g.nodes[a].needs
+    put(mut g, move out, move dims, .Pick { a, at: move at_ }, needs)
+}
+/// A tensor that reads another with these steps.
+priv fn strided(mut g: Graph, x: Tensor, move dims: Vec<u64>, move steps: Vec<i64>, start: i64 = 0) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let out = gathered(g.nodes[a].data, dims, steps, start)
+    let needs = g.nodes[a].needs
+    put(mut g, move out, move dims, .Strided { a, steps: move steps, start }, needs)
+}
+/// Adds up in double precision, as long sums of `f32` drift.
+priv fn spill(mut g: Graph, x: Tensor, move at_: Vec<u64>, move dims: Vec<u64>) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let sums: Vec<f64> = Vec.filled(count(dims), 0.0)
+    let v = g.nodes[a].data.view_of()
+    for i in 0..v.len() { sums[at_[i]] = sums[at_[i]] + wide(v[i]) }
+    let out: Vec<f32> = [real(s) for s in sums]
+    let needs = g.nodes[a].needs
+    put(mut g, move out, move dims, .Spill { a, at: move at_ }, needs)
+}
+priv fn dims_of(g: Graph, x: Tensor) -> Vec<u64> fails { Error } { let i = at(g, x)?; g.nodes[i].dims.clone() }
+
+// --- Shapes ---
+
+/// The same elements in another shape. One size may be -1, to be worked out.
+pub fn Graph.reshape(mut g: Graph, x: Tensor, shape: [i64]) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let n = g.nodes[a].data.len()
+    let known: u64 = 1
+    let free: u64 = 0
+    for s in shape { if s == -1 { free = free + 1 } else if s < 0 { fail Error.BadArgument { name: "shape" } } else { known = known * s.to_u64() } }
+    if free > 1 || (free == 1 && (known == 0 || n % known != 0)) { fail Error.BadArgument { name: "shape" } }
+    let dims: Vec<u64> = [if s == -1 { n / known } else { s.to_u64() } for s in shape]
+    view_as(mut g, x, dims)?
+}
+priv fn view_as(mut g: Graph, x: Tensor, dims: [u64]) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    if count(dims) != g.nodes[a].data.len() { fail Error.Shape { left: g.nodes[a].dims.clone(), right: dims.to_vec() } }
+    let d = g.nodes[a].data.clone()
+    let needs = g.nodes[a].needs
+    put(mut g, move d, dims.to_vec(), .Reshape { a }, needs)
+}
+/// Joins the dimensions from `start_dim` to `end_dim` into one.
+pub fn Graph.flatten(mut g: Graph, x: Tensor, start_dim: i64 = 0, end_dim: i64 = -1) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.is_empty() { return view_as(mut g, x, [1])? }
+    let a = dim_of(start_dim, d.len())?
+    let b = dim_of(end_dim, d.len())?
+    if a > b { fail Error.BadArgument { name: "start_dim" } }
+    let out: Vec<u64> = d[0..a].to_vec()
+    out.push(count(d[a..b + 1]))
+    for k in b + 1..d.len() { out.push(d[k]) }
+    view_as(mut g, x, out)?
+}
+/// Splits dimension `dim` into the sizes `sizes`.
+pub fn Graph.unflatten(mut g: Graph, x: Tensor, dim: i64, sizes: [u64]) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let k = dim_of(dim, d.len())?
+    let out = d[0..k].to_vec()
+    for s in sizes { out.push(s) }
+    for j in k + 1..d.len() { out.push(d[j]) }
+    view_as(mut g, x, out)?
+}
+/// Drops every dimension of size 1.
+pub fn Graph.squeeze(mut g: Graph, x: Tensor) -> Tensor fails { Error } { let d: Vec<u64> = [s for s in dims_of(g, x)? if s != 1]; view_as(mut g, x, d)? }
+/// Drops dimension `dim` if its size is 1.
+pub fn Graph.squeeze_dim(mut g: Graph, x: Tensor, dim: i64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let k = dim_of(dim, d.len())?
+    let out: Vec<u64> = [d[i] for i in 0..d.len() if i != k || d[i] != 1]
+    view_as(mut g, x, out)?
+}
+pub fn Graph.unsqueeze(mut g: Graph, x: Tensor, dim: i64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let k = dim_of(dim, d.len() + 1)?
+    let out = d[0..k].to_vec()
+    out.push(1)
+    for j in k..d.len() { out.push(d[j]) }
+    view_as(mut g, x, out)?
+}
+pub fn Graph.permute(mut g: Graph, x: Tensor, dims: [i64]) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let s = strides_of(d)
+    let order: Vec<u64> = []
+    for k in dims { let j = dim_of(k, d.len())?; for o in order { if o == j { fail Error.BadArgument { name: "dims" } } }; order.push(j) }
+    if order.len() != d.len() { fail Error.BadArgument { name: "dims" } }
+    let to: Vec<u64> = [d[j] for j in order]
+    let steps: Vec<i64> = [s[j] for j in order]
+    strided(mut g, x, move to, move steps)?
+}
+pub fn Graph.transpose(mut g: Graph, x: Tensor, dim0: i64, dim1: i64) -> Tensor fails { Error } {
+    let n = dims_of(g, x)?.len()
+    let a = dim_of(dim0, n)?
+    let b = dim_of(dim1, n)?
+    let order: Vec<i64> = [(if k == a { b } else if k == b { a } else { k }).to_i64() for k in 0..n]
+    g.permute(x, order)?
+}
+/// A matrix with rows and columns swapped.
+pub fn Graph.t(mut g: Graph, x: Tensor) -> Tensor fails { Error } { let n = dims_of(g, x)?.len(); if n > 2 { fail Error.BadArgument { name: "x" } }; if n < 2 { return x }; g.transpose(x, 0, 1)? }
+pub fn Graph.movedim(mut g: Graph, x: Tensor, source: i64, destination: i64) -> Tensor fails { Error } {
+    let n = dims_of(g, x)?.len()
+    let a = dim_of(source, n)?
+    let b = dim_of(destination, n)?
+    let rest: Vec<u64> = [k for k in 0..n if k != a]
+    let order: Vec<i64> = [(if k == b { a } else { rest[if k < b { k } else { k - 1 }] }).to_i64() for k in 0..n]
+    g.permute(x, order)?
+}
+/// Repeats dimensions of size 1 without being asked to by an operation.
+pub fn Graph.expand(mut g: Graph, x: Tensor, shape: [u64]) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if common(d, shape)? != shape.to_vec() { fail Error.Shape { left: move d, right: shape.to_vec() } }
+    strided(mut g, x, shape.to_vec(), spread_steps(d, shape))?
+}
+/// Repeats the whole tensor along every dimension.
+pub fn Graph.repeat(mut g: Graph, x: Tensor, times: [u64]) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if times.len() < d.len() { fail Error.BadArgument { name: "times" } }
+    let gap = times.len() - d.len()
+    let full: Vec<u64> = [if i < gap { 1 } else { d[i - gap] } for i in 0..times.len()]
+    let out = view_as(mut g, x, full)?
+    for k in 0..times.len() {
+        if times[k] == 1 { continue }
+        let index: Vec<u64> = [i % full[k] for i in 0..full[k] * times[k]]
+        out = g.index_select(out, k.to_i64(), index)?
+    }
+    out
+}
+pub fn Graph.repeat_interleave(mut g: Graph, x: Tensor, times: u64, dim: i64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let index: Vec<u64> = [i / times for i in 0..d[dim_of(dim, d.len())?] * times]
+    g.index_select(x, dim, index)?
+}
+
+// --- Parts ---
+
+/// Every `step`-th element from `start` to `end` along a dimension; negative places count from the end.
+pub fn Graph.slice(mut g: Graph, x: Tensor, dim: i64, start: i64 = 0, end: i64 = i64.MAX, step: u64 = 1) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.is_empty() || step == 0 { fail Error.BadArgument { name: "step" } }
+    let k = dim_of(dim, d.len())?
+    let n = d[k].to_i64()
+    let a = std.num.min(std.num.max(if start < 0 { start + n } else { start }, 0), n)
+    let b = std.num.min(std.num.max(if end < 0 { end + n } else { end }, a), n)
+    let s = strides_of(d)
+    let first = a * s[k]
+    d[k] = ((b - a).to_u64() + step - 1) / step
+    s[k] = s[k] * step.to_i64()
+    strided(mut g, x, move d, move s, first)?
+}
+pub fn Graph.narrow(mut g: Graph, x: Tensor, dim: i64, start: u64, length: u64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if start + length > d[dim_of(dim, d.len())?] { fail Error.BadArgument { name: "length" } }
+    g.slice(x, dim, start.to_i64(), (start + length).to_i64())?
+}
+/// Element `index` along `dim`, which disappears.
+pub fn Graph.select(mut g: Graph, x: Tensor, dim: i64, index: i64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.is_empty() { fail Error.BadArgument { name: "dim" } }
+    let k = dim_of(dim, d.len())?
+    let i = if index < 0 { index + d[k].to_i64() } else { index }
+    if i < 0 || i >= d[k].to_i64() { fail Error.BadArgument { name: "index" } }
+    let s = strides_of(d)
+    let to: Vec<u64> = [d[j] for j in 0..d.len() if j != k]
+    let steps: Vec<i64> = [s[j] for j in 0..d.len() if j != k]
+    strided(mut g, x, move to, move steps, i * s[k])?
+}
+/// Pieces of `size` along `dim`; the last may be smaller.
+pub fn Graph.split(mut g: Graph, x: Tensor, size: u64, dim: i64 = 0) -> Vec<Tensor> fails { Error } {
+    if size == 0 { fail Error.BadArgument { name: "size" } }
+    let d = dims_of(g, x)?
+    let n = d[dim_of(dim, d.len())?]
+    let out: Vec<Tensor> = []
+    let i: u64 = 0
+    while i < n || i == 0 { out.push(g.slice(x, dim, i.to_i64(), std.num.min(i + size, n).to_i64())?); i = i + size }
+    move out
+}
+/// At most `chunks` pieces of equal size.
+pub fn Graph.chunk(mut g: Graph, x: Tensor, chunks: u64, dim: i64 = 0) -> Vec<Tensor> fails { Error } {
+    if chunks == 0 { fail Error.BadArgument { name: "chunks" } }
+    let d = dims_of(g, x)?
+    let n = d[dim_of(dim, d.len())?]
+    g.split(x, std.num.max((n + chunks - 1) / chunks, 1), dim)?
+}
+/// The tensors one after another along an existing dimension.
+pub fn Graph.cat(mut g: Graph, parts: [Tensor], dim: i64 = 0) -> Tensor fails { Error } {
+    if parts.is_empty() { fail Error.BadArgument { name: "parts" } }
+    let d = dims_of(g, parts[0])?
+    if d.is_empty() { fail Error.BadArgument { name: "parts" } }
+    let k = dim_of(dim, d.len())?
+    let ids: Vec<u64> = []
+    let len: u64 = 0
+    let needs = false
+    for p in parts {
+        let i = at(g, p)?
+        let e = g.nodes[i].dims.view_of()
+        let fits = e.len() == d.len()
+        if fits { for j in 0..d.len() { if j != k && e[j] != d[j] { fits = false } } }
+        if !fits { fail Error.Shape { left: d.clone(), right: e.to_vec() } }
+        len = len + e[k]
+        needs = needs || g.nodes[i].needs
+        ids.push(i)
+    }
+    let outer = count(d[0..k])
+    d[k] = len
+    let out: Vec<f32> = Vec.with_capacity<f32>(count(d))
+    for o in 0..outer { for i in ids {
+        let v = g.nodes[i].data.view_of()
+        let run = v.len() / outer
+        for x in v[o * run..(o + 1) * run] { out.push(x) }
+    } }
+    if out.is_empty() { return put(mut g, move out, move d, .Leaf, false) }
+    put(mut g, move out, move d, .Cat { parts: move ids, outer }, needs)
+}
+/// The tensors along a new dimension.
+pub fn Graph.stack(mut g: Graph, parts: [Tensor], dim: i64 = 0) -> Tensor fails { Error } {
+    let up: Vec<Tensor> = []
+    for p in parts { up.push(g.unsqueeze(p, dim)?) }
+    g.cat(up, dim)?
+}
+pub fn Graph.index_select(mut g: Graph, x: Tensor, dim: i64, index: [u64]) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.is_empty() { fail Error.BadArgument { name: "dim" } }
+    let k = dim_of(dim, d.len())?
+    let l = lane_of(d, k)
+    for i in index { if i >= l.len { fail Error.BadArgument { name: "index" } } }
+    d[k] = index.len()
+    let p: Vec<u64> = Vec.with_capacity<u64>(count(d))
+    for o in 0..l.outer { for i in index { let base = (o * l.len + i) * l.inner; for j in 0..l.inner { p.push(base + j) } } }
+    pick(mut g, x, move p, move d)?
+}
+/// Positions named by `index` (of shape `shape`) along `dim`, and otherwise their own.
+priv fn along(d: [u64], dim: i64, index: [u64], shape: [u64]) -> Vec<u64> fails { Error } {
+    if shape.len() != d.len() || count(shape) != index.len() { fail Error.Shape { left: d.to_vec(), right: shape.to_vec() } }
+    let k = dim_of(dim, d.len())?
+    let s = strides_of(d)
+    for j in 0..d.len() { if j != k && shape[j] > d[j] { fail Error.Shape { left: d.to_vec(), right: shape.to_vec() } } }
+    let own: Vec<i64> = [if j == k { 0 } else { s[j] } for j in 0..d.len()]
+    let p = positions(shape, own, 0)
+    for i in 0..index.len() {
+        if index[i] >= d[k] { fail Error.BadArgument { name: "index" } }
+        p[i] = p[i] + index[i] * s[k].to_u64()
+    }
+    move p
+}
+/// `out[i][j] = x[index[i][j]][j]` for `dim` 0, and so on. `index` has the shape `shape`.
+pub fn Graph.gather(mut g: Graph, x: Tensor, dim: i64, index: [u64], shape: [u64]) -> Tensor fails { Error } { let p = along(dims_of(g, x)?, dim, index, shape)?; pick(mut g, x, move p, shape.to_vec())? }
+/// `x` with the elements of `src` added at the places `gather` would read. `index` has the shape of `src`.
+pub fn Graph.scatter_add(mut g: Graph, x: Tensor, dim: i64, index: [u64], src: Tensor) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let p = along(d, dim, index, dims_of(g, src)?)?
+    let added = spill(mut g, src, move p, move d)?
+    g.add(x, added)?
+}
+/// `x` with the elements of `src` in place of those `gather` would read.
+pub fn Graph.scatter(mut g: Graph, x: Tensor, dim: i64, index: [u64], src: Tensor) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let p = along(d, dim, index, dims_of(g, src)?)?
+    // The last of several values for one place wins.
+    let from_here: Vec<u64> = Vec.filled(count(d), NONE)
+    for i in 0..p.len() { from_here[p[i]] = i }
+    let mask: Vec<bool> = [q != NONE for q in from_here]
+    let new = pick(mut g, src, move from_here, move d)?
+    g.where_(mask, new, x)?
+}
+/// Adds row `i` of `src` to row `index[i]` of `x`, along `dim`.
+pub fn Graph.index_add(mut g: Graph, x: Tensor, dim: i64, index: [u64], src: Tensor) -> Tensor fails { Error } {
+    let e = dims_of(g, src)?
+    let l = lane_of(e, dim_of(dim, e.len())?)
+    if l.len != index.len() { fail Error.BadArgument { name: "index" } }
+    let full: Vec<u64> = [index[(i / l.inner) % l.len] for i in 0..count(e)]
+    g.scatter_add(x, dim, full, src)?
+}
+/// The elements where `mask` is true, in one row.
+pub fn Graph.masked_select(mut g: Graph, x: Tensor, mask: [bool]) -> Tensor fails { Error } {
+    if mask.len() != g.numel(x)? { fail Error.Shape { left: dims_of(g, x)?, right: [mask.len()] } }
+    let p: Vec<u64> = [i for i in 0..mask.len() if mask[i]]
+    let n = p.len()
+    pick(mut g, x, move p, [n])?
+}
+pub fn Graph.flip(mut g: Graph, x: Tensor, dims: [i64]) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let s = strides_of(d)
+    let start: i64 = 0
+    if count(d) == 0 { return x }
+    for k in dims { let j = dim_of(k, d.len())?; start = start + s[j] * (d[j].to_i64() - 1); s[j] = -s[j] }
+    strided(mut g, x, move d, move s, start)?
+}
+pub fn Graph.roll(mut g: Graph, x: Tensor, shift: i64, dim: i64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let n = d[dim_of(dim, d.len())?].to_i64()
+    if n == 0 { return x }
+    let index: Vec<u64> = [(((i - shift) % n + n) % n).to_u64() for i in 0..n]
+    g.index_select(x, dim, index)?
+}
+/// Windows of `size` elements, `step` apart, along `dim`, as a new last dimension.
+pub fn Graph.unfold_dim(mut g: Graph, x: Tensor, dim: i64, size: u64, step: u64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let k = dim_of(dim, d.len())?
+    if step == 0 || size > d[k] { fail Error.BadArgument { name: "size" } }
+    let s = strides_of(d)
+    let run = s[k]
+    d[k] = (d[k] - size) / step + 1
+    s[k] = run * step.to_i64()
+    d.push(size)
+    s.push(run)
+    strided(mut g, x, move d, move s)?
+}
+pub fn Graph.diagonal(mut g: Graph, x: Tensor, offset: i64 = 0, dim1: i64 = 0, dim2: i64 = 1) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let a = dim_of(dim1, d.len())?
+    let b = dim_of(dim2, d.len())?
+    if a == b { fail Error.BadArgument { name: "dim2" } }
+    let s = strides_of(d)
+    let n = if offset >= 0 { std.num.min(d[a].to_i64(), d[b].to_i64() - offset) } else { std.num.min(d[a].to_i64() + offset, d[b].to_i64()) }
+    let to: Vec<u64> = [d[j] for j in 0..d.len() if j != a && j != b]
+    let steps: Vec<i64> = [s[j] for j in 0..d.len() if j != a && j != b]
+    to.push(std.num.max(n, 0).to_u64())
+    steps.push(s[a] + s[b])
+    strided(mut g, x, move to, move steps, if n <= 0 { 0 } else if offset >= 0 { offset * s[b] } else { -offset * s[a] })?
+}
+/// A square matrix with `x` on a diagonal, or the diagonal of a matrix.
+pub fn Graph.diag(mut g: Graph, x: Tensor, diagonal: i64 = 0) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() == 2 { return g.diagonal(x, diagonal)? }
+    if d.len() != 1 { fail Error.BadArgument { name: "x" } }
+    let n = d[0] + diagonal.abs().to_u64()
+    let p: Vec<u64> = Vec.filled(n * n, NONE)
+    let down = if diagonal < 0 { (-diagonal).to_u64() } else { 0 }
+    let over = if diagonal > 0 { diagonal.to_u64() } else { 0 }
+    for i in 0..d[0] { p[(i + down) * n + i + over] = i }
+    pick(mut g, x, move p, [n, n])?
+}
+priv fn triangle(mut g: Graph, x: Tensor, k: i64, lower: bool) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() < 2 { fail Error.BadArgument { name: "x" } }
+    let rows = d[d.len() - 2]
+    let cols = d[d.len() - 1]
+    let p: Vec<u64> = []
+    for i in 0..count(d) {
+        let gap = (i % cols).to_i64() - ((i / cols) % rows).to_i64()
+        p.push(if (lower && gap <= k) || (!lower && gap >= k) { i } else { NONE })
+    }
+    pick(mut g, x, move p, move d)?
+}
+pub fn Graph.tril(mut g: Graph, x: Tensor, diagonal: i64 = 0) -> Tensor fails { Error } { triangle(mut g, x, diagonal, true)? }
+pub fn Graph.triu(mut g: Graph, x: Tensor, diagonal: i64 = 0) -> Tensor fails { Error } { triangle(mut g, x, diagonal, false)? }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PadMode { Constant, Reflect, Replicate, Circular }
+/// Adds elements around the last dimensions. `pad` is `(before, after)` for the last dimension, then
+/// for the one before it, and so on; negative numbers cut off (only with `Constant`).
+pub fn Graph.pad(mut g: Graph, x: Tensor, pad: [(i64, i64)], mode: PadMode = .Constant, value: f64 = 0.0) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if pad.len() > d.len() { fail Error.BadArgument { name: "pad" } }
+    let from_here: Vec<Vec<u64>> = []
+    for k in 0..d.len() {
+        let n = d[k].to_i64()
+        let (before, after) = if d.len() - 1 - k < pad.len() { pad[d.len() - 1 - k] } else { (0i64, 0i64) }
+        if before + n + after < 0 { fail Error.BadArgument { name: "pad" } }
+        if mode != .Constant {
+            let most = if mode == .Reflect { n - 1 } else if mode == .Circular { n } else { i64.MAX }
+            if before < 0 || after < 0 || before > most || after > most { fail Error.BadArgument { name: "pad" } }
+        }
+        let row: Vec<u64> = []
+        for i in -before..n + after {
+            if i >= 0 && i < n { row.push(i.to_u64()); continue }
+            row.push(match mode {
+                .Constant => NONE,
+                .Reflect => (if i < 0 { -i } else { 2 * (n - 1) - i }).to_u64(),
+                .Replicate => (if i < 0 { 0 } else { n - 1 }).to_u64(),
+                .Circular => ((i + n) % n).to_u64(),
+            })
+        }
+        from_here.push(move row)
+    }
+    let at_: Vec<u64> = [0]
+    for k in 0..d.len() {
+        let next: Vec<u64> = Vec.with_capacity<u64>(at_.len() * from_here[k].len())
+        for p in at_ { for q in from_here[k] { next.push(if p == NONE || q == NONE { NONE } else { p * d[k] + q }) } }
+        at_ = move next
+    }
+    let to: Vec<u64> = [r.len() for r in from_here]
+    pick(mut g, x, move at_, move to, real(value))?
+}
+/// Turns `r * r` channels into `r` times the height and width.
+pub fn Graph.pixel_shuffle(mut g: Graph, x: Tensor, r: u64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() != 4 || r == 0 || d[1] % (r * r) != 0 { fail Error.BadArgument { name: "x" } }
+    let c = d[1] / (r * r)
+    let a = view_as(mut g, x, [d[0], c, r, r, d[2], d[3]])?
+    let b = g.permute(a, [0, 1, 4, 2, 5, 3])?
+    view_as(mut g, b, [d[0], c, d[2] * r, d[3] * r])?
+}
+pub fn Graph.pixel_unshuffle(mut g: Graph, x: Tensor, r: u64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() != 4 || r == 0 || d[2] % r != 0 || d[3] % r != 0 { fail Error.BadArgument { name: "x" } }
+    let a = view_as(mut g, x, [d[0], d[1], d[2] / r, r, d[3] / r, r])?
+    let b = g.permute(a, [0, 1, 3, 5, 2, 4])?
+    view_as(mut g, b, [d[0], d[1] * r * r, d[2] / r, d[3] / r])?
+}
+pub fn Graph.channel_shuffle(mut g: Graph, x: Tensor, groups: u64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() < 2 || groups == 0 || d[1] % groups != 0 { fail Error.BadArgument { name: "groups" } }
+    let index: Vec<u64> = [(i % groups) * (d[1] / groups) + i / groups for i in 0..d[1]]
+    g.index_select(x, 1, index)?
+}
+/// 1 at each label's place in a row of `classes`, 0 elsewhere.
+pub fn Graph.one_hot(mut g: Graph, labels: [u64], classes: u64) -> Tensor fails { Error } {
+    let v: Vec<f32> = Vec.filled(labels.len() * classes, 0.0)
+    for i in 0..labels.len() { if labels[i] >= classes { fail Error.BadArgument { name: "labels" } }; v[i * classes + labels[i]] = 1.0 }
+    put(mut g, move v, [labels.len(), classes], .Leaf, false)
+}
+
+// --- Sums and other summaries ---
+
+/// Summaries go over all dimensions if none are named.
+pub const ALL: [i64; 0] = []
+
+/// Where every element goes, and the shapes with and without the summed dimensions.
+priv fn summing(d: [u64], dims: [i64]) -> (Vec<u64>, Vec<u64>, Vec<u64>) fails { Error } {
+    let gone: Vec<bool> = [dims.is_empty() for _ in d]
+    for k in dims { let j = dim_of(k, d.len())?; if !d.is_empty() { if gone[j] { fail Error.BadArgument { name: "dim" } }; gone[j] = true } }
+    let kept: Vec<u64> = [if gone[j] { 1 } else { d[j] } for j in 0..d.len()]
+    let s = strides_of(kept)
+    let steps: Vec<i64> = [if gone[j] { 0 } else { s[j] } for j in 0..d.len()]
+    let short: Vec<u64> = [d[j] for j in 0..d.len() if !gone[j]]
+    (positions(d, steps, 0), move kept, move short)
+}
+pub fn Graph.sum(mut g: Graph, x: Tensor, dim: [i64] = ALL, keepdim: bool = false) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let (kept, short) = left_over(d, dim)?
+    let to = if keepdim { move kept } else { move short }
+    // One stretch of neighbouring dimensions at a time, from the last.
+    let gone: Vec<bool> = [dim.is_empty() for _ in d]
+    for k in dim { if !d.is_empty() { gone[dim_of(k, d.len())?] = true } }
+    let out = x
+    let k = d.len()
+    while k > 0 {
+        k = k - 1
+        if !gone[k] { continue }
+        let first = k
+        while first > 0 && gone[first - 1] { first = first - 1 }
+        let l = Lane { outer: count(d[0..first]), len: count(d[first..k + 1]), inner: count(d[k + 1..d.len()]) }
+        for j in first..k + 1 { d[j] = 1 }
+        out = sum_lane(mut g, out, l, d)?
+        k = first
+    }
+    let a = at(g, out)?
+    if out != x { g.nodes[a].dims = move to; return out }
+    view_as(mut g, x, to)?
+}
+priv fn sum_lane(mut g: Graph, x: Tensor, l: Lane, dims: [u64]) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let v = g.nodes[a].data.view_of()
+    let out: Vec<f32> = Vec.with_capacity<f32>(l.outer * l.inner)
+    if l.inner == 1 { for o in 0..l.outer { out.push(total_of(v[o * l.len..(o + 1) * l.len])) } } else {
+        let sums: Vec<f64> = Vec.filled(l.inner, 0.0)
+        for o in 0..l.outer {
+            for i in 0..l.inner { sums[i] = 0.0 }
+            for j in 0..l.len { let row = v[(o * l.len + j) * l.inner..(o * l.len + j + 1) * l.inner]; let t = sums.slice_mut(0, l.inner); for i in 0..l.inner { t[i] = t[i] + wide(row[i]) } }
+            for q in sums { out.push(real(q)) }
+        }
+    }
+    let needs = g.nodes[a].needs
+    put(mut g, move out, dims.to_vec(), .SumLane { a, lane: l }, needs)
+}
+/// The shapes with and without the summed dimensions.
+priv fn left_over(d: [u64], dims: [i64]) -> (Vec<u64>, Vec<u64>) fails { Error } {
+    let gone: Vec<bool> = [dims.is_empty() for _ in d]
+    for k in dims { let j = dim_of(k, d.len())?; if !d.is_empty() { if gone[j] { fail Error.BadArgument { name: "dim" } }; gone[j] = true } }
+    ([if gone[j] { 1 } else { d[j] } for j in 0..d.len()], [d[j] for j in 0..d.len() if !gone[j]])
+}
+priv fn share(g: Graph, x: Tensor, dim: [i64]) -> f64 fails { Error } {
+    let (kept, _) = left_over(dims_of(g, x)?, dim)?
+    g.numel(x)?.to_f64() / count(kept).to_f64()
+}
+pub fn Graph.mean(mut g: Graph, x: Tensor, dim: [i64] = ALL, keepdim: bool = false) -> Tensor fails { Error } { let n = share(g, x, dim)?; let s = g.sum(x, dim, keepdim)?; g.mul_scalar(s, 1.0 / n)? }
+/// The variance, dividing by the number of elements less `correction`.
+pub fn Graph.var(mut g: Graph, x: Tensor, dim: [i64] = ALL, correction: f64 = 1.0, keepdim: bool = false) -> Tensor fails { Error } {
+    let n = share(g, x, dim)?
+    let m = g.mean(x, dim, true)?
+    let c = g.sub(x, m)?
+    let q = g.square(c)?
+    let s = g.sum(q, dim, keepdim)?
+    g.mul_scalar(s, 1.0 / std.f64.max(n - correction, 0.0))?
+}
+pub fn Graph.std(mut g: Graph, x: Tensor, dim: [i64] = ALL, correction: f64 = 1.0, keepdim: bool = false) -> Tensor fails { Error } { let v = g.var(x, dim, correction, keepdim)?; one(mut g, v, .Root)? }
+/// The product over all dimensions named.
+pub fn Graph.prod(mut g: Graph, x: Tensor, dim: [i64] = ALL, keepdim: bool = false) -> Tensor fails { Error } {
+    let (p, kept, short) = summing(dims_of(g, x)?, dim)?
+    multiplied(mut g, x, move p, if keepdim { move kept } else { move short })?
+}
+priv fn multiplied(mut g: Graph, x: Tensor, move p: Vec<u64>, move to: Vec<u64>) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let out: Vec<f32> = Vec.filled(count(to), 1.0)
+    for i in 0..p.len() { out[p[i]] = out[p[i]] * g.nodes[a].data[i] }
+    let needs = g.nodes[a].needs
+    put(mut g, move out, move to, .Prod { a, at: move p }, needs)
+}
+/// The gradient of a product is the product of the others, also where one of them is zero.
+priv fn prod_slope(x: [f32], at_: [u64], z: [f32], d: [f32]) -> Vec<f32> {
+    let zeros: Vec<u64> = Vec.filled(z.len(), 0)
+    let rest: Vec<f32> = Vec.filled(z.len(), 1.0)
+    for i in 0..x.len() { if x[i] == 0.0 { zeros[at_[i]] = zeros[at_[i]] + 1 } else { rest[at_[i]] = rest[at_[i]] * x[i] } }
+    [{
+        let k = at_[i]
+        if zeros[k] == 0 { d[k] * rest[k] / x[i] } else if zeros[k] == 1 && x[i] == 0.0 { d[k] * rest[k] } else { 0.0 }
+    } for i in 0..x.len()]
+}
+/// `max` or `min` along one dimension, with the place of each along it. The first of equals counts.
+priv fn best(mut g: Graph, x: Tensor, dim: i64, keepdim: bool, high: bool) -> (Tensor, Vec<u64>) fails { Error } {
+    let a = at(g, x)?
+    let d = dims_of(g, x)?
+    let k = dim_of(dim, d.len())?
+    let l = lane_of(d, k)
+    if l.len == 0 { fail Error.BadArgument { name: "dim" } }
+    let where_to: Vec<u64> = Vec.filled(l.outer * l.inner, 0)
+    let v = g.nodes[a].data.view_of()
+    for o in 0..l.outer { for i in 0..l.inner {
+        let b: u64 = 0
+        for j in 1..l.len {
+            let new = v[(o * l.len + j) * l.inner + i]
+            let old = v[(o * l.len + b) * l.inner + i]
+            if old == old && (new != new || (if high { new > old } else { new < old })) { b = j }
+        }
+        where_to[o * l.inner + i] = b
+    } }
+    let p: Vec<u64> = [((q / l.inner) * l.len + where_to[q]) * l.inner + q % l.inner for q in 0..where_to.len()]
+    let to: Vec<u64> = if d.is_empty() { [] } else if keepdim { [if j == k { 1 } else { d[j] } for j in 0..d.len()] } else { [d[j] for j in 0..d.len() if j != k] }
+    (pick(mut g, x, move p, move to)?, move where_to)
+}
+pub fn Graph.max(mut g: Graph, x: Tensor, dim: i64, keepdim: bool = false) -> (Tensor, Vec<u64>) fails { Error } { best(mut g, x, dim, keepdim, true)? }
+pub fn Graph.min(mut g: Graph, x: Tensor, dim: i64, keepdim: bool = false) -> (Tensor, Vec<u64>) fails { Error } { best(mut g, x, dim, keepdim, false)? }
+/// Largest elements; the gradient is shared between equals.
+priv fn extreme(mut g: Graph, x: Tensor, dim: [i64], keepdim: bool, high: bool) -> Tensor fails { Error } {
+    let (p, kept, short) = summing(dims_of(g, x)?, dim)?
+    extreme_at(mut g, x, p, if keepdim { move kept } else { move short }, high)?
+}
+/// The largest of the elements that go to each place.
+priv fn extreme_at(mut g: Graph, x: Tensor, p: [u64], move to: Vec<u64>, high: bool) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let n = count(to)
+    if p.is_empty() { fail Error.BadArgument { name: "x" } }
+    let top: Vec<f32> = Vec.filled(n, if high { -std.f32.INFINITY } else { std.f32.INFINITY })
+    let first: Vec<u64> = Vec.filled(n, NONE)
+    let equals: Vec<u64> = Vec.filled(n, 0)
+    let v = g.nodes[a].data.view_of()
+    for i in 0..p.len() {
+        let k = p[i]
+        let better = first[k] == NONE || (top[k] == top[k] && (v[i] != v[i] || (if high { v[i] > top[k] } else { v[i] < top[k] })))
+        if better { top[k] = v[i]; first[k] = i; equals[k] = 1 } else if v[i] == top[k] { equals[k] = equals[k] + 1 }
+    }
+    let most: u64 = 1
+    for e in equals { most = std.num.max(most, e) }
+    if most == 1 { return pick(mut g, x, move first, move to)? }
+    // An average of the equals, padded to the same number for each.
+    let seats: Vec<u64> = Vec.filled(n * most, NONE)
+    let used: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..p.len() { let k = p[i]; if v[i] == top[k] || (v[i] != v[i] && first[k] == i) { seats[k * most + used[k]] = i; used[k] = used[k] + 1 } }
+    let per: Vec<f32> = [1.0 / real(std.num.max(u, 1).to_f64()) for u in used]
+    let needs = g.nodes[a].needs
+    put(mut g, move top, move to, .AvgPool { a, at: move seats, per: move per }, needs)
+}
+pub fn Graph.amax(mut g: Graph, x: Tensor, dim: [i64] = ALL, keepdim: bool = false) -> Tensor fails { Error } { extreme(mut g, x, dim, keepdim, true)? }
+pub fn Graph.amin(mut g: Graph, x: Tensor, dim: [i64] = ALL, keepdim: bool = false) -> Tensor fails { Error } { extreme(mut g, x, dim, keepdim, false)? }
+/// The place of the largest element along `dim`.
+pub fn Graph.argmax(g: Graph, x: Tensor, dim: i64 = -1) -> Vec<u64> fails { Error } { peak(g, x, dim, true)? }
+pub fn Graph.argmin(g: Graph, x: Tensor, dim: i64 = -1) -> Vec<u64> fails { Error } { peak(g, x, dim, false)? }
+priv fn peak(g: Graph, x: Tensor, dim: i64, high: bool) -> Vec<u64> fails { Error } {
+    let d = dims_of(g, x)?
+    let l = lane_of(d, dim_of(dim, d.len())?)
+    if l.len == 0 { fail Error.BadArgument { name: "dim" } }
+    let v = g.values(x)?
+    let out: Vec<u64> = []
+    for o in 0..l.outer { for i in 0..l.inner {
+        let b: u64 = 0
+        for j in 1..l.len {
+            let new = v[(o * l.len + j) * l.inner + i]
+            let old = v[(o * l.len + b) * l.inner + i]
+            if old == old && (new != new || (if high { new > old } else { new < old })) { b = j }
+        }
+        out.push(b)
+    } }
+    move out
+}
+/// Sorted along `dim`, with the old place of each element. Equals keep their order; NaN is largest.
+pub fn Graph.sort(mut g: Graph, x: Tensor, dim: i64 = -1, descending: bool = false) -> (Tensor, Vec<u64>) fails { Error } {
+    let d = dims_of(g, x)?
+    let n = lane_of(d, dim_of(dim, d.len())?).len
+    ordered(mut g, x, dim, descending, n)?
+}
+/// The `k` largest (or smallest) along `dim`, in order, with their places.
+pub fn Graph.topk(mut g: Graph, x: Tensor, k: u64, dim: i64 = -1, largest: bool = true) -> (Tensor, Vec<u64>) fails { Error } { ordered(mut g, x, dim, largest, k)? }
+priv fn ordered(mut g: Graph, x: Tensor, dim: i64, descending: bool, take: u64) -> (Tensor, Vec<u64>) fails { Error } {
+    let a = at(g, x)?
+    let d = dims_of(g, x)?
+    let k = dim_of(dim, d.len())?
+    let l = lane_of(d, k)
+    if take > l.len { fail Error.BadArgument { name: "k" } }
+    let old: Vec<u64> = Vec.filled(l.outer * take * l.inner, 0)
+    let p: Vec<u64> = Vec.filled(l.outer * take * l.inner, 0)
+    let v = g.nodes[a].data.view_of()
+    for o in 0..l.outer { for i in 0..l.inner {
+        let row: Vec<(f32, u64)> = [(v[(o * l.len + j) * l.inner + i], j) for j in 0..l.len]
+        row.sort_by { a, b => if descending { rank(b.0, a.0) } else { rank(a.0, b.0) } }
+        for j in 0..take { let q = (o * take + j) * l.inner + i; old[q] = row[j].1; p[q] = (o * l.len + row[j].1) * l.inner + i }
+    } }
+    if !d.is_empty() { d[k] = take }
+    (pick(mut g, x, move p, move d)?, move old)
+}
+priv fn rank(a: f32, b: f32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else if a == b { .Equal } else if a != a && b != b { .Equal } else if a != a { .Greater } else { .Less }
+}
+/// The middle element along `dim`, the lower of two.
+pub fn Graph.median(mut g: Graph, x: Tensor, dim: i64 = -1, keepdim: bool = false) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let n = lane_of(d, dim_of(dim, d.len())?).len
+    if n == 0 { fail Error.BadArgument { name: "dim" } }
+    let (s, _) = g.sort(x, dim)?
+    let mid = ((n - 1) / 2).to_i64()
+    if d.is_empty() { return s }
+    if keepdim { g.slice(s, dim, mid, mid + 1)? } else { g.select(s, dim, mid)? }
+}
+pub fn Graph.cumsum(mut g: Graph, x: Tensor, dim: i64) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let d = dims_of(g, x)?
+    let l = lane_of(d, dim_of(dim, d.len())?)
+    let out = g.nodes[a].data.clone()
+    for o in 0..l.outer { for j in 1..l.len { for k in 0..l.inner { let p = (o * l.len + j) * l.inner + k; out[p] = out[p] + out[p - l.inner] } } }
+    let needs = g.nodes[a].needs
+    put(mut g, move out, move d, .Cumsum { a, lane: l }, needs)
+}
+pub fn Graph.cumprod(mut g: Graph, x: Tensor, dim: i64) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let n = lane_of(d, dim_of(dim, d.len())?).len
+    if d.is_empty() || n == 0 { return x }
+    let out: Vec<Tensor> = [g.slice(x, dim, 0, 1)?]
+    for i in 1..n { let next = g.slice(x, dim, i.to_i64(), i.to_i64() + 1)?; out.push(g.mul(out[i - 1], next)?) }
+    g.cat(out, dim)?
+}
+/// `log(sum(exp(x)))` without overflow.
+pub fn Graph.logsumexp(mut g: Graph, x: Tensor, dim: [i64] = ALL, keepdim: bool = false) -> Tensor fails { Error } {
+    let whole = g.amax(x, dim, true)?
+    let top: Vec<f32> = [if v.is_finite() { v } else { 0.0 } for v in g.values(whole)?]
+    let shape = dims_of(g, whole)?
+    let m = g.tensor(top, shape)?
+    let c = g.sub(x, m)?
+    let e = g.exp(c)?
+    let s = g.sum(e, dim, true)?
+    let r = g.log(s)?
+    let out = g.add(r, m)?
+    if keepdim { return out }
+    let (_, short) = left_over(dims_of(g, x)?, dim)?
+    view_as(mut g, out, short)?
+}
+/// The `p`-norm: 2 by default, `INFINITY` for the largest size, 0 to count what is not zero.
+pub fn Graph.norm(mut g: Graph, x: Tensor, p: f64 = 2.0, dim: [i64] = ALL, keepdim: bool = false) -> Tensor fails { Error } {
+    if p == 2.0 { let q = g.square(x)?; let s = g.sum(q, dim, keepdim)?; return one(mut g, s, .Root)? }
+    let a = g.abs(x)?
+    if p == 1.0 { return g.sum(a, dim, keepdim)? }
+    if p == std.f64.INFINITY { return g.amax(a, dim, keepdim)? }
+    if p == -std.f64.INFINITY { return g.amin(a, dim, keepdim)? }
+    if p == 0.0 { let s = g.sign(a)?; return g.sum(s, dim, keepdim)? }
+    let q = g.pow(a, p)?
+    let s = g.sum(q, dim, keepdim)?
+    g.pow(s, 1.0 / p)?
+}
+/// `x` divided by its `p`-norm along `dim`, or by `eps` if that is larger.
+pub fn Graph.normalize(mut g: Graph, x: Tensor, p: f64 = 2.0, dim: i64 = 1, eps: f64 = 1e-12) -> Tensor fails { Error } {
+    let n = g.norm(x, p, [dim], true)?
+    let c = g.clamp(n, .Some(eps))?
+    g.div(x, c)?
+}
+pub fn Graph.softmax(mut g: Graph, x: Tensor, dim: i64) -> Tensor fails { Error } { soft(mut g, x, dim, false)? }
+pub fn Graph.log_softmax(mut g: Graph, x: Tensor, dim: i64) -> Tensor fails { Error } { soft(mut g, x, dim, true)? }
+pub fn Graph.softmin(mut g: Graph, x: Tensor, dim: i64) -> Tensor fails { Error } { let n = g.neg(x)?; g.softmax(n, dim)? }
+priv fn soft(mut g: Graph, x: Tensor, dim: i64, log: bool) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let d = dims_of(g, x)?
+    let l = lane_of(d, dim_of(dim, d.len())?)
+    let v = g.nodes[a].data.view_of()
+    let out: Vec<f32> = Vec.filled(v.len(), 0.0)
+    if l.inner == 1 { for o in 0..l.outer {
+        let src = v[o * l.len..(o + 1) * l.len]
+        let dst = out.slice_mut(o * l.len, (o + 1) * l.len)
+        let top = -std.f32.INFINITY
+        for e in src { top = if e > top { e } else { top } }
+        for j in 0..l.len { dst[j] = (src[j] - top).exp() }
+        let s = total_of(dst)
+        if log { let low = top + s.ln(); for j in 0..l.len { dst[j] = src[j] - low } } else { let r = 1.0 / s; for j in 0..l.len { dst[j] = dst[j] * r } }
+    } } else { for o in 0..l.outer { for k in 0..l.inner {
+        let top = -std.f32.INFINITY
+        for j in 0..l.len { let e = v[(o * l.len + j) * l.inner + k]; if e > top { top = e } }
+        let s: f32 = 0.0
+        for j in 0..l.len { let p = (o * l.len + j) * l.inner + k; let e = (v[p] - top).exp(); out[p] = e; s = s + e }
+        let low = s.ln()
+        for j in 0..l.len { let p = (o * l.len + j) * l.inner + k; out[p] = if log { v[p] - top - low } else { out[p] / s } }
+    } } }
+    let needs = g.nodes[a].needs
+    put(mut g, move out, move d, if log { .LogSoftmax { a, lane: l } } else { .Softmax { a, lane: l } }, needs)
+}
+
+/// Every lane less its mean and divided by its deviation.
+priv fn standardized(mut g: Graph, x: Tensor, l: Lane, eps: f64) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let v = g.nodes[a].data.view_of()
+    let out: Vec<f32> = Vec.filled(v.len(), 0.0)
+    let scale: Vec<f32> = []
+    for o in 0..l.outer {
+        let src = v[o * l.len..(o + 1) * l.len]
+        let m = real(total_wide(src) / l.len.to_f64())
+        let dst = out.slice_mut(o * l.len, (o + 1) * l.len)
+        for j in 0..l.len { dst[j] = src[j] - m }
+        let r = real(1.0 / (dotted(dst, dst) / l.len.to_f64() + eps).sqrt())
+        for j in 0..l.len { dst[j] = dst[j] * r }
+        scale.push(r)
+    }
+    let needs = g.nodes[a].needs
+    let dims = g.nodes[a].dims.clone()
+    put(mut g, move out, move dims, .Standard { a, len: l.len, scale: move scale }, needs)
+}
+priv fn dotted(x: [f32], y: [f32]) -> f64 {
+    let s: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n = x.len()
+    let blocks_ = n / 8
+    for b in 0..blocks_ { let p = x[b * 8..b * 8 + 8]; let q = y[b * 8..b * 8 + 8]; for k in 0u64..8 { s[k] = s[k] + wide(p[k]) * wide(q[k]) } }
+    for i in blocks_ * 8..n { s[0] = s[0] + wide(x[i]) * wide(y[i]) }
+    s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7]
+}
+priv fn standard_slope(z: [f32], d: [f32], len: u64, scale: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(d.len(), 0.0)
+    for o in 0..scale.len() {
+        let q = z[o * len..(o + 1) * len]
+        let e = d[o * len..(o + 1) * len]
+        let m = real(total_wide(e) / len.to_f64())
+        let k = real(dotted(q, e) / len.to_f64())
+        let r = scale[o]
+        let dst = out.slice_mut(o * len, (o + 1) * len)
+        for j in 0..len { dst[j] = r * (e[j] - m - q[j] * k) }
+    }
+    move out
+}

@@ -1,0 +1,569 @@
+// Made by scripts/double.py from blood-torch/functional.blood; change that file instead.
+/// `torch.nn.functional`: layers and losses as plain functions of tensors.
+namespace torch64
+
+/// `x @ weight^T + bias`, with `weight` of shape `[out, in]`.
+pub fn Graph.linear(mut g: Graph, x: Tensor, weight: Tensor, bias: Option<Tensor> = .None) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let r = times_turned(mut g, x, weight)?
+    if bias is .Some(b) { g.add(r, b)? } else { r }
+}
+/// `a^T W b` for each output, with `weight` of shape `[out, in1, in2]`.
+pub fn Graph.bilinear(mut g: Graph, a: Tensor, b: Tensor, weight: Tensor, bias: Option<Tensor> = .None) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let r = g.einsum("ni,oij,nj->no", [a, weight, b])?
+    if bias is .Some(c) { g.add(r, c)? } else { r }
+}
+/// Row `index[i]` of `weight` for each `i`. Rows equal to `padding_idx` get no gradient.
+pub fn Graph.embedding(mut g: Graph, index: [u64], shape: [u64], weight: Tensor, padding_idx: Option<u64> = .None) -> Tensor fails { Error } {
+    let d = dims_of(g, weight)?
+    if d.len() != 2 || count(shape) != index.len() { fail Error.Shape { left: move d, right: shape.to_vec() } }
+    let rows = g.index_select(weight, 0, index)?
+    if padding_idx is .Some(p) {
+        let still = g.detach(rows)?
+        let mask: Vec<bool> = [index[i / d[1]] == p for i in 0..index.len() * d[1]]
+        rows = g.where_(mask, still, rows)?
+    }
+    let to = shape.to_vec()
+    to.push(d[1])
+    view_as(mut g, rows, to)?
+}
+@derive(Copy, std.Eq, std.Show)
+pub enum Bag { Sum, Mean, Max }
+/// One row for each bag of rows; bag `i` starts at `offsets[i]`. Empty bags give zeros.
+pub fn Graph.embedding_bag(mut g: Graph, index: [u64], offsets: [u64], weight: Tensor, mode: Bag = .Mean) -> Tensor fails { Error } {
+    let d = dims_of(g, weight)?
+    if d.len() != 2 { fail Error.Shape { left: move d, right: [] } }
+    let rows: Vec<Tensor> = []
+    for b in 0..offsets.len() {
+        let end = if b + 1 < offsets.len() { offsets[b + 1] } else { index.len() }
+        if offsets[b] > end || end > index.len() { fail Error.BadArgument { name: "offsets" } }
+        if offsets[b] == end { rows.push(g.zeros([1, d[1]])); continue }
+        let r = g.index_select(weight, 0, index[offsets[b]..end])?
+        rows.push(match mode { .Sum => g.sum(r, [0], true)?, .Mean => g.mean(r, [0], true)?, .Max => g.max(r, 0, true)?.0 })
+    }
+    g.cat(rows)?
+}
+
+// --- Dropout ---
+
+priv fn drop_mask(mut g: Graph, x: Tensor, p: f64, kept: u64) -> Tensor fails { Error } {
+    if p < 0.0 || p > 1.0 { fail Error.BadArgument { name: "p" } }
+    let d = dims_of(g, x)?
+    let shape: Vec<u64> = [if i < kept { d[i] } else { 1 } for i in 0..d.len()]
+    let v: Vec<f64> = []
+    for _ in 0..count(shape) { v.push(if g.rng.range_f64(0.0, 1.0) < p { 0.0 } else { 1.0 }) }
+    g.tensor(v, shape)?
+}
+/// While training, sets elements to 0 with chance `p` and enlarges the others to make up for it.
+pub fn Graph.dropout(mut g: Graph, x: Tensor, p: f64 = 0.5) -> Tensor fails { Error } { let n = dims_of(g, x)?.len(); dropped(mut g, x, p, n)? }
+/// `dropout` for whole channels, the second dimension.
+pub fn Graph.feature_dropout(mut g: Graph, x: Tensor, p: f64 = 0.5) -> Tensor fails { Error } { dropped(mut g, x, p, 2)? }
+priv fn dropped(mut g: Graph, x: Tensor, p: f64, kept: u64) -> Tensor fails { Error } {
+    if !g.training || p == 0.0 { return x }
+    let m = drop_mask(mut g, x, p, kept)?
+    let s = g.mul_scalar(m, if p == 1.0 { 0.0 } else { 1.0 / (1.0 - p) })?
+    g.mul(x, s)?
+}
+/// Dropout that keeps mean and deviation, for networks of `selu`.
+pub fn Graph.alpha_dropout(mut g: Graph, x: Tensor, p: f64 = 0.5) -> Tensor fails { Error } {
+    if !g.training || p == 0.0 { return x }
+    let rank = dims_of(g, x)?.len()
+    let m = drop_mask(mut g, x, p, rank)?
+    if p == 1.0 { return g.mul(x, m)? }
+    let low = -1.7580993408473766
+    let a = 1.0 / ((1.0 - p) * (1.0 + p * low * low)).sqrt()
+    let held = g.mul(x, m)?
+    let n = g.mul_scalar(m, -low)?
+    let rest = g.add_scalar(n, low)?
+    let y = g.add(held, rest)?
+    let z = g.mul_scalar(y, a)?
+    g.add_scalar(z, -a * low * p)?
+}
+/// Draws from each row's chances with noise that lets gradients through; `hard` rounds to 0 and 1.
+pub fn Graph.gumbel_softmax(mut g: Graph, x: Tensor, tau: f64 = 1.0, hard: bool = false, dim: i64 = -1) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let v: Vec<f64> = []
+    for _ in 0..count(d) { v.push(real(-(-(1.0 - g.rng.range_f64(0.0, 1.0)).ln()).ln())) }
+    let noise = g.tensor(v, d)?
+    let s = g.add(x, noise)?
+    let t = g.div_scalar(s, tau)?
+    let soft_ = g.softmax(t, dim)?
+    if !hard { return soft_ }
+    let (_, top) = g.max(soft_, dim, true)?
+    let l = lane_of(d, dim_of(dim, d.len())?)
+    let one: Vec<f64> = Vec.filled(count(d), 0.0)
+    for o in 0..l.outer { for i in 0..l.inner { one[(o * l.len + top[o * l.inner + i]) * l.inner + i] = 1.0 } }
+    let sharp = g.tensor(one, d)?
+    let still = g.detach(soft_)?
+    let gap = g.sub(sharp, still)?
+    g.add(gap, soft_)?
+}
+
+// --- Normalisation ---
+
+priv fn scaled(mut g: Graph, x: Tensor, weight: Option<Tensor>, bias: Option<Tensor>, shape: [u64]) -> Tensor fails { Error } {
+    let out = x
+    if weight is .Some(w) { let v = view_as(mut g, w, shape)?; out = g.mul(out, v)? }
+    if bias is .Some(b) { let v = view_as(mut g, b, shape)?; out = g.add(out, v)? }
+    out
+}
+priv fn standard(mut g: Graph, x: Tensor, mean: Tensor, var: Tensor, eps: f64) -> Tensor fails { Error } {
+    let c = g.sub(x, mean)?
+    let v = g.add_scalar(var, eps)?
+    let s = g.rsqrt(v)?
+    g.mul(c, s)?
+}
+priv fn channel_shape(d: [u64]) -> Vec<u64> { [if i == 1 { d[1] } else { 1 } for i in 0..d.len()] }
+/// Normalises every channel over the batch, or by the running values when they are given and `use_batch`
+/// is off. When it is on and they are given, they are moved by `momentum`.
+pub fn Graph.batch_norm(mut g: Graph, x: Tensor, running: Option<(Tensor, Tensor)> = .None, weight: Option<Tensor> = .None, bias: Option<Tensor> = .None, use_batch: bool = true, momentum: f64 = 0.1, eps: f64 = 1e-5) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() < 2 { fail Error.BadArgument { name: "x" } }
+    let shape = channel_shape(d)
+    if !use_batch {
+        let .Some(r) = running else { fail Error.BadArgument { name: "running" } }
+        let still = (g.detach(r.0)?, g.detach(r.1)?)
+        let m = view_as(mut g, still.0, shape)?
+        let v = view_as(mut g, still.1, shape)?
+        let z = standard(mut g, x, m, v, eps)?
+        return scaled(mut g, z, weight, bias, shape)?
+    }
+    let n = count(d) / std.num.max(d[1], 1)
+    if n < 2 { fail Error.BadArgument { name: "x" } }
+    let over: Vec<i64> = [i.to_i64() for i in 0..d.len() if i != 1]
+    let m = g.mean(x, over, true)?
+    let v = g.var(x, over, 0.0, true)?
+    if running is .Some(r) {
+        let unbias: f64 = n.to_f64() / (n - 1).to_f64()
+        for (slot, now, k) in [(r.0, m, 1.0f64), (r.1, v, unbias)] {
+            let new = g.values(now)?.to_vec()
+            let old = g.values(slot)?
+            let mixed: Vec<f64> = [real(wide(old[i]) * (1.0 - momentum) + wide(new[i]) * k * momentum) for i in 0..new.len()]
+            g.assign(slot, mixed)?
+        }
+    }
+    let z = standard(mut g, x, m, v, eps)?
+    scaled(mut g, z, weight, bias, shape)?
+}
+/// Normalises every channel of every image.
+pub fn Graph.instance_norm(mut g: Graph, x: Tensor, weight: Option<Tensor> = .None, bias: Option<Tensor> = .None, eps: f64 = 1e-5) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() < 3 { fail Error.BadArgument { name: "x" } }
+    let z = standardized(mut g, x, Lane { outer: d[0] * d[1], len: count(d[2..d.len()]), inner: 1 }, eps)?
+    scaled(mut g, z, weight, bias, channel_shape(d))?
+}
+/// Normalises over the last `dims` dimensions.
+pub fn Graph.layer_norm(mut g: Graph, x: Tensor, dims: u64 = 1, weight: Option<Tensor> = .None, bias: Option<Tensor> = .None, eps: f64 = 1e-5) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if dims == 0 || dims > d.len() { fail Error.BadArgument { name: "dims" } }
+    let len = count(d[d.len() - dims..d.len()])
+    let z = standardized(mut g, x, Lane { outer: count(d[0..d.len() - dims]), len, inner: 1 }, eps)?
+    scaled(mut g, z, weight, bias, d[d.len() - dims..d.len()])?
+}
+/// Divides by the root of the mean square over the last `dims` dimensions.
+pub fn Graph.rms_norm(mut g: Graph, x: Tensor, dims: u64 = 1, weight: Option<Tensor> = .None, eps: f64 = 1.1920928955078125e-07) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if dims == 0 || dims > d.len() { fail Error.BadArgument { name: "dims" } }
+    let over: Vec<i64> = [-(i + 1).to_i64() for i in 0..dims]
+    let q = g.square(x)?
+    let m = g.mean(q, over, true)?
+    let e = g.add_scalar(m, eps)?
+    let r = g.rsqrt(e)?
+    let z = g.mul(x, r)?
+    scaled(mut g, z, weight, .None, d[d.len() - dims..d.len()])?
+}
+/// Normalises over groups of channels.
+pub fn Graph.group_norm(mut g: Graph, x: Tensor, groups: u64, weight: Option<Tensor> = .None, bias: Option<Tensor> = .None, eps: f64 = 1e-5) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() < 2 || groups == 0 || d[1] % groups != 0 || count(d) == 0 { fail Error.BadArgument { name: "groups" } }
+    let r = view_as(mut g, x, [d[0], groups, count(d) / d[0] / groups])?
+    let z = g.layer_norm(r, 1, .None, .None, eps)?
+    let b = view_as(mut g, z, d)?
+    scaled(mut g, b, weight, bias, channel_shape(d))?
+}
+/// Divides by a power of the mean square over `size` neighbouring channels.
+pub fn Graph.local_response_norm(mut g: Graph, x: Tensor, size: u64, alpha: f64 = 1e-4, beta: f64 = 0.75, k: f64 = 1.0) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() < 2 || size == 0 { fail Error.BadArgument { name: "size" } }
+    let q = g.square(x)?
+    let edge: Vec<(i64, i64)> = [if i + 2 == d.len() { ((size / 2).to_i64(), ((size - 1) / 2).to_i64()) } else { (0i64, 0i64) } for i in 0..d.len() - 1]
+    let p = g.pad(q, edge)?
+    let w = g.unfold_dim(p, 1, size, 1)?
+    let m = g.mean(w, [-1])?
+    let s = g.mul_scalar(m, alpha)?
+    let t = g.add_scalar(s, k)?
+    let u = g.pow(t, beta)?
+    g.div(x, u)?
+}
+
+// --- Attention ---
+
+/// Attention of `query` to `key`, both `[.., length, size]`. `mask` is added to the scores; build it
+/// with `causal_mask`, or with minus infinity wherever looking is not allowed.
+pub fn Graph.scaled_dot_product_attention(mut g: Graph, query: Tensor, key: Tensor, value: Tensor, mask: Option<Tensor> = .None, dropout: f64 = 0.0, scale: Option<f64> = .None) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let (r, _) = attend(mut g, query, key, value, mask, dropout, scale)?
+    r
+}
+priv fn attend(mut g: Graph, query: Tensor, key: Tensor, value: Tensor, mask: Option<Tensor>, dropout: f64, scale: Option<f64>) -> (Tensor, Tensor) needs { blas.Blas } fails { Error, blas.Error } {
+    let d = dims_of(g, query)?
+    if d.len() < 2 { fail Error.BadArgument { name: "query" } }
+    let k = g.transpose(key, -2, -1)?
+    let s = g.matmul(query, k)?
+    let t = g.mul_scalar(s, scale ?? 1.0 / d[d.len() - 1].to_f64().sqrt())?
+    if mask is .Some(m) { t = g.add(t, m)? }
+    let w = g.softmax(t, -1)?
+    let e = g.dropout(w, dropout)?
+    (g.matmul(e, value)?, w)
+}
+/// Minus infinity above the diagonal, so that every place sees only itself and what came before.
+pub fn Graph.causal_mask(mut g: Graph, n: u64) -> Tensor fails { Error } {
+    let v: Vec<f64> = [if i % n > i / n { -std.f64.INFINITY } else { 0.0 } for i in 0..n * n]
+    g.tensor(v, [n, n])?
+}
+
+// --- Distances ---
+
+pub fn Graph.cosine_similarity(mut g: Graph, a: Tensor, b: Tensor, dim: i64 = 1, eps: f64 = 1e-8) -> Tensor fails { Error } {
+    let p = g.mul(a, b)?
+    let s = g.sum(p, [dim])?
+    let x = g.norm(a, 2.0, [dim])?
+    let y = g.norm(b, 2.0, [dim])?
+    let u = g.clamp(x, .Some(eps))?
+    let v = g.clamp(y, .Some(eps))?
+    let q = g.mul(u, v)?
+    g.div(s, q)?
+}
+pub fn Graph.pairwise_distance(mut g: Graph, a: Tensor, b: Tensor, p: f64 = 2.0, eps: f64 = 1e-6, keepdim: bool = false) -> Tensor fails { Error } {
+    let d = g.sub(a, b)?
+    let e = g.add_scalar(d, eps)?
+    g.norm(e, p, [-1], keepdim)?
+}
+/// Distances between every row of `a` and every row of `b`.
+pub fn Graph.cdist(mut g: Graph, a: Tensor, b: Tensor, p: f64 = 2.0) -> Tensor fails { Error } {
+    let x = g.unsqueeze(a, -2)?
+    let y = g.unsqueeze(b, -3)?
+    let d = g.sub(x, y)?
+    g.norm(d, p, [-1])?
+}
+/// Distances between all pairs of rows, the pairs in order.
+pub fn Graph.pdist(mut g: Graph, x: Tensor, p: f64 = 2.0) -> Tensor fails { Error } {
+    let n = dims_of(g, x)?[0]
+    let i: Vec<u64> = []
+    let j: Vec<u64> = []
+    for a in 0..n { for b in a + 1..n { i.push(a); j.push(b) } }
+    let u = g.index_select(x, 0, i)?
+    let v = g.index_select(x, 0, j)?
+    let d = g.sub(u, v)?
+    g.norm(d, p, [-1])?
+}
+
+// --- Losses ---
+
+/// What to do with the losses of the elements. `BatchMean` divides the sum by the first dimension.
+@derive(Copy, std.Eq, std.Show)
+pub enum Reduction { None, Mean, Sum, BatchMean }
+
+priv fn reduced(mut g: Graph, x: Tensor, r: Reduction) -> Tensor fails { Error } {
+    match r {
+        .None => x, .Mean => g.mean(x)?, .Sum => g.sum(x)?,
+        .BatchMean => { let n = dims_of(g, x)?[0]; let s = g.sum(x)?; g.div_scalar(s, n.to_f64())? }
+    }
+}
+pub fn Graph.l1_loss(mut g: Graph, x: Tensor, target: Tensor, reduction: Reduction = .Mean) -> Tensor fails { Error } { let d = g.sub(x, target)?; let a = g.abs(d)?; reduced(mut g, a, reduction)? }
+pub fn Graph.mse_loss(mut g: Graph, x: Tensor, target: Tensor, reduction: Reduction = .Mean) -> Tensor fails { Error } { let d = g.sub(x, target)?; let a = g.square(d)?; reduced(mut g, a, reduction)? }
+/// Squared near zero and straight from `delta` on.
+pub fn Graph.huber_loss(mut g: Graph, x: Tensor, target: Tensor, delta: f64 = 1.0, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    if delta <= 0.0 { fail Error.BadArgument { name: "delta" } }
+    let d = g.sub(x, target)?
+    let a = g.abs(d)?
+    let near: Vec<bool> = [wide(v) < delta for v in g.values(a)?]
+    let q = g.square(d)?
+    let small = g.mul_scalar(q, 0.5)?
+    let l = g.add_scalar(a, -0.5 * delta)?
+    let large = g.mul_scalar(l, delta)?
+    let e = g.where_(near, small, large)?
+    reduced(mut g, e, reduction)?
+}
+/// `huber_loss` divided by `beta`; with `beta` 0 the same as `l1_loss`.
+pub fn Graph.smooth_l1_loss(mut g: Graph, x: Tensor, target: Tensor, beta: f64 = 1.0, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    if beta < 0.0 { fail Error.BadArgument { name: "beta" } }
+    if beta == 0.0 { return g.l1_loss(x, target, reduction)? }
+    let h = g.huber_loss(x, target, beta, reduction)?
+    g.div_scalar(h, beta)?
+}
+/// Cross entropy of chances between 0 and 1.
+pub fn Graph.binary_cross_entropy(mut g: Graph, x: Tensor, target: Tensor, weight: Option<Tensor> = .None, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let a = g.log(x)?
+    let p = g.clamp(a, .Some(-100.0))?
+    let n = g.neg(x)?
+    let b = g.log1p(n)?
+    let q = g.clamp(b, .Some(-100.0))?
+    let l = g.lerp_tensor(q, p, target)?
+    let e = g.neg(l)?
+    if weight is .Some(w) { e = g.mul(e, w)? }
+    reduced(mut g, e, reduction)?
+}
+/// `x + w * (y - x)` for a tensor of weights.
+pub fn Graph.lerp_tensor(mut g: Graph, x: Tensor, y: Tensor, w: Tensor) -> Tensor fails { Error } { let d = g.sub(y, x)?; let s = g.mul(d, w)?; g.add(x, s)? }
+/// Cross entropy of scores that a sigmoid would turn into chances.
+pub fn Graph.binary_cross_entropy_with_logits(mut g: Graph, x: Tensor, target: Tensor, weight: Option<Tensor> = .None, pos_weight: Option<Tensor> = .None, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let n = g.neg(target)?
+    let rest = g.add_scalar(n, 1.0)?
+    let a = g.mul(rest, x)?
+    let m = g.logsigmoid(x)?
+    let s = g.neg(m)?
+    if pos_weight is .Some(w) {
+        let u = g.add_scalar(w, -1.0)?
+        let v = g.mul(u, target)?
+        let k = g.add_scalar(v, 1.0)?
+        s = g.mul(s, k)?
+    }
+    let e = g.add(a, s)?
+    if weight is .Some(w) { e = g.mul(e, w)? }
+    reduced(mut g, e, reduction)?
+}
+/// The negative of the target's element. `x` has the classes in dimension 1; `target` has one class
+/// for everything else, in order.
+pub fn Graph.nll_loss(mut g: Graph, x: Tensor, target: [u64], weight: Option<[f64]> = .None, ignore_index: Option<u64> = .None, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let (e, total) = picked_loss(mut g, x, target, weight, ignore_index)?
+    match reduction {
+        .None => e, .Sum => g.sum(e)?,
+        .Mean => { let s = g.sum(e)?; g.div_scalar(s, total)? }
+        .BatchMean => reduced(mut g, e, reduction)?,
+    }
+}
+/// An infinite loss, whose slope for the first `n` elements is unknown.
+priv fn impossible(mut g: Graph, x: Tensor, n: u64) -> Tensor fails { Error } {
+    let a = at(g, x)?
+    let slope: Vec<f64> = [if i < n { std.f64.NAN } else { 0.0 } for i in 0..g.nodes[a].data.len()]
+    let needs = g.nodes[a].needs
+    put(mut g, [std.f64.INFINITY], [], .Weighted { a, slope: move slope }, needs)
+}
+/// The loss of every target and the sum of their weights.
+priv fn picked_loss(mut g: Graph, x: Tensor, target: [u64], weight: Option<[f64]>, ignore_index: Option<u64>) -> (Tensor, f64) fails { Error } {
+    let d = dims_of(g, x)?
+    let one_row = d.len() == 1
+    let y = if one_row { g.unsqueeze(x, 0)? } else { x }
+    if one_row { d = [1, d[0]] }
+    if d.len() < 2 { fail Error.BadArgument { name: "x" } }
+    let k = d[1]
+    let shape: Vec<u64> = [d[i] for i in 0..d.len() if i != 1]
+    if count(shape) != target.len() { fail Error.Shape { left: move d, right: [target.len()] } }
+    if weight is .Some(w) { if w.len() != k { fail Error.Shape { left: [k], right: [w.len()] } } }
+    let safe: Vec<u64> = []
+    let share: Vec<f64> = []
+    let total = 0.0
+    for t in target {
+        let out = if ignore_index is .Some(i) { t == i } else { false }
+        if !out && t >= k { fail Error.BadArgument { name: "target" } }
+        let w: f64 = if out { 0.0 } else if weight is .Some(w) { w[t] } else { 1.0 }
+        total = total + wide(w)
+        safe.push(if out { 0 } else { t })
+        share.push(-w)
+    }
+    let inner = count(d[2..d.len()])
+    let places: Vec<u64> = [((i / inner) * k + safe[i]) * inner + i % inner for i in 0..target.len()]
+    let to: Vec<u64> = if one_row { [] } else { shape.clone() }
+    let p = pick(mut g, y, move places, to.clone())?
+    let w = g.tensor(share, to)?
+    (g.mul(p, w)?, total)
+}
+/// Cross entropy of scores in dimension 1 against class numbers.
+pub fn Graph.cross_entropy(mut g: Graph, x: Tensor, target: [u64], weight: Option<[f64]> = .None, ignore_index: Option<u64> = .None, label_smoothing: f64 = 0.0, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    if label_smoothing < 0.0 || label_smoothing > 1.0 { fail Error.BadArgument { name: "label_smoothing" } }
+    let d = dims_of(g, x)?
+    let dim: i64 = if d.len() == 1 { 0 } else { 1 }
+    let l = g.log_softmax(x, dim)?
+    if label_smoothing == 0.0 { return g.nll_loss(l, target, weight, ignore_index, reduction)? }
+    let (e, total) = picked_loss(mut g, l, target, weight, ignore_index)?
+    let k = d[dim.to_u64()]
+    let all = l
+    if weight is .Some(w) { let wide_shape: Vec<u64> = [if i == dim.to_u64() { k } else { 1 } for i in 0..d.len()]; let v = g.tensor(w, wide_shape)?; all = g.mul(l, v)? }
+    let s = g.sum(all, [dim])?
+    let used: Vec<f64> = [if ignore_index is .Some(i) { if t == i { 0.0 } else { -1.0 } } else { -1.0 } for t in target]
+    let shape = dims_of(g, s)?
+    let m = g.tensor(used, shape)?
+    let even = g.mul(s, m)?
+    let a = g.mul_scalar(e, 1.0 - label_smoothing)?
+    let b = g.mul_scalar(even, label_smoothing / k.to_f64())?
+    let r = g.add(a, b)?
+    if reduction == .Mean { let q = g.sum(r)?; g.div_scalar(q, total)? } else { reduced(mut g, r, reduction)? }
+}
+/// Cross entropy against a chance for every class.
+pub fn Graph.cross_entropy_soft(mut g: Graph, x: Tensor, target: Tensor, weight: Option<[f64]> = .None, label_smoothing: f64 = 0.0, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    let dim: i64 = if d.len() == 1 { 0 } else { 1 }
+    let k = d[dim.to_u64()]
+    let l = g.log_softmax(x, dim)?
+    let t = target
+    if label_smoothing > 0.0 { let s = g.mul_scalar(t, 1.0 - label_smoothing)?; t = g.add_scalar(s, label_smoothing / k.to_f64())? }
+    let e = g.mul(l, t)?
+    if weight is .Some(w) { let wide_shape: Vec<u64> = [if i == dim.to_u64() { k } else { 1 } for i in 0..d.len()]; let v = g.tensor(w, wide_shape)?; e = g.mul(e, v)? }
+    let s = g.sum(e, [dim])?
+    let n = g.neg(s)?
+    reduced(mut g, n, reduction)?
+}
+/// How far `target` is from the distribution whose logarithm is `x`.
+pub fn Graph.kl_div(mut g: Graph, x: Tensor, target: Tensor, log_target: bool = false, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let e = if log_target { let t = g.exp(target)?; let d = g.sub(target, x)?; g.mul(t, d)? } else {
+        // Zero times the logarithm of zero is zero.
+        let shape = dims_of(g, target)?
+        let v: Vec<f64> = [if t > 0.0 { t * t.ln() } else { 0.0 } for t in g.values(target)?]
+        let own = g.tensor(v, shape)?
+        let c = g.mul(target, x)?
+        g.sub(own, c)?
+    }
+    reduced(mut g, e, reduction)?
+}
+/// `x` where the target is 1 and `max(0, margin - x)` where it is -1.
+pub fn Graph.hinge_embedding_loss(mut g: Graph, x: Tensor, target: Tensor, margin: f64 = 1.0, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let near: Vec<bool> = [t > 0.0 for t in g.values(target)?]
+    let n = g.neg(x)?
+    let m = g.add_scalar(n, margin)?
+    let r = g.relu(m)?
+    let e = g.where_(near, x, r)?
+    reduced(mut g, e, reduction)?
+}
+pub fn Graph.margin_ranking_loss(mut g: Graph, a: Tensor, b: Tensor, target: Tensor, margin: f64 = 0.0, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let d = g.sub(b, a)?
+    let p = g.mul(target, d)?
+    let m = g.add_scalar(p, margin)?
+    let r = g.clamp(m, .Some(0.0))?
+    reduced(mut g, r, reduction)?
+}
+pub fn Graph.cosine_embedding_loss(mut g: Graph, a: Tensor, b: Tensor, target: Tensor, margin: f64 = 0.0, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let ab = g.mul(a, b)?
+    let dot = g.sum(ab, [-1])?
+    let aa = g.square(a)?
+    let bb = g.square(b)?
+    let na = g.sum(aa, [-1])?
+    let nb = g.sum(bb, [-1])?
+    let ma = g.add_scalar(na, 1e-12)?
+    let mb = g.add_scalar(nb, 1e-12)?
+    let mm = g.mul(ma, mb)?
+    let root = g.sqrt(mm)?
+    let c = g.div(dot, root)?
+    let same: Vec<bool> = [t > 0.0 for t in g.values(target)?]
+    let n = g.neg(c)?
+    let near = g.add_scalar(n, 1.0)?
+    let m = g.add_scalar(c, -margin)?
+    let far = g.clamp(m, .Some(0.0))?
+    let e = g.where_(same, near, far)?
+    reduced(mut g, e, reduction)?
+}
+pub fn Graph.soft_margin_loss(mut g: Graph, x: Tensor, target: Tensor, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let p = g.mul(x, target)?
+    let l = g.logsigmoid(p)?
+    let e = g.neg(l)?
+    reduced(mut g, e, reduction)?
+}
+/// Every wrong class should score `margin` less than the right one.
+pub fn Graph.multi_margin_loss(mut g: Graph, x: Tensor, target: [u64], p: u64 = 1, margin: f64 = 1.0, weight: Option<[f64]> = .None, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() != 2 || d[0] != target.len() || (p != 1 && p != 2) { fail Error.BadArgument { name: "target" } }
+    let own = g.gather(x, 1, target, [d[0], 1])?
+    let gap = g.sub(x, own)?
+    let m = g.add_scalar(gap, margin)?
+    let r = g.clamp(m, .Some(0.0))?
+    if p == 2 { r = g.square(r)? }
+    let share: Vec<f64> = [if i % d[1] == target[i / d[1]] { 0.0 } else if weight is .Some(w) { w[target[i / d[1]]] } else { 1.0 } for i in 0..d[0] * d[1]]
+    let w = g.tensor(share, d)?
+    let e = g.mul(r, w)?
+    let s = g.mean(e, [1])?
+    reduced(mut g, s, reduction)?
+}
+/// Each row of `target` lists its right classes and ends at the first -1.
+pub fn Graph.multilabel_margin_loss(mut g: Graph, x: Tensor, target: [i64], reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let d = dims_of(g, x)?
+    if d.len() != 2 || d[0] * d[1] != target.len() { fail Error.BadArgument { name: "target" } }
+    let k = d[1]
+    let right: Vec<bool> = Vec.filled(target.len(), false)
+    for r in 0..d[0] { for j in 0..k { let t = target[r * k + j]; if t < 0 { break }; if t.to_u64() >= k { fail Error.BadArgument { name: "target" } }; right[r * k + t.to_u64()] = true } }
+    let a = g.unsqueeze(x, 1)?
+    let b = g.unsqueeze(x, 2)?
+    let gap = g.sub(a, b)?
+    let m = g.add_scalar(gap, 1.0)?
+    let r = g.clamp(m, .Some(0.0))?
+    let on: Vec<f64> = [{ let row = i / (k * k); if right[row * k + (i / k) % k] && !right[row * k + i % k] { 1.0 } else { 0.0 } } for i in 0..d[0] * k * k]
+    let w = g.tensor(on, [d[0], k, k])?
+    let e = g.mul(r, w)?
+    let s = g.sum(e, [1, 2])?
+    let t = g.div_scalar(s, k.to_f64())?
+    reduced(mut g, t, reduction)?
+}
+pub fn Graph.multilabel_soft_margin_loss(mut g: Graph, x: Tensor, target: Tensor, weight: Option<Tensor> = .None, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let e = g.binary_cross_entropy_with_logits(x, target, weight, .None, .None)?
+    let m = g.mean(e, [-1])?
+    reduced(mut g, m, reduction)?
+}
+/// `a` should be closer to `positive` than to `negative` by `margin`.
+pub fn Graph.triplet_margin_loss(mut g: Graph, a: Tensor, positive: Tensor, negative: Tensor, margin: f64 = 1.0, p: f64 = 2.0, eps: f64 = 1e-6, swap: bool = false, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let near = g.pairwise_distance(a, positive, p, eps)?
+    let far = g.pairwise_distance(a, negative, p, eps)?
+    if swap { let other = g.pairwise_distance(positive, negative, p, eps)?; far = g.minimum(far, other)? }
+    let d = g.sub(near, far)?
+    let m = g.add_scalar(d, margin)?
+    let r = g.clamp(m, .Some(0.0))?
+    reduced(mut g, r, reduction)?
+}
+pub fn Graph.poisson_nll_loss(mut g: Graph, x: Tensor, target: Tensor, log_input: bool = true, full: bool = false, eps: f64 = 1e-8, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let e = if log_input { let r = g.exp(x)?; let c = g.mul(target, x)?; g.sub(r, c)? } else { let s = g.add_scalar(x, eps)?; let l = g.log(s)?; let c = g.mul(target, l)?; g.sub(x, c)? }
+    if full {
+        let shape = dims_of(g, target)?
+        let v: Vec<f64> = [if t > 1.0 { t * t.ln() - t + 0.5 * (6.283185307179586 * t).ln() } else { 0.0 } for t in g.values(target)?]
+        let s = g.tensor(v, shape)?
+        e = g.add(e, s)?
+    }
+    reduced(mut g, e, reduction)?
+}
+pub fn Graph.gaussian_nll_loss(mut g: Graph, x: Tensor, target: Tensor, variance: Tensor, full: bool = false, eps: f64 = 1e-6, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let v = g.clamp(variance, .Some(eps))?
+    let l = g.log(v)?
+    let d = g.sub(x, target)?
+    let q = g.square(d)?
+    let r = g.div(q, v)?
+    let s = g.add(l, r)?
+    let e = g.mul_scalar(s, 0.5)?
+    if full { e = g.add_scalar(e, 0.9189385332046727)? }
+    reduced(mut g, e, reduction)?
+}
+/// The loss of a sequence of `targets` that may appear anywhere, with repeats and `blank`s, in
+/// `log_probs` of shape `[time, batch, classes]`. `targets` holds all sequences one after another.
+pub fn Graph.ctc_loss(mut g: Graph, log_probs: Tensor, targets: [u64], input_lengths: [u64], target_lengths: [u64], blank: u64 = 0, zero_infinity: bool = false, reduction: Reduction = .Mean) -> Tensor fails { Error } {
+    let d = dims_of(g, log_probs)?
+    if d.len() != 3 || d[1] != input_lengths.len() || d[1] != target_lengths.len() || blank >= d[2] { fail Error.BadArgument { name: "log_probs" } }
+    let low = -1e30
+    let losses: Vec<Tensor> = []
+    let from_here: u64 = 0
+    for b in 0..d[1] {
+        let n = target_lengths[b]
+        let steps = input_lengths[b]
+        if steps > d[0] || steps == 0 || from_here + n > targets.len() { fail Error.BadArgument { name: "target_lengths" } }
+        // The labels with a blank before, between and after them.
+        let path: Vec<u64> = [if i % 2 == 0 { blank } else { targets[from_here + i / 2] } for i in 0..2 * n + 1]
+        from_here = from_here + n
+        let one = g.select(log_probs, 1, b.to_i64())?
+        let scores = g.index_select(one, 1, path)?
+        let size = path.len()
+        let first = g.select(scores, 0, 0)?
+        let beyond: Vec<bool> = [i > 1 for i in 0..size]
+        let alpha = g.masked_fill(first, beyond, low)?
+        let no_skip: Vec<bool> = [i < 2 || i % 2 == 0 || path[i] == path[i - 2] for i in 0..size]
+        for t in 1..steps {
+            let by_one = g.pad(alpha, [(1, -1)], .Constant, low)?
+            let options: Vec<Tensor> = [alpha, by_one]
+            if size > 1 { let by_two = g.pad(alpha, [(2, -2)], .Constant, low)?; options.push(g.masked_fill(by_two, no_skip, low)?) }
+            let s = g.stack(options)?
+            let m = g.logsumexp(s, [0])?
+            let now = g.select(scores, 0, t.to_i64())?
+            alpha = g.add(m, now)?
+        }
+        let last = if size > 1 { g.slice(alpha, 0, size.to_i64() - 2)? } else { alpha }
+        let s = g.logsumexp(last)?
+        let l = g.neg(s)?
+        if g.item(l)? > 1e29 { l = if zero_infinity { g.scalar(0.0) } else { impossible(mut g, one, steps * d[2])? } }
+        if reduction == .Mean { l = g.div_scalar(l, std.num.max(n, 1).to_f64())? }
+        losses.push(l)
+    }
+    let all = g.stack(losses)?
+    reduced(mut g, all, reduction)?
+}

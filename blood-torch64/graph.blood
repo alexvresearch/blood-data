@@ -1,0 +1,333 @@
+// Made by scripts/double.py from blood-torch/graph.blood; change that file instead.
+/// A `Graph` holds the parameters of a model and everything computed from them, so that `backward`
+/// can work out gradients. A `Tensor` is a small handle to a value inside it.
+namespace torch64
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// Shapes that do not go together.
+    Shape { left: Vec<u64>, right: Vec<u64> },
+    BadArgument { name: str },
+    /// A tensor from before the last `zero_grad` or `clear`, or from another graph.
+    Stale,
+    /// `backward` needs a loss with exactly one element.
+    NotScalar { size: u64 },
+    /// A saved file that is damaged or does not fit the model.
+    BadFile { reason: str },
+}
+
+/// A value in a `Graph`. Parameters live as long as the graph, everything else until `zero_grad` or
+/// `clear`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Tensor { priv id: u64, priv round: u64 }
+
+priv enum Op {
+    Leaf,
+    Unary { a: u64, f: Unary },
+    Binary { a: u64, b: u64, f: Binary },
+    /// `mask` chooses between `a` and `b`.
+    Where { a: u64, b: u64, mask: Vec<bool> },
+    /// Element `i` is element `at[i]` of `a`, or a constant where `at[i]` is `NONE`.
+    Pick { a: u64, at: Vec<u64> },
+    /// `a` read with other steps through memory.
+    Strided { a: u64, steps: Vec<i64>, start: i64 },
+    SumLane { a: u64, lane: Lane },
+    /// Lanes of `len` elements, each moved to mean 0 and multiplied by its `scale`.
+    Standard { a: u64, len: u64, scale: Vec<f64> },
+    /// Element `i` of `a` is added to element `at[i]`.
+    Spill { a: u64, at: Vec<u64> },
+    Reshape { a: u64 },
+    Cat { parts: Vec<u64>, outer: u64 },
+    Cumsum { a: u64, lane: Lane },
+    Prod { a: u64, at: Vec<u64> },
+    Softmax { a: u64, lane: Lane },
+    LogSoftmax { a: u64, lane: Lane },
+    MatMul { a: u64, b: u64, plan: Product },
+    Conv { x: u64, w: u64, plan: Window },
+    ConvBack { x: u64, w: u64, plan: Window },
+    AvgPool { a: u64, at: Vec<u64>, per: Vec<f64> },
+    Inverse { a: u64, n: u64 },
+    Cholesky { a: u64, n: u64 },
+    /// Every output is moved by a block of the input, with these slopes.
+    Weighted { a: u64, slope: Vec<f64> },
+}
+
+priv struct Node {
+    data: Vec<f64>,
+    dims: Vec<u64>,
+    op: Op,
+    /// Whether a gradient has to reach it.
+    needs: bool,
+    keep: bool,
+}
+
+pub struct Graph {
+    priv nodes: Vec<Node>,
+    /// Gradients of leaves, empty where there is none.
+    priv grads: Vec<Vec<f64>>,
+    priv names: Vec<str>,
+    priv round: u64,
+    priv rng: std.rand.Rng,
+    /// Whether layers such as dropout and batch norm behave as in training.
+    pub training: bool,
+    /// Whether operations are recorded for `backward`; turn it off when only predicting.
+    pub grad_enabled: bool,
+}
+
+priv const NONE: u64 = u64.MAX
+
+pub fn Graph.new(seed: u64 = 0) -> Graph {
+    Graph { nodes: [], grads: [], names: [], round: 1, rng: std.rand.seeded(seed), training: true, grad_enabled: true }
+}
+
+priv fn count(dims: [u64]) -> u64 { let n: u64 = 1; for d in dims { n = n * d }; n }
+
+priv fn at(g: Graph, v: Tensor) -> u64 fails { Error } {
+    if v.id >= g.nodes.len() || (v.id >= g.names.len() && v.round != g.round) || (v.id < g.names.len() && v.round != 0) { fail Error.Stale }
+    v.id
+}
+priv fn put(mut g: Graph, move data: Vec<f64>, move dims: Vec<u64>, move op: Op, needs: bool) -> Tensor {
+    let on = needs && g.grad_enabled
+    g.nodes.push(Node { data: move data, dims: move dims, op: if on { move op } else { .Leaf }, needs: on, keep: false })
+    Tensor { id: g.nodes.len() - 1, round: g.round }
+}
+
+/// Puts numbers into the graph, in row-major order.
+pub fn Graph.tensor(mut g: Graph, data: [f64], shape: [u64], requires_grad: bool = false) -> Tensor fails { Error } {
+    if count(shape) != data.len() { fail Error.Shape { left: shape.to_vec(), right: [data.len()] } }
+    g.nodes.push(Node { data: data.to_vec(), dims: shape.to_vec(), op: .Leaf, needs: requires_grad, keep: requires_grad })
+    Tensor { id: g.nodes.len() - 1, round: g.round }
+}
+pub fn Graph.scalar(mut g: Graph, x: f64) -> Tensor { put(mut g, [real(x)], [], .Leaf, false) }
+pub fn Graph.full(mut g: Graph, shape: [u64], x: f64) -> Tensor { let v: Vec<f64> = Vec.filled(count(shape), real(x)); put(mut g, move v, shape.to_vec(), .Leaf, false) }
+pub fn Graph.zeros(mut g: Graph, shape: [u64]) -> Tensor { g.full(shape, 0.0) }
+pub fn Graph.ones(mut g: Graph, shape: [u64]) -> Tensor { g.full(shape, 1.0) }
+pub fn Graph.arange(mut g: Graph, start: f64, end: f64, step: f64 = 1.0) -> Tensor fails { Error } {
+    if step == 0.0 || (end - start) / step < 0.0 { fail Error.BadArgument { name: "step" } }
+    let n = ((end - start) / step).ceil().to_u64()
+    let v: Vec<f64> = [real(start + i.to_f64() * step) for i in 0..n]
+    put(mut g, move v, [n], .Leaf, false)
+}
+pub fn Graph.linspace(mut g: Graph, start: f64, end: f64, steps: u64) -> Tensor {
+    let v: Vec<f64> = [real(if steps == 1 { start } else { start + (end - start) * i.to_f64() / (steps - 1).to_f64() }) for i in 0..steps]
+    put(mut g, move v, [steps], .Leaf, false)
+}
+pub fn Graph.eye(mut g: Graph, n: u64) -> Tensor {
+    let v: Vec<f64> = [if i / n == i % n { 1.0 } else { 0.0 } for i in 0..n * n]
+    put(mut g, move v, [n, n], .Leaf, false)
+}
+/// Uniform between 0 and 1. The numbers are not those PyTorch draws for the same seed.
+pub fn Graph.rand(mut g: Graph, shape: [u64]) -> Tensor {
+    let v: Vec<f64> = []
+    for _ in 0..count(shape) { v.push(real(g.rng.range_f64(0.0, 1.0))) }
+    put(mut g, move v, shape.to_vec(), .Leaf, false)
+}
+/// Normal with mean 0 and deviation 1.
+pub fn Graph.randn(mut g: Graph, shape: [u64]) -> Tensor {
+    let v: Vec<f64> = []
+    for _ in 0..count(shape) { v.push(real(normal(mut g.rng))) }
+    put(mut g, move v, shape.to_vec(), .Leaf, false)
+}
+/// The numbers 0 to `n - 1` in random order.
+pub fn Graph.randperm(mut g: Graph, n: u64) -> Vec<u64> { let v: Vec<u64> = [i for i in 0..n]; g.rng.shuffle(mut v); move v }
+priv fn normal(mut r: std.rand.Rng) -> f64 {
+    let u = 1.0 - r.range_f64(0.0, 1.0)
+    (-2.0 * u.ln()).sqrt() * (6.283185307179586 * r.range_f64(0.0, 1.0)).cos()
+}
+pub fn Graph.from_array(mut g: Graph, a: arr.Array<f64>) -> Tensor fails { Error } { g.tensor(a.values(), a.shape())? }
+pub fn Graph.to_array(g: Graph, v: Tensor) -> arr.Array<f64> fails { Error, arr.Error } { let i = at(g, v)?; arr.from_vec<f64>(g.nodes[i].data.clone(), g.nodes[i].dims)? }
+
+/// The numbers of a tensor in row-major order.
+pub fn Graph.values(g: Graph, v: Tensor) -> [f64] from { g } fails { Error } { let i = at(g, v)?; g.nodes[i].data.view_of() }
+pub fn Graph.shape(g: Graph, v: Tensor) -> [u64] from { g } fails { Error } { let i = at(g, v)?; g.nodes[i].dims.view_of() }
+pub fn Graph.numel(g: Graph, v: Tensor) -> u64 fails { Error } { g.nodes[at(g, v)?].data.len() }
+/// The number in a tensor of one element.
+pub fn Graph.item(g: Graph, v: Tensor) -> f64 fails { Error } {
+    let i = at(g, v)?
+    if g.nodes[i].data.len() != 1 { fail Error.NotScalar { size: g.nodes[i].data.len() } }
+    wide(g.nodes[i].data[0])
+}
+/// The same numbers, cut off from the gradient.
+pub fn Graph.detach(mut g: Graph, v: Tensor) -> Tensor fails { Error } { let i = at(g, v)?; let d = g.nodes[i].data.clone(); let s = g.nodes[i].dims.clone(); put(mut g, move d, move s, .Leaf, false) }
+/// Keeps the gradient of a value that is not a leaf.
+pub fn Graph.retain_grad(mut g: Graph, v: Tensor) fails { Error } { let i = at(g, v)?; g.nodes[i].keep = true }
+
+// --- Parameters ---
+
+/// Adds a parameter to train, or with `buffer` a value that is only stored, such as a running mean.
+/// Everything computed so far is dropped.
+pub fn Graph.parameter(mut g: Graph, name: str, move data: Vec<f64>, shape: [u64], buffer: bool = false) -> Tensor fails { Error } {
+    if count(shape) != data.len() { fail Error.Shape { left: shape.to_vec(), right: [data.len()] } }
+    for n in g.names { if n == name { fail Error.BadArgument { name: name.clone() } } }
+    g.clear()
+    g.nodes.push(Node { data: move data, dims: shape.to_vec(), op: .Leaf, needs: !buffer, keep: !buffer })
+    g.grads.push([])
+    g.names.push(name.clone())
+    Tensor { id: g.nodes.len() - 1, round: 0 }
+}
+/// Every parameter that is trained.
+pub fn Graph.parameters(g: Graph) -> Vec<Tensor> { [Tensor { id: i, round: 0 } for i in 0..g.names.len() if g.nodes[i].needs] }
+/// Names of all parameters and buffers.
+pub fn Graph.names(g: Graph) -> [str] { g.names.view_of() }
+pub fn Graph.named(g: Graph, name: str) -> Tensor fails { Error } {
+    for i in 0..g.names.len() { if g.names[i] == name { return Tensor { id: i, round: 0 } } }
+    fail Error.BadArgument { name: name.clone() }
+}
+/// Freezes a parameter, or lets it train again.
+pub fn Graph.requires_grad(mut g: Graph, v: Tensor, on: bool) fails { Error } { let i = at(g, v)?; g.nodes[i].needs = on; g.nodes[i].keep = on }
+/// Overwrites the numbers of a parameter.
+pub fn Graph.assign(mut g: Graph, v: Tensor, data: [f64]) fails { Error } {
+    let i = at(g, v)?
+    if data.len() != g.nodes[i].data.len() { fail Error.Shape { left: g.nodes[i].dims.clone(), right: [data.len()] } }
+    for k in 0..data.len() { g.nodes[i].data[k] = data[k] }
+}
+/// The gradient of a leaf that `backward` reached.
+pub fn Graph.grad(g: Graph, v: Tensor) -> Option<[f64]> from { g } fails { Error } {
+    let i = at(g, v)?
+    if i >= g.grads.len() || g.grads[i].is_empty() { .None } else { .Some(g.grads[i].view_of()) }
+}
+
+/// Drops everything but the parameters and their gradients.
+pub fn Graph.clear(mut g: Graph) {
+    let n = g.names.len()
+    g.nodes.truncate(n)
+    if g.grads.len() > n { g.grads.truncate(n) }
+    g.round = g.round + 1
+}
+/// Starts a new step: forgets all gradients and everything that was computed.
+pub fn Graph.zero_grad(mut g: Graph) { g.clear(); for i in 0..g.grads.len() { g.grads[i] = [] } }
+
+/// Adds the gradient of `loss` to every parameter and to every tensor made with `requires_grad`.
+pub fn Graph.backward(mut g: Graph, loss: Tensor) needs { blas.Blas } fails { Error, blas.Error } {
+    let i = at(g, loss)?
+    if g.nodes[i].data.len() != 1 { fail Error.NotScalar { size: g.nodes[i].data.len() } }
+    g.backward_from(loss, [1.0])?
+}
+/// `backward` for a tensor of any shape, given the gradient of the final result with respect to it.
+pub fn Graph.backward_from(mut g: Graph, v: Tensor, grad: [f64]) needs { blas.Blas } fails { Error, blas.Error } {
+    let last = at(g, v)?
+    if grad.len() != g.nodes[last].data.len() { fail Error.Shape { left: g.nodes[last].dims.clone(), right: [grad.len()] } }
+    if !g.nodes[last].needs { fail Error.BadArgument { name: "requires_grad" } }
+    let flow: Vec<Vec<f64>> = [[] for _ in 0..last + 1]
+    flow[last] = grad.to_vec()
+    while g.grads.len() < g.nodes.len() { g.grads.push([]) }
+    let i = last + 1
+    while i > 0 {
+        i = i - 1
+        if flow[i].is_empty() { continue }
+        let d = std.mem.replace(mut flow[i], [])
+        if g.nodes[i].keep { join(mut g.grads[i], d) }
+        pull(g, i, d, mut flow)?
+    }
+}
+priv fn join(mut into: Vec<f64>, d: [f64]) {
+    if into.is_empty() { into = d.to_vec(); return }
+    let to = into.slice_mut(0, d.len())
+    for k in 0..d.len() { to[k] = to[k] + d[k] }
+}
+/// Hands a gradient on to node `id` if it needs one.
+priv fn give(g: Graph, mut flow: Vec<Vec<f64>>, id: u64, move d: Vec<f64>) {
+    if !g.nodes[id].needs { return }
+    if flow[id].is_empty() { flow[id] = move d } else { join(mut flow[id], d) }
+}
+
+/// Passes the gradient `d` of node `i` on to what it was computed from.
+priv fn pull(g: Graph, i: u64, d: [f64], mut flow: Vec<Vec<f64>>) needs { blas.Blas } fails { Error, blas.Error } {
+    let z = g.nodes[i].data.view_of()
+    match g.nodes[i].op {
+        .Leaf => {}
+        .Unary { a, f } => give(g, mut flow, a, unary_slope(f, g.nodes[a].data, z, d)),
+        .Binary { a, b, f } => {
+            let to = g.nodes[i].dims.view_of()
+            let one_: Vec<f64> = []
+            let two_: Vec<f64> = []
+            let x = stretched(g.nodes[a].data, g.nodes[a].dims, to, mut one_)
+            let y = stretched(g.nodes[b].data, g.nodes[b].dims, to, mut two_)
+            if g.nodes[a].needs { give(g, mut flow, a, fold(left_slope(f, x, y, z, d), to, g.nodes[a].dims)) }
+            if g.nodes[b].needs { give(g, mut flow, b, fold(right_slope(f, x, y, z, d), to, g.nodes[b].dims)) }
+        }
+        .Where { a, b, mask } => {
+            let to = g.nodes[i].dims.view_of()
+            let p: Vec<f64> = [if mask[k] { d[k] } else { 0.0 } for k in 0..d.len()]
+            let q: Vec<f64> = [if mask[k] { 0.0 } else { d[k] } for k in 0..d.len()]
+            give(g, mut flow, a, fold(move p, to, g.nodes[a].dims))
+            give(g, mut flow, b, fold(move q, to, g.nodes[b].dims))
+        }
+        .Strided { a, steps, start } => if g.nodes[a].needs {
+            if flow[a].is_empty() { flow[a] = Vec.filled(g.nodes[a].data.len(), 0.0) }
+            scattered(d, g.nodes[i].dims, steps, start, mut flow[a])
+        },
+        .SumLane { a, lane } => {
+            let out: Vec<f64> = Vec.filled(g.nodes[a].data.len(), 0.0)
+            for o in 0..lane.outer {
+                let row = d[o * lane.inner..(o + 1) * lane.inner]
+                if lane.inner == 1 { let dst = out.slice_mut(o * lane.len, (o + 1) * lane.len); std.slice.fill(mut dst, row[0]); continue }
+                for j in 0..lane.len { let dst = out.slice_mut((o * lane.len + j) * lane.inner, (o * lane.len + j + 1) * lane.inner); let _ = std.slice.copy_from(mut dst, row) }
+            }
+            give(g, mut flow, a, move out)
+        }
+        .Standard { a, len, scale } => give(g, mut flow, a, standard_slope(z, d, len, scale)),
+        .Pick { a, at } => give(g, mut flow, a, spilled(d, at, g.nodes[a].data.len())),
+        .Spill { a, at } => give(g, mut flow, a, picked(d, at, 0.0)),
+        .Reshape { a } => give(g, mut flow, a, d.to_vec()),
+        .Cat { parts, outer } => {
+            let wide_run = d.len() / outer
+            let from_here: u64 = 0
+            for p in parts {
+                let run = g.nodes[p].data.len() / outer
+                let part: Vec<f64> = Vec.with_capacity<f64>(run * outer)
+                for o in 0..outer { for k in 0..run { part.push(d[o * wide_run + from_here + k]) } }
+                give(g, mut flow, p, move part)
+                from_here = from_here + run
+            }
+        }
+        .Cumsum { a, lane } => {
+            let out = d.to_vec()
+            for o in 0..lane.outer { for j in 1..lane.len { for k in 0..lane.inner {
+                let here = (o * lane.len + lane.len - 1 - j) * lane.inner + k
+                out[here] = out[here] + out[here + lane.inner]
+            } } }
+            give(g, mut flow, a, move out)
+        }
+        .Prod { a, at } => give(g, mut flow, a, prod_slope(g.nodes[a].data, at, z, d)),
+        .Softmax { a, lane } => {
+            let out: Vec<f64> = Vec.filled(d.len(), 0.0)
+            for o in 0..lane.outer { for k in 0..lane.inner {
+                let s: f64 = 0.0
+                for j in 0..lane.len { let p = (o * lane.len + j) * lane.inner + k; s = s + z[p] * d[p] }
+                for j in 0..lane.len { let p = (o * lane.len + j) * lane.inner + k; out[p] = z[p] * (d[p] - s) }
+            } }
+            give(g, mut flow, a, move out)
+        }
+        .LogSoftmax { a, lane } => {
+            let out: Vec<f64> = Vec.filled(d.len(), 0.0)
+            for o in 0..lane.outer { for k in 0..lane.inner {
+                let s: f64 = 0.0
+                for j in 0..lane.len { s = s + d[(o * lane.len + j) * lane.inner + k] }
+                for j in 0..lane.len { let p = (o * lane.len + j) * lane.inner + k; out[p] = d[p] - z[p].exp() * s }
+            } }
+            give(g, mut flow, a, move out)
+        }
+        .MatMul { a, b, plan } => {
+            if g.nodes[a].needs { give(g, mut flow, a, product_left(plan, d, g.nodes[b].data)?) }
+            if g.nodes[b].needs { give(g, mut flow, b, product_right(plan, g.nodes[a].data, d)?) }
+        }
+        .Conv { x, w, plan } => {
+            if g.nodes[x].needs { give(g, mut flow, x, conv_back(plan, d, g.nodes[w].data)?) }
+            if g.nodes[w].needs { give(g, mut flow, w, conv_weight(plan, g.nodes[x].data, d)?) }
+        }
+        .ConvBack { x, w, plan } => {
+            if g.nodes[x].needs { give(g, mut flow, x, conv_run(plan, d, g.nodes[w].data)?) }
+            if g.nodes[w].needs { give(g, mut flow, w, conv_weight(plan, d, g.nodes[x].data)?) }
+        }
+        .Inverse { a, n } => give(g, mut flow, a, inverse_slope(z, d, n)),
+        .Cholesky { a, n } => give(g, mut flow, a, cholesky_slope(z, d, n)),
+        .Weighted { a, slope } => { let each = slope.len() / d.len(); give(g, mut flow, a, [slope[k] * d[k / each] for k in 0..slope.len()]) }
+        .AvgPool { a, at, per } => {
+            let n = at.len() / d.len()
+            let out: Vec<f64> = Vec.filled(g.nodes[a].data.len(), 0.0)
+            for o in 0..d.len() { let share = d[o] * per[o]; for k in 0..n { let p = at[o * n + k]; if p != NONE { out[p] = out[p] + share } } }
+            give(g, mut flow, a, move out)
+        }
+    }
+}

@@ -83,13 +83,13 @@ fn label(which: u64) -> str {
         16 => "learn logistic 100k x 10",
         17 => "learn pca 100k x 10",
         18 => "learn knn 200 x 10k",
-        _ => "tensor train step 256x64x64",
+        _ => "torch train step 256x64x64",
     }
 }
 
 /// Runs one case and returns a number that depends on its result.
 fn run(which: u64, d: Data) -> f64
-    needs { blas.Blas } fails { arr.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error }
+    needs { blas.Blas } fails { arr.Error, df.Error, csv.Error, learn.Error, torch.Error, blas.Error }
 {
     match which {
         0 => d.square.add(d.other)?.values()[12345],
@@ -112,24 +112,25 @@ fn run(which: u64, d: Data) -> f64
         17 => learn.PCA { n_components: 3 }.fit(d.wide)?.explained_variance[0],
         18 => learn.KNeighborsClassifier {}.fit(d.known, d.classes)?.predict(d.queries)?[3].to_f64(),
         _ => {
-            let t = tensor.Tape.new()
-            let x = t.leaf(d.batch.clone())
-            let w = t.leaf(d.weights.clone())
-            let u = t.leaf(d.weights.clone())
-            let a = t.matmul(x, w)?
-            let h = t.relu(a)?
-            let y = t.matmul(h, u)?
-            let l = t.mean(y)?
-            let g = t.backward(l)?
-            let .Some(s) = g.get(w) else { return 0.0 }
-            s.values()[5]
+            let g = torch.Graph.new()
+            let start: Vec<f32> = [v.to_f32() for v in d.weights.values()]
+            let rows: Vec<f32> = [v.to_f32() for v in d.batch.values()]
+            let w = g.tensor(start, [64, 64], true)?
+            let x = g.tensor(rows, [256, 64])?
+            let a = g.matmul(x, w)?
+            let h = g.relu(a)?
+            let y = g.matmul(h, w)?
+            let l = g.mean(y)?
+            g.backward(l)?
+            let .Some(s) = g.grad(w)? else { return 0.0 }
+            s[5].to_f64()
         }
     }
 }
 
 fn report(which: u64, d: Data, tag: str)
     needs { blas.Blas, std.sys.Stdio }
-    fails { arr.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError }
+    fails { arr.Error, df.Error, csv.Error, learn.Error, torch.Error, blas.Error, std.sys.IoError }
 {
     let times: Vec<u64> = []
     let check: f64 = 0.0
@@ -146,10 +147,11 @@ fn report(which: u64, d: Data, tag: str)
 
 /// With case numbers as arguments, runs only those.
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs }
-    fails { arr.Error, df.Error, csv.Error, learn.Error, tensor.Error, blas.Error, std.sys.IoError, std.Malformed, std.NotFound, std.Overflow }
+    fails { arr.Error, df.Error, csv.Error, learn.Error, torch.Error, blas.Error, std.sys.IoError, std.Malformed, std.NotFound, std.Overflow }
 {
     let args = std.os.args()
     if !args.is_empty() && args[0] == "frames" { return time_frames(args[1..args.len()])? }
+    if !args.is_empty() && args[0] == "tensors" { provide { blas.cblas.Sys, blas.cblas.Live } { return time_tensors(args[1..args.len()])? } }
     if !args.is_empty() && args[0] == "models" { return time_models(args[1..args.len()])? }
     let picked = [w for w in 0u64..20 if args.is_empty() || args.contains("$w")]
     let d = setup()?

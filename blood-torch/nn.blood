@@ -1,0 +1,468 @@
+/// `torch.nn`: layers that own parameters. A layer is made once with `new`, which registers its
+/// parameters in the graph under `name.weight` and so on, and used with `forward`.
+namespace torch
+
+// --- Starting values ---
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Init {
+    Uniform { lo: f64, hi: f64 }, Normal { mean: f64, std: f64 }, Constant(f64), Eye, Dirac,
+    /// Cut off outside `lo..hi`.
+    TruncNormal { mean: f64, std: f64, lo: f64, hi: f64 },
+    XavierUniform { gain: f64 }, XavierNormal { gain: f64 },
+    /// `gain` is `sqrt(2)` for ReLU; `fan_out` counts outputs instead of inputs.
+    KaimingUniform { gain: f64, fan_out: bool }, KaimingNormal { gain: f64, fan_out: bool },
+    /// Rows, or columns if there are fewer, at right angles and of length `gain`.
+    Orthogonal { gain: f64 },
+    Sparse { share: f64, std: f64 },
+}
+/// Inputs and outputs of each unit of a weight.
+pub fn fans(d: [u64]) -> (u64, u64) fails { Error } {
+    if d.len() < 2 { fail Error.BadArgument { name: "shape" } }
+    let field = count(d[2..d.len()])
+    (d[1] * field, d[0] * field)
+}
+/// Draws `count(shape)` starting values.
+pub fn Graph.draw(mut g: Graph, how: Init, d: [u64]) -> Vec<f32> fails { Error } {
+    let n = count(d)
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    match how {
+        .Uniform { lo, hi } => { for _ in 0..n { out.push(real(lo + (hi - lo) * g.rng.range_f64(0.0, 1.0))) } }
+        .Normal { mean, std } => { for _ in 0..n { out.push(real(mean + std * normal(mut g.rng))) } }
+        .Constant(x) => { for _ in 0..n { out.push(real(x)) } }
+        .TruncNormal { mean, std, lo, hi } => {
+            if lo >= hi || std <= 0.0 || mean + 8.0 * std < lo || mean - 8.0 * std > hi { fail Error.BadArgument { name: "lo" } }
+            while out.len() < n { let x = mean + std * normal(mut g.rng); if x >= lo && x <= hi { out.push(real(x)) } }
+        }
+        .Eye => { if d.len() != 2 { fail Error.BadArgument { name: "shape" } }; for i in 0..n { out.push(if i / d[1] == i % d[1] { 1.0 } else { 0.0 }) } }
+        .Dirac => {
+            if d.len() < 3 { fail Error.BadArgument { name: "shape" } }
+            let field = count(d[2..d.len()])
+            let middle: u64 = 0
+            for k in 2..d.len() { middle = middle * d[k] + d[k] / 2 }
+            for i in 0..n { out.push(if i % field == middle && i / field / d[1] == (i / field) % d[1] { 1.0 } else { 0.0 }) }
+        }
+        .XavierUniform { gain } => { let (a, b) = fans(d)?; let r = gain * (6.0 / (a + b).to_f64()).sqrt(); return g.draw(.Uniform { lo: -r, hi: r }, d)? }
+        .XavierNormal { gain } => { let (a, b) = fans(d)?; return g.draw(.Normal { mean: 0.0, std: gain * (2.0 / (a + b).to_f64()).sqrt() }, d)? }
+        .KaimingUniform { gain, fan_out } => { let (a, b) = fans(d)?; let r = gain * (3.0 / (if fan_out { b } else { a }).to_f64()).sqrt(); return g.draw(.Uniform { lo: -r, hi: r }, d)? }
+        .KaimingNormal { gain, fan_out } => { let (a, b) = fans(d)?; return g.draw(.Normal { mean: 0.0, std: gain / (if fan_out { b } else { a }).to_f64().sqrt() }, d)? }
+        .Orthogonal { gain } => {
+            if d.len() < 2 { fail Error.BadArgument { name: "shape" } }
+            let rows = d[0]
+            let cols = n / std.num.max(rows, 1)
+            let flat = rows <= cols
+            let k = std.num.min(rows, cols)
+            let len = std.num.max(rows, cols)
+            // Gram-Schmidt, twice over for accuracy.
+            let q: Vec<Vec<f64>> = []
+            while q.len() < k {
+                let v: Vec<f64> = []
+                for _ in 0..len { v.push(normal(mut g.rng)) }
+                for _ in 0u64..2 { for u in q { let s = 0.0; for i in 0..len { s = s + u[i] * v[i] }; for i in 0..len { v[i] = v[i] - s * u[i] } } }
+                let s = 0.0
+                for x in v { s = s + x * x }
+                if s < 1e-12 { continue }
+                q.push([x / s.sqrt() for x in v])
+            }
+            for i in 0..rows { for j in 0..cols { out.push(real(gain * (if flat { q[i][j] } else { q[j][i] }))) } }
+        }
+        .Sparse { share, std } => {
+            if d.len() != 2 { fail Error.BadArgument { name: "shape" } }
+            for _ in 0..n { out.push(real(std * normal(mut g.rng))) }
+            let blank = (share * d[0].to_f64()).ceil().to_u64()
+            for c in 0..d[1] { let rows = g.randperm(d[0]); for r in rows[0..if blank < d[0] { blank } else { d[0] }] { out[r * d[1] + c] = 0.0 } }
+        }
+    }
+    move out
+}
+/// Gives a parameter new starting values.
+pub fn Graph.init(mut g: Graph, v: Tensor, how: Init) fails { Error } { let d = dims_of(g, v)?; let x = g.draw(how, d)?; g.assign(v, x)? }
+priv fn made(mut g: Graph, name: str, part: str, how: Init, shape: [u64]) -> Tensor fails { Error } { let v = g.draw(how, shape)?; g.parameter("$name.$part", move v, shape)? }
+/// PyTorch's default for weights: uniform up to one over the root of the number of inputs.
+priv fn usual(shape: [u64]) -> Init fails { Error } { let (a, _) = fans(shape)?; let r = 1.0 / std.num.max(a, 1).to_f64().sqrt(); .Uniform { lo: -r, hi: r } }
+
+// --- Layers ---
+
+pub struct Linear { pub weight: Tensor, pub bias: Option<Tensor> }
+pub fn Linear.new(mut g: Graph, name: str, in_features: u64, out_features: u64, bias: bool = true) -> Linear fails { Error } {
+    let how = usual([out_features, in_features])?
+    Linear { weight: made(mut g, name, "weight", how, [out_features, in_features])?, bias: if bias { .Some(made(mut g, name, "bias", how, [out_features])?) } else { .None } }
+}
+pub fn Linear.forward(l: Linear, mut g: Graph, x: Tensor) -> Tensor needs { blas.Blas } fails { Error, blas.Error } { g.linear(x, l.weight, l.bias)? }
+
+pub struct Bilinear { pub weight: Tensor, pub bias: Option<Tensor> }
+pub fn Bilinear.new(mut g: Graph, name: str, in1: u64, in2: u64, out_features: u64, bias: bool = true) -> Bilinear fails { Error } {
+    let r = 1.0 / std.num.max(in1, 1).to_f64().sqrt()
+    let how: Init = .Uniform { lo: -r, hi: r }
+    Bilinear { weight: made(mut g, name, "weight", how, [out_features, in1, in2])?, bias: if bias { .Some(made(mut g, name, "bias", how, [out_features])?) } else { .None } }
+}
+pub fn Bilinear.forward(l: Bilinear, mut g: Graph, a: Tensor, b: Tensor) -> Tensor needs { blas.Blas } fails { Error, blas.Error } { g.bilinear(a, b, l.weight, l.bias)? }
+
+/// `Conv1d`, `Conv2d` or `Conv3d`, by the length of `kernel`.
+pub struct ConvLayer { pub weight: Tensor, pub bias: Option<Tensor>, pub how: Conv }
+pub fn ConvLayer.new(mut g: Graph, name: str, in_channels: u64, out_channels: u64, kernel: [u64], move how: Conv = Conv {}, bias: bool = true) -> ConvLayer fails { Error } {
+    if how.groups == 0 || in_channels % how.groups != 0 || out_channels % how.groups != 0 { fail Error.BadArgument { name: "groups" } }
+    let shape: Vec<u64> = [out_channels, in_channels / how.groups]
+    for k in kernel { shape.push(k) }
+    let start = usual(shape)?
+    ConvLayer { weight: made(mut g, name, "weight", start, shape)?, bias: if bias { .Some(made(mut g, name, "bias", start, [out_channels])?) } else { .None }, how: move how }
+}
+pub fn ConvLayer.forward(l: ConvLayer, mut g: Graph, x: Tensor) -> Tensor needs { blas.Blas } fails { Error, blas.Error } { g.conv(x, l.weight, l.bias, l.how)? }
+/// `ConvTranspose1d`, `ConvTranspose2d` or `ConvTranspose3d`.
+pub struct ConvTransposeLayer { pub weight: Tensor, pub bias: Option<Tensor>, pub how: Conv, pub output_padding: Vec<u64> }
+pub fn ConvTransposeLayer.new(mut g: Graph, name: str, in_channels: u64, out_channels: u64, kernel: [u64], move how: Conv = Conv {}, output_padding: [u64] = ZERO, bias: bool = true) -> ConvTransposeLayer fails { Error } {
+    if how.groups == 0 || in_channels % how.groups != 0 || out_channels % how.groups != 0 { fail Error.BadArgument { name: "groups" } }
+    let shape: Vec<u64> = [in_channels, out_channels / how.groups]
+    for k in kernel { shape.push(k) }
+    let start = usual(shape)?
+    ConvTransposeLayer { weight: made(mut g, name, "weight", start, shape)?, bias: if bias { .Some(made(mut g, name, "bias", start, [out_channels])?) } else { .None }, how: move how, output_padding: output_padding.to_vec() }
+}
+pub fn ConvTransposeLayer.forward(l: ConvTransposeLayer, mut g: Graph, x: Tensor) -> Tensor needs { blas.Blas } fails { Error, blas.Error } { g.conv_transpose(x, l.weight, l.bias, l.how, l.output_padding)? }
+
+pub struct Embedding { pub weight: Tensor, pub padding_idx: Option<u64> }
+pub fn Embedding.new(mut g: Graph, name: str, num_embeddings: u64, embedding_dim: u64, padding_idx: Option<u64> = .None) -> Embedding fails { Error } {
+    let v = g.draw(.Normal { mean: 0.0, std: 1.0 }, [num_embeddings, embedding_dim])?
+    if padding_idx is .Some(p) { if p >= num_embeddings { fail Error.BadArgument { name: "padding_idx" } }; for j in 0..embedding_dim { v[p * embedding_dim + j] = 0.0 } }
+    Embedding { weight: g.parameter("$name.weight", move v, [num_embeddings, embedding_dim])?, padding_idx }
+}
+/// One row for each index; `shape` is the shape of the indices.
+pub fn Embedding.forward(l: Embedding, mut g: Graph, index: [u64], shape: [u64]) -> Tensor fails { Error } { g.embedding(index, shape, l.weight, l.padding_idx)? }
+
+/// `BatchNorm1d`, `BatchNorm2d` and `BatchNorm3d`.
+pub struct BatchNorm { pub weight: Option<Tensor>, pub bias: Option<Tensor>, pub running_mean: Tensor, pub running_var: Tensor, pub momentum: f64, pub eps: f64 }
+pub fn BatchNorm.new(mut g: Graph, name: str, num_features: u64, eps: f64 = 1e-5, momentum: f64 = 0.1, affine: bool = true) -> BatchNorm fails { Error } {
+    let w: Option<Tensor> = if affine { .Some(made(mut g, name, "weight", .Constant(1.0), [num_features])?) } else { .None }
+    let b: Option<Tensor> = if affine { .Some(made(mut g, name, "bias", .Constant(0.0), [num_features])?) } else { .None }
+    let zeros: Vec<f32> = Vec.filled(num_features, 0.0)
+    let ones: Vec<f32> = Vec.filled(num_features, 1.0)
+    let m = g.parameter("$name.running_mean", move zeros, [num_features], true)?
+    let v = g.parameter("$name.running_var", move ones, [num_features], true)?
+    BatchNorm { weight: w, bias: b, running_mean: m, running_var: v, momentum, eps }
+}
+pub fn BatchNorm.forward(l: BatchNorm, mut g: Graph, x: Tensor) -> Tensor fails { Error } { let on = g.training; g.batch_norm(x, .Some((l.running_mean, l.running_var)), l.weight, l.bias, on, l.momentum, l.eps)? }
+
+pub struct LayerNorm { pub weight: Option<Tensor>, pub bias: Option<Tensor>, pub dims: u64, pub eps: f64 }
+pub fn LayerNorm.new(mut g: Graph, name: str, normalized_shape: [u64], eps: f64 = 1e-5, affine: bool = true, bias: bool = true) -> LayerNorm fails { Error } {
+    let w: Option<Tensor> = if affine { .Some(made(mut g, name, "weight", .Constant(1.0), normalized_shape)?) } else { .None }
+    let b: Option<Tensor> = if affine && bias { .Some(made(mut g, name, "bias", .Constant(0.0), normalized_shape)?) } else { .None }
+    LayerNorm { weight: w, bias: b, dims: normalized_shape.len(), eps }
+}
+pub fn LayerNorm.forward(l: LayerNorm, mut g: Graph, x: Tensor) -> Tensor fails { Error } { g.layer_norm(x, l.dims, l.weight, l.bias, l.eps)? }
+pub struct RMSNorm { pub weight: Option<Tensor>, pub dims: u64, pub eps: f64 }
+pub fn RMSNorm.new(mut g: Graph, name: str, normalized_shape: [u64], eps: f64 = 1.1920928955078125e-07, affine: bool = true) -> RMSNorm fails { Error } {
+    RMSNorm { weight: if affine { .Some(made(mut g, name, "weight", .Constant(1.0), normalized_shape)?) } else { .None }, dims: normalized_shape.len(), eps }
+}
+pub fn RMSNorm.forward(l: RMSNorm, mut g: Graph, x: Tensor) -> Tensor fails { Error } { g.rms_norm(x, l.dims, l.weight, l.eps)? }
+pub struct GroupNorm { pub weight: Option<Tensor>, pub bias: Option<Tensor>, pub groups: u64, pub eps: f64 }
+pub fn GroupNorm.new(mut g: Graph, name: str, num_groups: u64, num_channels: u64, eps: f64 = 1e-5, affine: bool = true) -> GroupNorm fails { Error } {
+    let w: Option<Tensor> = if affine { .Some(made(mut g, name, "weight", .Constant(1.0), [num_channels])?) } else { .None }
+    let b: Option<Tensor> = if affine { .Some(made(mut g, name, "bias", .Constant(0.0), [num_channels])?) } else { .None }
+    GroupNorm { weight: w, bias: b, groups: num_groups, eps }
+}
+pub fn GroupNorm.forward(l: GroupNorm, mut g: Graph, x: Tensor) -> Tensor fails { Error } { g.group_norm(x, l.groups, l.weight, l.bias, l.eps)? }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Activation { Relu, Relu6, LeakyRelu(f64), Elu(f64), Selu, Celu(f64), Gelu, GeluTanh, Silu, Mish, Sigmoid, LogSigmoid, Tanh, Softplus, Softsign, Hardtanh, Hardsigmoid, Hardswish, Tanhshrink, Softmax(i64), LogSoftmax(i64) }
+pub fn Activation.forward(a: Activation, mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    match a {
+        .Relu => g.relu(x)?, .Relu6 => g.relu6(x)?, .LeakyRelu(k) => g.leaky_relu(x, k)?, .Elu(k) => g.elu(x, k)?, .Selu => g.selu(x)?, .Celu(k) => g.celu(x, k)?,
+        .Gelu => g.gelu(x)?, .GeluTanh => g.gelu_tanh(x)?, .Silu => g.silu(x)?, .Mish => g.mish(x)?, .Sigmoid => g.sigmoid(x)?, .LogSigmoid => g.logsigmoid(x)?, .Tanh => g.tanh(x)?,
+        .Softplus => g.softplus(x)?, .Softsign => g.softsign(x)?, .Hardtanh => g.hardtanh(x)?, .Hardsigmoid => g.hardsigmoid(x)?, .Hardswish => g.hardswish(x)?, .Tanhshrink => g.tanhshrink(x)?,
+        .Softmax(d) => g.softmax(x, d)?, .LogSoftmax(d) => g.log_softmax(x, d)?,
+    }
+}
+
+/// A step of a `Sequential`.
+pub enum Layer {
+    Linear(Linear), Conv(ConvLayer), ConvTranspose(ConvTransposeLayer), BatchNorm(BatchNorm), LayerNorm(LayerNorm), RMSNorm(RMSNorm), GroupNorm(GroupNorm),
+    Activation(Activation), Dropout(f64), FeatureDropout(f64),
+    /// Everything but the batch in one dimension.
+    Flatten,
+    MaxPool { kernel: Vec<u64>, stride: Vec<u64>, padding: Vec<u64> }, AvgPool { kernel: Vec<u64>, stride: Vec<u64>, padding: Vec<u64> },
+    AdaptiveAvgPool(Vec<u64>), AdaptiveMaxPool(Vec<u64>), Encoder(TransformerEncoderLayer),
+}
+/// Layers that run one after another.
+pub struct Sequential { pub layers: Vec<Layer> }
+pub fn Sequential.forward(s: Sequential, mut g: Graph, x: Tensor) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let y = x
+    for l in s.layers {
+        y = match l {
+            .Linear(m) => m.forward(mut g, y)?, .Conv(m) => m.forward(mut g, y)?, .ConvTranspose(m) => m.forward(mut g, y)?, .BatchNorm(m) => m.forward(mut g, y)?, .LayerNorm(m) => m.forward(mut g, y)?,
+            .RMSNorm(m) => m.forward(mut g, y)?, .GroupNorm(m) => m.forward(mut g, y)?, .Activation(a) => a.forward(mut g, y)?, .Dropout(p) => g.dropout(y, p)?, .FeatureDropout(p) => g.feature_dropout(y, p)?,
+            .Flatten => g.flatten(y, 1)?, .MaxPool { kernel, stride, padding } => g.max_pool(y, kernel, stride, padding)?, .AvgPool { kernel, stride, padding } => g.avg_pool(y, kernel, stride, padding)?,
+            .AdaptiveAvgPool(n) => g.adaptive_avg_pool(y, n)?, .AdaptiveMaxPool(n) => g.adaptive_max_pool(y, n)?, .Encoder(m) => m.forward(mut g, y)?,
+        }
+    }
+    y
+}
+
+// --- Recurrent layers ---
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Cell { Tanh, Relu, Lstm, Gru }
+/// `RNN`, `LSTM` or `GRU`, by `cell`.
+pub struct Recurrent {
+    pub cell: Cell, pub hidden_size: u64, pub num_layers: u64, pub bidirectional: bool, pub batch_first: bool, pub dropout: f64,
+    /// Input weight, hidden weight and their biases for every layer and direction.
+    pub weights: Vec<(Tensor, Tensor, Option<(Tensor, Tensor)>)>,
+}
+pub struct RecurrentOptions { pub num_layers: u64 = 1, pub bias: bool = true, pub batch_first: bool = false, pub dropout: f64 = 0.0, pub bidirectional: bool = false }
+/// The states after the last step, `[layers * directions, batch, hidden]`; `c` only for an LSTM.
+@derive(Copy)
+pub struct State { pub h: Tensor, pub c: Option<Tensor> }
+priv fn gates(c: Cell) -> u64 { match c { .Lstm => 4, .Gru => 3, _ => 1 } }
+pub fn Recurrent.new(mut g: Graph, name: str, cell: Cell, input_size: u64, hidden_size: u64, o: RecurrentOptions = RecurrentOptions {}) -> Recurrent fails { Error } {
+    if o.num_layers == 0 || hidden_size == 0 { fail Error.BadArgument { name: "num_layers" } }
+    let r = 1.0 / hidden_size.to_f64().sqrt()
+    let how: Init = .Uniform { lo: -r, hi: r }
+    let k = gates(cell) * hidden_size
+    let ways: u64 = if o.bidirectional { 2 } else { 1 }
+    let weights: Vec<(Tensor, Tensor, Option<(Tensor, Tensor)>)> = []
+    for l in 0..o.num_layers { for w in 0..ways {
+        let end = if w == 1 { "l${l}_reverse" } else { "l$l" }
+        let size = if l == 0 { input_size } else { hidden_size * ways }
+        let a = made(mut g, name, "weight_ih_$end", how, [k, size])?
+        let b = made(mut g, name, "weight_hh_$end", how, [k, hidden_size])?
+        let c: Option<(Tensor, Tensor)> = if o.bias { .Some((made(mut g, name, "bias_ih_$end", how, [k])?, made(mut g, name, "bias_hh_$end", how, [k])?)) } else { .None }
+        weights.push((a, b, c))
+    } }
+    Recurrent { cell, hidden_size, num_layers: o.num_layers, bidirectional: o.bidirectional, batch_first: o.batch_first, dropout: o.dropout, weights: move weights }
+}
+/// One step from the input's share of the gates, as `RNNCell`, `LSTMCell` and `GRUCell` do.
+priv fn step_cell(mut g: Graph, cell: Cell, given: Tensor, h: Tensor, c: Tensor, turned: Tensor, bias: Option<Tensor>) -> (Tensor, Tensor) needs { blas.Blas } fails { Error, blas.Error } {
+    let own = times_turned(mut g, h, turned)?
+    if bias is .Some(b) { own = g.add(own, b)? }
+    match cell {
+        .Tanh => { let s = g.add(given, own)?; let n = g.tanh(s)?; (n, n) }
+        .Relu => { let s = g.add(given, own)?; let n = g.relu(s)?; (n, n) }
+        .Lstm => {
+            let s = g.add(given, own)?
+            let p = g.chunk(s, 4, -1)?
+            let i = g.sigmoid(p[0])?
+            let f = g.sigmoid(p[1])?
+            let n = g.tanh(p[2])?
+            let o = g.sigmoid(p[3])?
+            let kept = g.mul(f, c)?
+            let new = g.mul(i, n)?
+            let c2 = g.add(kept, new)?
+            let t = g.tanh(c2)?
+            (g.mul(o, t)?, c2)
+        }
+        .Gru => {
+            let a = g.chunk(given, 3, -1)?
+            let b = g.chunk(own, 3, -1)?
+            let rs = g.add(a[0], b[0])?
+            let r = g.sigmoid(rs)?
+            let zs = g.add(a[1], b[1])?
+            let z = g.sigmoid(zs)?
+            let old = g.mul(r, b[2])?
+            let ns = g.add(a[2], old)?
+            let n = g.tanh(ns)?
+            let gap = g.sub(h, n)?
+            let part = g.mul(z, gap)?
+            let next = g.add(n, part)?
+            (next, next)
+        }
+    }
+}
+/// One step of the first layer, for `x` of shape `[batch, input]`: what PyTorch's cells do.
+pub fn Recurrent.cell_step(l: Recurrent, mut g: Graph, x: Tensor, h: Tensor, c: Option<Tensor> = .None) -> (Tensor, Tensor) needs { blas.Blas } fails { Error, blas.Error } {
+    let (wi, wh, b) = l.weights[0]
+    let (bi, bh): (Option<Tensor>, Option<Tensor>) = if b is .Some(p) { (.Some(p.0), .Some(p.1)) } else { (.None, .None) }
+    let given = g.linear(x, wi, bi)?
+    let turned = wh
+    step_cell(mut g, l.cell, given, h, c ?? h, turned, bh)?
+}
+/// The outputs of the last layer for every step, and the final states. `x` is `[time, batch, input]`,
+/// or `[batch, time, input]` with `batch_first`.
+pub fn Recurrent.forward(l: Recurrent, mut g: Graph, x: Tensor, start: Option<State> = .None) -> (Tensor, State) needs { blas.Blas } fails { Error, blas.Error } {
+    let y = if l.batch_first { g.transpose(x, 0, 1)? } else { x }
+    let d = dims_of(g, y)?
+    if d.len() != 3 || d[0] == 0 { fail Error.BadArgument { name: "x" } }
+    let ways: u64 = if l.bidirectional { 2 } else { 1 }
+    let last_h: Vec<Tensor> = []
+    let last_c: Vec<Tensor> = []
+    for k in 0..l.num_layers {
+        let sides: Vec<Tensor> = []
+        for w in 0..ways {
+            let (wi, wh, b) = l.weights[k * ways + w]
+            let (bi, bh): (Option<Tensor>, Option<Tensor>) = if b is .Some(p) { (.Some(p.0), .Some(p.1)) } else { (.None, .None) }
+            let given = g.linear(y, wi, bi)?
+            let turned = wh
+            let slot = (k * ways + w).to_i64()
+            let h = if start is .Some(s) { g.select(s.h, 0, slot)? } else { g.zeros([d[1], l.hidden_size]) }
+            let c = h
+            if l.cell == .Lstm { c = if start is .Some(s) { g.select(s.c ?? s.h, 0, slot)? } else { g.zeros([d[1], l.hidden_size]) } }
+            let outs: Vec<Tensor> = []
+            for t in 0..d[0] {
+                let one = g.select(given, 0, (if w == 1 { d[0] - 1 - t } else { t }).to_i64())?
+                let (h2, c2) = step_cell(mut g, l.cell, one, h, c, turned, bh)?
+                h = h2
+                c = c2
+                outs.push(h)
+            }
+            if w == 1 { outs.reverse() }
+            sides.push(g.stack(outs)?)
+            last_h.push(h)
+            last_c.push(c)
+        }
+        y = if ways == 1 { sides[0] } else { g.cat(sides, 2)? }
+        if k + 1 < l.num_layers { y = g.dropout(y, l.dropout)? }
+    }
+    let h = g.stack(last_h)?
+    let c: Option<Tensor> = if l.cell == .Lstm { .Some(g.stack(last_c)?) } else { .None }
+    (if l.batch_first { g.transpose(y, 0, 1)? } else { y }, State { h, c })
+}
+
+// --- Attention and transformers ---
+
+pub struct MultiheadAttention { pub in_proj_weight: Tensor, pub in_proj_bias: Option<Tensor>, pub out_proj: Linear, pub embed_dim: u64, pub num_heads: u64, pub dropout: f64, pub batch_first: bool }
+pub fn MultiheadAttention.new(mut g: Graph, name: str, embed_dim: u64, num_heads: u64, dropout: f64 = 0.0, bias: bool = true, batch_first: bool = false) -> MultiheadAttention fails { Error } {
+    if num_heads == 0 || embed_dim % num_heads != 0 { fail Error.BadArgument { name: "num_heads" } }
+    let w = made(mut g, name, "in_proj_weight", .XavierUniform { gain: 1.0 }, [3 * embed_dim, embed_dim])?
+    let b: Option<Tensor> = if bias { .Some(made(mut g, name, "in_proj_bias", .Constant(0.0), [3 * embed_dim])?) } else { .None }
+    let out = Linear.new(mut g, "$name.out_proj", embed_dim, embed_dim, bias)?
+    if out.bias is .Some(v) { g.init(v, .Constant(0.0))? }
+    MultiheadAttention { in_proj_weight: w, in_proj_bias: b, out_proj: move out, embed_dim, num_heads, dropout, batch_first }
+}
+/// What a decoder or encoder may look at. `mask` is added to the scores and has the shape
+/// `[to, from]` or `[batch * heads, to, from]`; `padding` marks places of the batch to skip,
+/// `[batch, from]` of them.
+pub struct Looking { pub mask: Option<Tensor> = .None, pub padding: Vec<bool> = [] }
+/// The result and the attention weights averaged over the heads, `[batch, to, from]`.
+pub fn MultiheadAttention.forward(l: MultiheadAttention, mut g: Graph, query: Tensor, key: Tensor, value: Tensor, how: Looking = Looking {}) -> (Tensor, Tensor) needs { blas.Blas } fails { Error, blas.Error } {
+    let heads: Vec<Tensor> = []
+    let n: u64 = 0
+    let to: u64 = 0
+    let from_n: u64 = 0
+    let parts: Vec<Tensor> = [query, key, value]
+    for i in 0u64..3 {
+        let x = if l.batch_first { parts[i] } else { g.transpose(parts[i], 0, 1)? }
+        let d = dims_of(g, x)?
+        if d.len() != 3 || d[2] != l.embed_dim { fail Error.BadArgument { name: "query" } }
+        if i == 0 { n = d[0]; to = d[1] } else { from_n = d[1] }
+        let a = (i * l.embed_dim).to_i64()
+        let b = a + l.embed_dim.to_i64()
+        let w = g.slice(l.in_proj_weight, 0, a, b)?
+        let c: Option<Tensor> = if l.in_proj_bias is .Some(v) { .Some(g.slice(v, 0, a, b)?) } else { .None }
+        let p = g.linear(x, w, c)?
+        let r = view_as(mut g, p, [d[0], d[1], l.num_heads, l.embed_dim / l.num_heads])?
+        heads.push(g.transpose(r, 1, 2)?)
+    }
+    let mask: Option<Tensor> = .None
+    if how.mask is .Some(m) {
+        let d = dims_of(g, m)?
+        mask = .Some(if d.len() == 3 { view_as(mut g, m, [n, l.num_heads, to, from_n])? } else { m })
+    }
+    if !how.padding.is_empty() {
+        if how.padding.len() != n * from_n { fail Error.BadArgument { name: "padding" } }
+        let v: Vec<f32> = [if p { -std.f32.INFINITY } else { 0.0 } for p in how.padding]
+        let p = g.tensor(v, [n, 1, 1, from_n])?
+        mask = .Some(if mask is .Some(m) { g.add(m, p)? } else { p })
+    }
+    let (r, w) = attend(mut g, heads[0], heads[1], heads[2], mask, l.dropout, .None)?
+    let back = g.transpose(r, 1, 2)?
+    let flat = view_as(mut g, back, [n, to, l.embed_dim])?
+    let y = l.out_proj.forward(mut g, flat)?
+    (if l.batch_first { y } else { g.transpose(y, 0, 1)? }, g.mean(w, [1])?)
+}
+
+pub struct TransformerOptions { pub dim_feedforward: u64 = 2048, pub dropout: f64 = 0.1, pub activation: Activation = .Relu, pub layer_norm_eps: f64 = 1e-5, pub batch_first: bool = false, pub norm_first: bool = false }
+pub struct TransformerEncoderLayer {
+    pub self_attn: MultiheadAttention, pub linear1: Linear, pub linear2: Linear, pub norm1: LayerNorm, pub norm2: LayerNorm,
+    pub dropout: f64, pub activation: Activation, pub norm_first: bool,
+}
+pub fn TransformerEncoderLayer.new(mut g: Graph, name: str, d_model: u64, nhead: u64, o: TransformerOptions = TransformerOptions {}) -> TransformerEncoderLayer fails { Error } {
+    let a = MultiheadAttention.new(mut g, "$name.self_attn", d_model, nhead, o.dropout, true, o.batch_first)?
+    let l1 = Linear.new(mut g, "$name.linear1", d_model, o.dim_feedforward)?
+    let l2 = Linear.new(mut g, "$name.linear2", o.dim_feedforward, d_model)?
+    let n1 = LayerNorm.new(mut g, "$name.norm1", [d_model], o.layer_norm_eps)?
+    let n2 = LayerNorm.new(mut g, "$name.norm2", [d_model], o.layer_norm_eps)?
+    TransformerEncoderLayer { self_attn: move a, linear1: move l1, linear2: move l2, norm1: move n1, norm2: move n2, dropout: o.dropout, activation: o.activation, norm_first: o.norm_first }
+}
+priv fn feed(mut g: Graph, a: Linear, b: Linear, x: Tensor, act: Activation, p: f64) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let h = a.forward(mut g, x)?
+    let u = act.forward(mut g, h)?
+    let v = g.dropout(u, p)?
+    let w = b.forward(mut g, v)?
+    g.dropout(w, p)?
+}
+priv fn look(mut g: Graph, a: MultiheadAttention, x: Tensor, memory: Tensor, how: Looking, p: f64) -> Tensor needs { blas.Blas } fails { Error, blas.Error } { let (r, _) = a.forward(mut g, x, memory, memory, how)?; g.dropout(r, p)? }
+pub fn TransformerEncoderLayer.forward(l: TransformerEncoderLayer, mut g: Graph, x: Tensor, how: Looking = Looking {}) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    if l.norm_first {
+        let a = l.norm1.forward(mut g, x)?
+        let b = look(mut g, l.self_attn, a, a, how, l.dropout)?
+        let y = g.add(x, b)?
+        let c = l.norm2.forward(mut g, y)?
+        let d = feed(mut g, l.linear1, l.linear2, c, l.activation, l.dropout)?
+        return g.add(y, d)?
+    }
+    let b = look(mut g, l.self_attn, x, x, how, l.dropout)?
+    let s = g.add(x, b)?
+    let y = l.norm1.forward(mut g, s)?
+    let d = feed(mut g, l.linear1, l.linear2, y, l.activation, l.dropout)?
+    let t = g.add(y, d)?
+    l.norm2.forward(mut g, t)?
+}
+pub struct TransformerDecoderLayer {
+    pub self_attn: MultiheadAttention, pub multihead_attn: MultiheadAttention, pub linear1: Linear, pub linear2: Linear,
+    pub norm1: LayerNorm, pub norm2: LayerNorm, pub norm3: LayerNorm, pub dropout: f64, pub activation: Activation, pub norm_first: bool,
+}
+pub fn TransformerDecoderLayer.new(mut g: Graph, name: str, d_model: u64, nhead: u64, o: TransformerOptions = TransformerOptions {}) -> TransformerDecoderLayer fails { Error } {
+    let a = MultiheadAttention.new(mut g, "$name.self_attn", d_model, nhead, o.dropout, true, o.batch_first)?
+    let m = MultiheadAttention.new(mut g, "$name.multihead_attn", d_model, nhead, o.dropout, true, o.batch_first)?
+    let l1 = Linear.new(mut g, "$name.linear1", d_model, o.dim_feedforward)?
+    let l2 = Linear.new(mut g, "$name.linear2", o.dim_feedforward, d_model)?
+    let n1 = LayerNorm.new(mut g, "$name.norm1", [d_model], o.layer_norm_eps)?
+    let n2 = LayerNorm.new(mut g, "$name.norm2", [d_model], o.layer_norm_eps)?
+    let n3 = LayerNorm.new(mut g, "$name.norm3", [d_model], o.layer_norm_eps)?
+    TransformerDecoderLayer { self_attn: move a, multihead_attn: move m, linear1: move l1, linear2: move l2, norm1: move n1, norm2: move n2, norm3: move n3, dropout: o.dropout, activation: o.activation, norm_first: o.norm_first }
+}
+/// `how` limits looking at `x` itself, `memory_how` looking at `memory`.
+pub fn TransformerDecoderLayer.forward(l: TransformerDecoderLayer, mut g: Graph, x: Tensor, memory: Tensor, how: Looking = Looking {}, memory_how: Looking = Looking {}) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    if l.norm_first {
+        let a = l.norm1.forward(mut g, x)?
+        let b = look(mut g, l.self_attn, a, a, how, l.dropout)?
+        let y = g.add(x, b)?
+        let c = l.norm2.forward(mut g, y)?
+        let d = look(mut g, l.multihead_attn, c, memory, memory_how, l.dropout)?
+        let z = g.add(y, d)?
+        let e = l.norm3.forward(mut g, z)?
+        let f = feed(mut g, l.linear1, l.linear2, e, l.activation, l.dropout)?
+        return g.add(z, f)?
+    }
+    let b = look(mut g, l.self_attn, x, x, how, l.dropout)?
+    let s = g.add(x, b)?
+    let y = l.norm1.forward(mut g, s)?
+    let d = look(mut g, l.multihead_attn, y, memory, memory_how, l.dropout)?
+    let t = g.add(y, d)?
+    let z = l.norm2.forward(mut g, t)?
+    let f = feed(mut g, l.linear1, l.linear2, z, l.activation, l.dropout)?
+    let u = g.add(z, f)?
+    l.norm3.forward(mut g, u)?
+}
+/// Encoder and decoder layers with a norm after each stack.
+pub struct Transformer { pub encoder: Vec<TransformerEncoderLayer>, pub encoder_norm: LayerNorm, pub decoder: Vec<TransformerDecoderLayer>, pub decoder_norm: LayerNorm }
+pub fn Transformer.new(mut g: Graph, name: str, d_model: u64 = 512, nhead: u64 = 8, num_encoder_layers: u64 = 6, num_decoder_layers: u64 = 6, o: TransformerOptions = TransformerOptions {}) -> Transformer fails { Error } {
+    let e: Vec<TransformerEncoderLayer> = []
+    for i in 0..num_encoder_layers { e.push(TransformerEncoderLayer.new(mut g, "$name.encoder.layers.$i", d_model, nhead, o)?) }
+    let en = LayerNorm.new(mut g, "$name.encoder.norm", [d_model], o.layer_norm_eps)?
+    let d: Vec<TransformerDecoderLayer> = []
+    for i in 0..num_decoder_layers { d.push(TransformerDecoderLayer.new(mut g, "$name.decoder.layers.$i", d_model, nhead, o)?) }
+    let dn = LayerNorm.new(mut g, "$name.decoder.norm", [d_model], o.layer_norm_eps)?
+    Transformer { encoder: move e, encoder_norm: move en, decoder: move d, decoder_norm: move dn }
+}
+pub fn Transformer.encode(l: Transformer, mut g: Graph, src: Tensor, how: Looking = Looking {}) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let x = src
+    for e in l.encoder { x = e.forward(mut g, x, how)? }
+    l.encoder_norm.forward(mut g, x)?
+}
+pub fn Transformer.decode(l: Transformer, mut g: Graph, tgt: Tensor, memory: Tensor, how: Looking = Looking {}, memory_how: Looking = Looking {}) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let x = tgt
+    for d in l.decoder { x = d.forward(mut g, x, memory, how, memory_how)? }
+    l.decoder_norm.forward(mut g, x)?
+}
+pub fn Transformer.forward(l: Transformer, mut g: Graph, src: Tensor, tgt: Tensor, src_how: Looking = Looking {}, tgt_how: Looking = Looking {}, memory_how: Looking = Looking {}) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let m = l.encode(mut g, src, src_how)?
+    l.decode(mut g, tgt, m, tgt_how, memory_how)?
+}

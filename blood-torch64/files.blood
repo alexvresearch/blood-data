@@ -1,0 +1,119 @@
+// Made by scripts/double.py from blood-torch/files.blood; change that file instead.
+/// Saving and loading parameters as safetensors files, which PyTorch reads with
+/// `safetensors.torch.load_file`.
+namespace torch64
+
+priv const TYPE_NAME: str = "F64"
+/// All parameters and buffers as the bytes of a safetensors file.
+pub fn Graph.state_dict(g: Graph) -> Vec<u8> {
+    let head = "{"
+    let offset: u64 = 0
+    for i in 0..g.names.len() {
+        let size = g.nodes[i].data.len() * width()
+        let end = offset + size
+        let dims = ""
+        for k in 0..g.nodes[i].dims.len() { dims = if k == 0 { "${g.nodes[i].dims[k]}" } else { "$dims,${g.nodes[i].dims[k]}" } }
+        let name = quoted(g.names[i])
+        head = "$head${if i == 0 { "" } else { "," }}$name:{\"dtype\":\"$TYPE_NAME\",\"shape\":[$dims],\"data_offsets\":[$offset,$end]}"
+        offset = end
+    }
+    head = "$head}"
+    while head.len() % 8 != 0 { head = "$head " }
+    let out: Vec<u8> = Vec.with_capacity<u8>(8 + head.len() + offset)
+    for k in 0u64..8 { out.push(((head.len() >> (8 * k)) & 255).to_u8()) }
+    for b in std.bytes.of_str(head) { out.push(b) }
+    for i in 0..g.names.len() { for x in g.nodes[i].data { let bits = x.to_bits(); for k in 0..width() { out.push(((bits >> (8 * k).to_u32()) & 255).to_u8()) } } }
+    move out
+}
+priv fn width() -> u64 { 8 }
+priv fn quoted(s: str) -> str {
+    let out = "\""
+    let hex = "0123456789abcdef"
+    for b in std.bytes.of_str(s) { if b < 32 { out = "$out\\u00${hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1]}${hex[(b & 15).to_u64()..(b & 15).to_u64() + 1]}" } }
+    if out.len() > 1 { return "$out\"" }
+    let t = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$t\""
+}
+/// Fills parameters from a safetensors file. With `strict` the names must be the same on both sides;
+/// otherwise only common names are read. Nothing changes if it fails. Gives the number of tensors read.
+pub fn Graph.load_state_dict(mut g: Graph, file: [u8], strict: bool = true) -> u64 fails { Error } {
+    let bad = Error.BadFile { reason: "not a safetensors file" }
+    if file.len() < 8 { fail move bad }
+    let size: u64 = 0
+    for k in 0u64..8 { if k >= 4 && file[k] != 0 { fail move bad }; if k < 4 { size = size | (file[k].to_u64() << (8 * k)) } }
+    if size > file.len() - 8 { fail move bad }
+    let text = std.text.from_utf8(file[8..8 + size].to_vec()) ?? ""
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => fail Error.BadFile { reason: "the header is not JSON" } }
+    let body = file[8 + size..file.len()]
+    let found: Vec<(u64, Vec<f64>)> = []
+    let root = doc.root()
+    if !root.is_object() { fail Error.BadFile { reason: "the header is not an object" } }
+    let it = root.fields()
+    while it.next(root) is .Some(e) {
+        let name = e.key_str()
+        if name == "__metadata__" { continue }
+        let id = NONE
+        for i in 0..g.names.len() { if g.names[i] == name { id = i } }
+        if id == NONE { if strict { fail Error.BadFile { reason: "no parameter named $name" } }; continue }
+        let (kind, dims, span) = entry(e.value)?
+        if dims != g.nodes[id].dims { fail Error.Shape { left: g.nodes[id].dims.clone(), right: move dims } }
+        if span.0 > span.1 || span.1 > body.len() { fail move bad }
+        let data = decoded(kind, body[span.0..span.1])?
+        if data.len() != g.nodes[id].data.len() { fail move bad }
+        found.push((id, move data))
+    }
+    if strict && found.len() != g.names.len() { fail Error.BadFile { reason: "parameters are missing" } }
+    g.clear()
+    for f in found { for k in 0..f.1.len() { g.nodes[f.0].data[k] = f.1[k] } }
+    found.len()
+}
+
+/// Type, shape and place of one tensor.
+priv fn entry(v: std.json.DocNode) -> (str, Vec<u64>, (u64, u64)) fails { Error } {
+    if !v.is_object() { fail Error.BadFile { reason: "a tensor is not described by an object" } }
+    let kind = ""
+    let dims: Vec<u64> = []
+    let span: Vec<u64> = []
+    let it = v.fields()
+    while it.next(v) is .Some(e) {
+        let name = e.key_str()
+        if name == "dtype" { kind = (e.value.to_value().as_str() ?? "").clone() }
+        if name == "shape" { dims = whole(e.value)? }
+        if name == "data_offsets" { span = whole(e.value)? }
+    }
+    if span.len() != 2 { fail Error.BadFile { reason: "data_offsets needs two numbers" } }
+    (move kind, move dims, (span[0], span[1]))
+}
+priv fn whole(v: std.json.DocNode) -> Vec<u64> fails { Error } {
+    if !v.is_array() { fail Error.BadFile { reason: "expected a list" } }
+    let out: Vec<u64> = []
+    let it = v.elems()
+    while it.next(v) is .Some(x) {
+        let n = x.to_value().as_i64() ?? -1
+        if n < 0 { fail Error.BadFile { reason: "expected whole numbers" } }
+        out.push(n.to_u64())
+    }
+    move out
+}
+/// Numbers of the types models are saved in: F64, F32, F16 and BF16.
+priv fn decoded(kind: str, b: [u8]) -> Vec<f64> fails { Error } {
+    let w: u64 = if kind == "F64" { 8 } else if kind == "F32" { 4 } else if kind == "F16" || kind == "BF16" { 2 } else { fail Error.BadFile { reason: "unsupported type $kind" } }
+    if b.len() % w != 0 { fail Error.BadFile { reason: "a tensor is cut short" } }
+    let out: Vec<f64> = Vec.with_capacity<f64>(b.len() / w)
+    for i in 0..b.len() / w {
+        let bits: u64 = 0
+        for k in 0..w { bits = bits | (b[i * w + k].to_u64() << (8 * k)) }
+        out.push(real(if w == 8 { std.f64.from_bits(bits) } else if w == 4 { single(bits.to_u32()) } else if kind == "BF16" { single(bits.to_u32() << 16) } else { half(bits) }))
+    }
+    move out
+}
+// f32 stays
+priv fn single(bits: u32) -> f64 { std.f32.from_bits(bits).to_f64() }
+// f32 ends
+priv fn half(bits: u64) -> f64 {
+    let sign = if bits >> 15 == 1 { -1.0 } else { 1.0 }
+    let e = (bits >> 10) & 31
+    let m = (bits & 1023).to_f64()
+    if e == 31 { return if m == 0.0 { sign * std.f64.INFINITY } else { std.f64.NAN } }
+    if e == 0 { sign * m * (2.0f64).pow(-24.0) } else { sign * (1.0 + m / 1024.0) * (2.0f64).pow(e.to_f64() - 15.0) }
+}

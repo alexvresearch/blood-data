@@ -17,7 +17,6 @@ sizes no case is skipped. Beyond them, correctness is expected but not guarantee
 | Group-by aggregates | up to 4 rows, two keys, NaN values | all |
 | CSV writing and reading back | one or two cells of up to 3 awkward characters | all |
 | Decision trees: training fit, first cut, depth limit | every 3-class labelling of a 3x2 grid | 729 |
-| Gradients of add, subtract and multiply | pairs of shapes up to 3x3 | all |
 
 ## Compared with NumPy
 
@@ -31,9 +30,6 @@ Eigenvectors, SVD and QR are also checked by multiplying the parts back together
 70x30 have been tried; larger ones have not.
 
 ## Everything else
-
-Checked by examples or random data instead: optimizers, and the gradients of every other
-operation (against finite differences).
 
 Decimal results are rounded, so models are checked to a tolerance, not exactly. Blood is
 pre-alpha and its ownership checker has known gaps, so all of this also rests on the compiler.
@@ -86,3 +82,27 @@ exactly for the same seed, and for networks by comparing slopes with finite diff
 
 LDA and QDA divide by the number of rows, as scikit-learn 1.10 does; earlier versions did not.
 `AgglomerativeClustering` numbers its clusters by first row, which can differ.
+
+## `torch` against PyTorch
+
+`conformance/torch_reference.py` records answers from PyTorch 2.16.0 on the CPU, and `conform` replays them
+through `torch` and `torch64`: all 4,875 cases match in both. For most operations a case covers the result and
+the gradient of every input. Expected numbers are always PyTorch's in 64 bits; each line holds one
+tolerance for 64 bits, mostly 1e-9, and a looser one for 32 bits, mostly 2e-4 and up to 5e-2 for
+matrix inverses. Fourteen more recordings from other random seeds, 68,000 cases, also matched in both, apart from one
+histogram whose only value lay exactly between two bins and was rounded the other way in 32 bits.
+
+Where the comparison is less than exact:
+
+- `ctc_loss` is compared from the scores before `log_softmax`. PyTorch's own gradient by the log
+  probabilities already assumes that a `log_softmax` came before.
+- `Muon` is compared with PyTorch's code run in 64 bits. PyTorch rounds to 16 bits inside it.
+- PyTorch keeps some constants of `celu` and `hardsigmoid` in 32 bits; the tolerance there is 1e-7.
+- `pinverse` and `lstsq` are for matrices of full rank. PyTorch also handles others.
+- Dropout, starting values and other random draws cannot match PyTorch's. They are tested by their mean,
+  spread and shares.
+- safetensors files are tested by writing and reading them here, by hand-made files of the 16 and 64-bit types, and by cutting and
+  damaging files. Files from the original library have not been tried.
+
+To see whether the tests notice mistakes, 41 were planted in `torch` one at a time. The first round
+missed ten; two of those change no result, and tests were added for the other eight, which are now caught.

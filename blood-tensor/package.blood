@@ -1,6 +1,0 @@
-/// `tensor`: reverse-mode automatic differentiation over `arr.Array<f64>`, with SGD and Adam.
-Package {
-    name: "tensor"
-    version: "0.1.0"
-    deps: [Dep { name: "arr" }, Dep { name: "blas", source: .Blood }]
-}

@@ -1,0 +1,100 @@
+namespace bench
+
+/// The same cases, in the same order, as `torch_bench.py`.
+const TENSOR_CASES: [str; 16] = [
+    "add, 1000x1000 + 1000", "exp, 1M", "gelu, 1M", "softmax, 1000x1000", "sum over rows, 1000x1000", "permute, 100x100x100", "sort, 1M",
+    "matmul, 512x512", "conv2d 3x3, 16x32x32x32", "max_pool2d, 32x32x64x64", "layer_norm, 1000x1000", "cross_entropy, 10000x100",
+    "MLP step, 784-256-10, batch 128, Adam", "CNN step, 2 conv layers, batch 32", "LSTM step, 32 steps, hidden 64", "Transformer layer step, 16x64x128",
+]
+struct Setup { g: torch.Graph, a: torch.Tensor, b: torch.Tensor }
+
+fn smooth_values(n: u64) -> Vec<f32> { [((i * 7919) % 10007).to_f64().to_f32() / 5003.5 - 1.0 for i in 0..n] }
+fn tensor_step(which: u64, mut g: torch.Graph, mut o: torch.Optimizer, l: Nets) -> f64 needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let grid = 1000000u64
+    match which {
+        0 => { let a = g.named("grid")?; let b = g.named("row")?; let r = g.add(a, b)?; g.values(r)?[5].to_f64() }
+        1 => { let a = g.named("grid")?; let r = g.exp(a)?; g.values(r)?[5].to_f64() }
+        2 => { let a = g.named("grid")?; let r = g.gelu(a)?; g.values(r)?[5].to_f64() }
+        3 => { let a = g.named("grid")?; let r = g.softmax(a, 1)?; g.values(r)?[5].to_f64() }
+        4 => { let a = g.named("grid")?; let r = g.sum(a, [1])?; g.values(r)?[5].to_f64() }
+        5 => { let a = g.named("cube")?; let r = g.permute(a, [2, 0, 1])?; g.values(r)?[5].to_f64() }
+        6 => { let a = g.named("flat")?; let (r, _) = g.sort(a)?; g.values(r)?[grid / 2].to_f64() }
+        7 => { let a = g.named("square")?; let r = g.matmul(a, a)?; g.values(r)?[5].to_f64() }
+        8 => { let a = g.named("image")?; let w = g.named("kernel")?; let r = g.conv(a, w, .None, torch.Conv { padding: [1] })?; g.values(r)?[5].to_f64() }
+        9 => { let a = g.named("large")?; let r = g.max_pool(a, [2])?; g.values(r)?[5].to_f64() }
+        10 => { let a = g.named("grid")?; let r = g.layer_norm(a)?; g.values(r)?[5].to_f64() }
+        11 => { let a = g.named("grid")?; let b = g.reshape(a, [10000, 100])?; let y = [i % 100 for i in 0u64..10000]; let r = g.cross_entropy(b, y)?; g.item(r)? }
+        12 => {
+            g.zero_grad()
+            let x = g.tensor(smooth_values(128 * 784), [128, 784])?
+            let h = l.a.forward(mut g, x)?
+            let r = g.relu(h)?
+            let y = l.b.forward(mut g, r)?
+            let labels: Vec<u64> = [i % 10 for i in 0u64..128]
+            let e = g.cross_entropy(y, labels)?
+            g.backward(e)?
+            o.step(mut g)?
+            g.item(e)?
+        }
+        13 => {
+            g.zero_grad()
+            let x = g.tensor(smooth_values(32 * 784), [32, 1, 28, 28])?
+            let h = l.c.forward(mut g, x)?
+            let r = g.relu(h)?
+            let p = g.max_pool(r, [2])?
+            let h2 = l.d.forward(mut g, p)?
+            let r2 = g.relu(h2)?
+            let p2 = g.max_pool(r2, [2])?
+            let f = g.flatten(p2, 1)?
+            let y = l.e.forward(mut g, f)?
+            let labels: Vec<u64> = [i % 10 for i in 0u64..32]
+            let e = g.cross_entropy(y, labels)?
+            g.backward(e)?
+            o.step(mut g)?
+            g.item(e)?
+        }
+        14 => {
+            g.zero_grad()
+            let x = g.tensor(smooth_values(32 * 32 * 32), [32, 32, 32])?
+            let (y, _) = l.f.forward(mut g, x)?
+            let q = g.square(y)?
+            let e = g.mean(q)?
+            g.backward(e)?
+            g.item(e)?
+        }
+        _ => {
+            g.zero_grad()
+            let x = g.tensor(smooth_values(16 * 64 * 128), [16, 64, 128])?
+            let y = l.h.forward(mut g, x)?
+            let q = g.square(y)?
+            let e = g.mean(q)?
+            g.backward(e)?
+            g.item(e)?
+        }
+    }
+}
+struct Nets { a: torch.Linear, b: torch.Linear, c: torch.ConvLayer, d: torch.ConvLayer, e: torch.Linear, f: torch.Recurrent, h: torch.TransformerEncoderLayer }
+
+fn time_tensors(args: [str]) needs { std.sys.Stdio, blas.Blas } fails { torch.Error, blas.Error, std.sys.IoError } {
+    let g = torch.Graph.new()
+    let l = Nets {
+        a: torch.Linear.new(mut g, "a", 784, 256)?, b: torch.Linear.new(mut g, "b", 256, 10)?, c: torch.ConvLayer.new(mut g, "c", 1, 16, [3, 3], torch.Conv { padding: [1] })?, d: torch.ConvLayer.new(mut g, "d", 16, 32, [3, 3], torch.Conv { padding: [1] })?,
+        e: torch.Linear.new(mut g, "e", 32 * 49, 10)?, f: torch.Recurrent.new(mut g, "f", .Lstm, 32, 64)?, h: torch.TransformerEncoderLayer.new(mut g, "h", 128, 8, torch.TransformerOptions { dim_feedforward: 512, dropout: 0.0, batch_first: true })?,
+    }
+    let o = torch.Optimizer.new(g.parameters(), .Adam {}, .Some(0.0001))?
+    let shapes: Vec<(str, Vec<u64>)> = [("grid", [1000, 1000]), ("row", [1000]), ("cube", [100, 100, 100]), ("flat", [1000000]), ("square", [512, 512]), ("image", [16, 32, 32, 32]), ("kernel", [32, 32, 3, 3]), ("large", [32, 32, 64, 64])]
+    for s in shapes { let n: u64 = 1; for d in s.1 { n = n * d }; let _ = g.parameter(s.0, smooth_values(n), s.1, true)? }
+    for which in 0..TENSOR_CASES.len() {
+        if !args.is_empty() && !args.to_vec().contains("$which") { continue }
+        let times: Vec<u64> = []
+        let r: f64 = 0.0
+        for _ in 0u64..15 {
+            if which < 12 { g.clear() }
+            let start = std.perf.now_ns()
+            r = tensor_step(which, mut g, mut o, l)?.black_box()
+            times.push(std.perf.now_ns() - start)
+        }
+        times.sort()
+        std.sys.Stdio.write_out("${TENSOR_CASES[which]}\t${times[7].to_f64() / 1000000.0}\t$r\n")?
+    }
+}

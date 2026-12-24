@@ -1,0 +1,367 @@
+// Made by scripts/double.py from conformance/tensors.blood; change that file instead.
+namespace conform
+
+/// Tolerances are looser in single precision.
+const LOOSE_one_f64: f64 = 0.0
+
+struct Ask_one_f64 { p: Vec<str>, ts: Vec<torch64.Tensor> }
+fn text_one_f64(q: Ask_one_f64, i: u64) -> str { if i < q.p.len() { q.p[i].clone() } else { "" } }
+fn num_one_f64(q: Ask_one_f64, i: u64) -> f64 fails { std.Malformed } { real(q.p[i])? }
+fn yes_one_f64(q: Ask_one_f64, i: u64) -> bool { text_one_f64(q, i) == "1.0" }
+fn int_one_f64(q: Ask_one_f64, i: u64) -> i64 fails { std.Malformed } { real(q.p[i])?.to_i64() }
+fn ints_one_f64(q: Ask_one_f64, i: u64) -> Vec<i64> fails { std.Malformed, std.Overflow } { if q.p[i].is_empty() { [] } else { [whole_number(x)? for x in std.text.split(q.p[i], ",")] } }
+fn nats_one_f64(q: Ask_one_f64, i: u64) -> Vec<u64> fails { std.Malformed, std.Overflow } { [x.to_u64() for x in ints_one_f64(q, i)?] }
+fn mask_one_f64(q: Ask_one_f64, i: u64) -> Vec<bool> fails { std.Malformed, std.Overflow } { [x == 1 for x in ints_one_f64(q, i)?] }
+fn maybe_one_f64(q: Ask_one_f64, i: u64) -> Option<u64> fails { std.Malformed } { if q.p[i] == "none" { .None } else { .Some(real(q.p[i])?.to_u64()) } }
+fn red_one_f64(q: Ask_one_f64, i: u64) -> torch64.Reduction { match text_one_f64(q, i) { "none" => .None, "sum" => .Sum, _ => .Mean } }
+fn how_one_f64(q: Ask_one_f64, i: u64) -> torch64.Conv fails { std.Malformed, std.Overflow } { torch64.Conv { stride: nats_one_f64(q, i)?, padding: nats_one_f64(q, i + 1)?, dilation: nats_one_f64(q, i + 2)?, groups: if i + 3 < q.p.len() { num_one_f64(q, i + 3)?.to_u64() } else { 1 } } }
+fn act_one_f64(s: str) -> torch64.Activation { if s == "gelu" { .Gelu } else { .Relu } }
+fn count_one_f64(mut g: torch64.Graph, v: [u64]) -> torch64.Tensor fails { torch64.Error } { let x: Vec<f64> = [a.to_f64() for a in v]; g.tensor(x, [v.len()])? }
+fn mode_one_f64(s: str) -> torch64.Interpolation { match s { "nearest" => .Nearest, "nearest-exact" => .NearestExact, "linear" => .Linear, "cubic" => .Cubic, _ => .Area } }
+
+fn element_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<torch64.Tensor> fails { torch64.Error, std.Malformed, std.Overflow } {
+    let x = q.ts[0]
+    .Some(match op {
+        "neg" => g.neg(x)?, "abs" => g.abs(x)?, "exp" => g.exp(x)?, "exp2" => g.exp2(x)?, "expm1" => g.expm1(x)?, "square" => g.square(x)?, "sin" => g.sin(x)?, "cos" => g.cos(x)?, "tan" => g.tan(x)?, "atan" => g.atan(x)?, "sinh" => g.sinh(x)?, "cosh" => g.cosh(x)?, "tanh" => g.tanh(x)?, "asinh" => g.asinh(x)?, "sinc" => g.sinc(x)?, "sigmoid" => g.sigmoid(x)?, "logsigmoid" => g.logsigmoid(x)?, "relu" => g.relu(x)?, "relu6" => g.relu6(x)?, "selu" => g.selu(x)?, "gelu" => g.gelu(x)?, "silu" => g.silu(x)?, "mish" => g.mish(x)?, "softsign" => g.softsign(x)?, "tanhshrink" => g.tanhshrink(x)?, "hardsigmoid" => g.hardsigmoid(x)?, "hardswish" => g.hardswish(x)?, "erf" => g.erf(x)?, "erfc" => g.erfc(x)?, "floor" => g.floor(x)?, "ceil" => g.ceil(x)?, "round" => g.round(x)?, "trunc" => g.trunc(x)?, "sign" => g.sign(x)?, "frac" => g.frac(x)?, "log" => g.log(x)?, "log2" => g.log2(x)?, "log10" => g.log10(x)?, "log1p" => g.log1p(x)?, "sqrt" => g.sqrt(x)?, "rsqrt" => g.rsqrt(x)?, "reciprocal" => g.reciprocal(x)?, "asin" => g.asin(x)?, "acos" => g.acos(x)?, "atanh" => g.atanh(x)?, "logit" => g.logit(x)?, "acosh" => g.acosh(x)?, "gelu_tanh" => g.gelu_tanh(x)?,
+        "leaky_relu" => g.leaky_relu(x, num_one_f64(q, 0)?)?, "elu" => g.elu(x, num_one_f64(q, 0)?)?, "celu" => g.celu(x, num_one_f64(q, 0)?)?,
+        "softshrink" => g.softshrink(x, num_one_f64(q, 0)?)?, "hardshrink" => g.hardshrink(x, num_one_f64(q, 0)?)?,
+        "clamp" => g.clamp(x, .Some(num_one_f64(q, 0)?), .Some(num_one_f64(q, 1)?))?, "hardtanh" => g.hardtanh(x, num_one_f64(q, 0)?, num_one_f64(q, 1)?)?,
+        "softplus" => g.softplus(x, num_one_f64(q, 0)?, num_one_f64(q, 1)?)?, "threshold" => g.threshold(x, num_one_f64(q, 0)?, num_one_f64(q, 1)?)?,
+        "pow" => g.pow(x, num_one_f64(q, 0)?)?, "add_scalar" => g.add_scalar(x, num_one_f64(q, 0)?)?, "div_scalar" => g.div_scalar(x, num_one_f64(q, 0)?)?,
+        "lerp" => g.lerp(x, q.ts[1], num_one_f64(q, 0)?)?, "glu" => g.glu(x, int_one_f64(q, 0)?)?, "prelu" => g.prelu(x, q.ts[1])?,
+        "add" => g.add(x, q.ts[1])?, "sub" => g.sub(x, q.ts[1])?, "mul" => g.mul(x, q.ts[1])?, "div" => g.div(x, q.ts[1])?, "maximum" => g.maximum(x, q.ts[1])?, "minimum" => g.minimum(x, q.ts[1])?,
+        "pow_tensor" => g.pow_tensor(x, q.ts[1])?, "atan2" => g.atan2(x, q.ts[1])?, "remainder" => g.remainder(x, q.ts[1])?, "hypot" => g.hypot(x, q.ts[1])?,
+        "where" => g.where_(mask_one_f64(q, 0)?, x, q.ts[1])?, "masked_fill" => g.masked_fill(x, mask_one_f64(q, 0)?, num_one_f64(q, 1)?)?, "masked_select" => g.masked_select(x, mask_one_f64(q, 0)?)?,
+        _ => return .None,
+    })
+}
+fn shaped_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<Vec<torch64.Tensor>> fails { torch64.Error, std.Malformed, std.Overflow } {
+    let x = q.ts[0]
+    .Some([match op {
+        "permute" => g.permute(x, ints_one_f64(q, 0)?)?, "transpose" => g.transpose(x, int_one_f64(q, 0)?, int_one_f64(q, 1)?)?, "movedim" => g.movedim(x, int_one_f64(q, 0)?, int_one_f64(q, 1)?)?,
+        "flatten" => g.flatten(x, int_one_f64(q, 0)?, int_one_f64(q, 1)?)?, "reshape" => g.reshape(x, ints_one_f64(q, 0)?)?, "squeeze" => g.squeeze(x)?, "squeeze_dim" => g.squeeze_dim(x, int_one_f64(q, 0)?)?,
+        "unsqueeze" => g.unsqueeze(x, int_one_f64(q, 0)?)?, "expand" => g.expand(x, nats_one_f64(q, 0)?)?, "repeat" => g.repeat(x, nats_one_f64(q, 0)?)?, "repeat_interleave" => g.repeat_interleave(x, num_one_f64(q, 0)?.to_u64(), int_one_f64(q, 1)?)?,
+        "slice" => g.slice(x, int_one_f64(q, 0)?, int_one_f64(q, 1)?, int_one_f64(q, 2)?, num_one_f64(q, 3)?.to_u64())?, "select" => g.select(x, int_one_f64(q, 0)?, int_one_f64(q, 1)?)?,
+        "narrow" => g.narrow(x, int_one_f64(q, 0)?, num_one_f64(q, 1)?.to_u64(), num_one_f64(q, 2)?.to_u64())?,
+        "split" => return .Some(g.split(x, num_one_f64(q, 0)?.to_u64(), int_one_f64(q, 1)?)?), "chunk" => return .Some(g.chunk(x, num_one_f64(q, 0)?.to_u64(), int_one_f64(q, 1)?)?),
+        "cat" => g.cat(q.ts, int_one_f64(q, 0)?)?, "stack" => g.stack(q.ts, int_one_f64(q, 0)?)?, "index_select" => g.index_select(x, int_one_f64(q, 0)?, nats_one_f64(q, 1)?)?,
+        "gather" => g.gather(x, int_one_f64(q, 0)?, nats_one_f64(q, 1)?, nats_one_f64(q, 2)?)?, "scatter_add" => g.scatter_add(x, int_one_f64(q, 0)?, nats_one_f64(q, 1)?, q.ts[1])?,
+        "scatter" => g.scatter(x, int_one_f64(q, 0)?, nats_one_f64(q, 1)?, q.ts[1])?, "index_add" => g.index_add(x, int_one_f64(q, 0)?, nats_one_f64(q, 1)?, q.ts[1])?,
+        "flip" => g.flip(x, ints_one_f64(q, 0)?)?, "roll" => g.roll(x, int_one_f64(q, 0)?, int_one_f64(q, 1)?)?, "unfold_dim" => g.unfold_dim(x, int_one_f64(q, 0)?, num_one_f64(q, 1)?.to_u64(), num_one_f64(q, 2)?.to_u64())?,
+        "diagonal" => g.diagonal(x, int_one_f64(q, 0)?, int_one_f64(q, 1)?, int_one_f64(q, 2)?)?, "tril" => g.tril(x, int_one_f64(q, 0)?)?, "triu" => g.triu(x, int_one_f64(q, 0)?)?, "diag" => g.diag(x, int_one_f64(q, 0)?)?,
+        "pad" => {
+            let v = ints_one_f64(q, 0)?
+            let w: Vec<(i64, i64)> = [(v[2 * i], v[2 * i + 1]) for i in 0..v.len() / 2]
+            g.pad(x, w, match text_one_f64(q, 1) { "reflect" => .Reflect, "replicate" => .Replicate, "circular" => .Circular, _ => .Constant }, num_one_f64(q, 2)?)?
+        }
+        "pixel_shuffle" => g.pixel_shuffle(x, num_one_f64(q, 0)?.to_u64())?, "pixel_unshuffle" => g.pixel_unshuffle(x, num_one_f64(q, 0)?.to_u64())?, "channel_shuffle" => g.channel_shuffle(x, num_one_f64(q, 0)?.to_u64())?,
+        "sum" => g.sum(x, ints_one_f64(q, 0)?, yes_one_f64(q, 1))?, "mean" => g.mean(x, ints_one_f64(q, 0)?, yes_one_f64(q, 1))?, "amax" => g.amax(x, ints_one_f64(q, 0)?, yes_one_f64(q, 1))?, "amin" => g.amin(x, ints_one_f64(q, 0)?, yes_one_f64(q, 1))?,
+        "logsumexp" => g.logsumexp(x, ints_one_f64(q, 0)?, yes_one_f64(q, 1))?, "prod" => g.prod(x, ints_one_f64(q, 0)?, yes_one_f64(q, 1))?,
+        "var" => g.var(x, ints_one_f64(q, 0)?, num_one_f64(q, 1)?, yes_one_f64(q, 2))?, "std" => g.std(x, ints_one_f64(q, 0)?, num_one_f64(q, 1)?, yes_one_f64(q, 2))?,
+        "max" | "min" => { let (v, i) = if op == "max" { g.max(x, int_one_f64(q, 0)?, yes_one_f64(q, 1))? } else { g.min(x, int_one_f64(q, 0)?, yes_one_f64(q, 1))? }; return .Some([v, count_one_f64(mut g, i)?]) }
+        "sort" => { let (v, i) = g.sort(x, int_one_f64(q, 0)?, yes_one_f64(q, 1))?; return .Some([v, count_one_f64(mut g, i)?]) }
+        "topk" => { let (v, i) = g.topk(x, num_one_f64(q, 0)?.to_u64(), int_one_f64(q, 1)?, yes_one_f64(q, 2))?; return .Some([v, count_one_f64(mut g, i)?]) }
+        "median" => g.median(x, int_one_f64(q, 0)?, yes_one_f64(q, 1))?, "cumsum" => g.cumsum(x, int_one_f64(q, 0)?)?, "cumprod" => g.cumprod(x, int_one_f64(q, 0)?)?,
+        "norm" => g.norm(x, num_one_f64(q, 0)?, ints_one_f64(q, 1)?, yes_one_f64(q, 2))?, "normalize" => g.normalize(x, num_one_f64(q, 0)?, int_one_f64(q, 1)?, num_one_f64(q, 2)?)?,
+        "softmax" => g.softmax(x, int_one_f64(q, 0)?)?, "log_softmax" => g.log_softmax(x, int_one_f64(q, 0)?)?, "softmin" => g.softmin(x, int_one_f64(q, 0)?)?,
+        "outer" => g.outer(x, q.ts[1])?, "dot" => g.dot(x, q.ts[1])?, "cdist" => g.cdist(x, q.ts[1])?, "pdist" => g.pdist(x)?,
+        "cosine_similarity" => g.cosine_similarity(x, q.ts[1], int_one_f64(q, 0)?)?, "pairwise_distance" => g.pairwise_distance(x, q.ts[1], num_one_f64(q, 0)?, 1e-6, yes_one_f64(q, 1))?,
+        "max_pool" => g.max_pool(x, nats_one_f64(q, 0)?, nats_one_f64(q, 1)?, nats_one_f64(q, 2)?, nats_one_f64(q, 3)?, yes_one_f64(q, 4))?,
+        "max_pool_indices" => { let (v, _) = g.max_pool_indices(x, nats_one_f64(q, 0)?, nats_one_f64(q, 1)?, nats_one_f64(q, 2)?, nats_one_f64(q, 3)?, yes_one_f64(q, 4))?; let (_, i) = g.max_pool_indices(x, nats_one_f64(q, 0)?, nats_one_f64(q, 1)?, nats_one_f64(q, 2)?, nats_one_f64(q, 3)?, yes_one_f64(q, 4))?; return .Some([v, count_one_f64(mut g, i)?]) }
+        "avg_pool" => g.avg_pool(x, nats_one_f64(q, 0)?, nats_one_f64(q, 1)?, nats_one_f64(q, 2)?, yes_one_f64(q, 3), yes_one_f64(q, 4))?, "max_unpool" => g.max_unpool(x, nats_one_f64(q, 0)?, nats_one_f64(q, 1)?)?,
+        "adaptive_avg_pool" => g.adaptive_avg_pool(x, nats_one_f64(q, 0)?)?, "adaptive_max_pool" => g.adaptive_max_pool(x, nats_one_f64(q, 0)?)?, "lp_pool" => g.lp_pool(x, num_one_f64(q, 0)?, nats_one_f64(q, 1)?, nats_one_f64(q, 2)?)?,
+        "unfold" => g.unfold(x, nats_one_f64(q, 0)?, how_one_f64(q, 1)?)?, "fold" => g.fold(x, nats_one_f64(q, 0)?, nats_one_f64(q, 1)?, how_one_f64(q, 2)?)?,
+        "interpolate" => g.interpolate(x, nats_one_f64(q, 0)?, mode_one_f64(text_one_f64(q, 1)), yes_one_f64(q, 2))?,
+        "batch_norm" => {
+            let on = yes_one_f64(q, 0)
+            let m = g.detach(q.ts[3])?
+            let v = g.detach(q.ts[4])?
+            if !on { return .Some([g.batch_norm(x, .Some((q.ts[3], q.ts[4])), .Some(q.ts[1]), .Some(q.ts[2]), false, num_one_f64(q, 1)?, num_one_f64(q, 2)?)?, m, v]) }
+            let y = g.batch_norm(x, .Some((m, v)), .Some(q.ts[1]), .Some(q.ts[2]), true, num_one_f64(q, 1)?, num_one_f64(q, 2)?)?
+            return .Some([y, m, v])
+        }
+        "instance_norm" => g.instance_norm(x, .Some(q.ts[1]), .Some(q.ts[2]))?, "layer_norm" => g.layer_norm(x, num_one_f64(q, 0)?.to_u64(), .Some(q.ts[1]), .Some(q.ts[2]))?, "rms_norm" => g.rms_norm(x, num_one_f64(q, 0)?.to_u64(), .Some(q.ts[1]), num_one_f64(q, 1)?)?,
+        "group_norm" => g.group_norm(x, num_one_f64(q, 0)?.to_u64(), .Some(q.ts[1]), .Some(q.ts[2]))?, "local_response_norm" => g.local_response_norm(x, num_one_f64(q, 0)?.to_u64(), num_one_f64(q, 1)?, num_one_f64(q, 2)?, num_one_f64(q, 3)?)?,
+        "embedding" => g.embedding(nats_one_f64(q, 0)?, nats_one_f64(q, 1)?, x, maybe_one_f64(q, 2)?)?, "embedding_bag" => g.embedding_bag(nats_one_f64(q, 0)?, nats_one_f64(q, 1)?, x, match text_one_f64(q, 2) { "sum" => .Sum, "max" => .Max, _ => .Mean })?,
+        _ => return .None,
+    }])
+}
+fn more_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<Vec<torch64.Tensor>> needs { blas.Blas } fails { torch64.Error, blas.Error, std.Malformed, std.Overflow } {
+    let x = q.ts[0]
+    .Some([match op {
+        "fmax" => g.fmax(x, q.ts[1])?, "fmin" => g.fmin(x, q.ts[1])?, "fmod" => g.fmod(x, q.ts[1])?, "copysign" => g.copysign(x, q.ts[1])?, "logaddexp" => g.logaddexp(x, q.ts[1])?, "xlogy" => g.xlogy(x, q.ts[1])?,
+        "addcmul" => g.addcmul(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?)?, "addcdiv" => g.addcdiv(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?)?, "deg2rad" => g.deg2rad(x)?, "rad2deg" => g.rad2deg(x)?,
+        "lgamma" => g.lgamma(x)?, "digamma" => g.digamma(x)?, "erfinv" => g.erfinv(x)?, "kthvalue" => g.kthvalue(x, num_one_f64(q, 0)?.to_u64(), int_one_f64(q, 1)?)?, "quantile" => g.quantile(x, num_one_f64(q, 0)?, int_one_f64(q, 1)?, yes_one_f64(q, 2))?,
+        "cummax" | "cummin" => { let (v, i) = if op == "cummax" { g.cummax(x, int_one_f64(q, 0)?)? } else { g.cummin(x, int_one_f64(q, 0)?)? }; let d = g.shape(v)?.to_vec(); let f: Vec<f64> = [a.to_f64() for a in i]; return .Some([v, g.tensor(f, d)?]) }
+        "logcumsumexp" => g.logcumsumexp(x, int_one_f64(q, 0)?)?, "renorm" => g.renorm(x, num_one_f64(q, 0)?, int_one_f64(q, 1)?, num_one_f64(q, 2)?)?, "diff" => g.diff(x, num_one_f64(q, 0)?.to_u64(), int_one_f64(q, 1)?)?,
+        "cov" => g.cov(x, num_one_f64(q, 0)?)?, "corrcoef" => g.corrcoef(x)?, "unbind" => return .Some(g.unbind(x, int_one_f64(q, 0)?)?), "tensor_split" => return .Some(g.tensor_split(x, num_one_f64(q, 0)?.to_u64(), int_one_f64(q, 1)?)?),
+        "split_with_sizes" => return .Some(g.split_with_sizes(x, nats_one_f64(q, 0)?, int_one_f64(q, 1)?)?), "tile" => g.tile(x, nats_one_f64(q, 0)?)?, "rot90" => g.rot90(x, int_one_f64(q, 0)?)?, "take" => g.take(x, nats_one_f64(q, 0)?, nats_one_f64(q, 1)?)?,
+        "diag_embed" => g.diag_embed(x, int_one_f64(q, 0)?)?, "index_copy" => g.index_copy(x, int_one_f64(q, 0)?, nats_one_f64(q, 1)?, q.ts[1])?, "index_fill" => g.index_fill(x, int_one_f64(q, 0)?, nats_one_f64(q, 1)?, num_one_f64(q, 2)?)?,
+        "select_scatter" => g.select_scatter(x, q.ts[1], int_one_f64(q, 0)?, num_one_f64(q, 1)?.to_u64())?, "slice_scatter" => g.slice_scatter(x, q.ts[1], int_one_f64(q, 0)?, num_one_f64(q, 1)?.to_u64(), num_one_f64(q, 2)?.to_u64())?,
+        "scatter_reduce" => g.scatter_reduce(x, int_one_f64(q, 0)?, nats_one_f64(q, 1)?, q.ts[1], match text_one_f64(q, 2) { "sum" => .Sum, "mean" => .Mean, "amax" => .Amax, "amin" => .Amin, _ => .Prod }, yes_one_f64(q, 3))?,
+        "bmm" => g.bmm(x, q.ts[1])?, "baddbmm" => g.baddbmm(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, num_one_f64(q, 1)?)?, "addbmm" => g.addbmm(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, num_one_f64(q, 1)?)?,
+        "addmv" => g.addmv(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, num_one_f64(q, 1)?)?, "addr" => g.addr(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, num_one_f64(q, 1)?)?, "cross" => g.cross(x, q.ts[1], int_one_f64(q, 0)?)?, "kron" => g.kron(x, q.ts[1])?,
+        "trace" => g.trace(x)?, "inverse" => g.inverse(x)?, "det" => g.det(x)?, "logdet" => g.logdet(x)?, "solve" => g.solve(x, q.ts[1])?, "cholesky" => g.cholesky(x)?, "cholesky_solve" => g.cholesky_solve(x, q.ts[1])?, "pinverse" => g.pinverse(x)?,
+        "matrix_power" => g.matrix_power(x, int_one_f64(q, 0)?)?, "matrix_exp" => g.matrix_exp(x)?, "affine_grid" => g.affine_grid(x, nats_one_f64(q, 0)?, yes_one_f64(q, 1))?,
+        "grid_sample" => g.grid_sample(x, q.ts[1], text_one_f64(q, 0) == "nearest", match text_one_f64(q, 1) { "border" => .Border, "reflection" => .Reflection, _ => .Zeros }, yes_one_f64(q, 2))?,
+        _ => return .None,
+    }])
+}
+fn flags_one_f64(v: [bool]) -> Vec<f64> { [if b { 1.0 } else { 0.0 } for b in v] }
+fn loss_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<torch64.Tensor> fails { torch64.Error, std.Malformed, std.Overflow } {
+    let x = q.ts[0]
+    let last = red_one_f64(q, std.num.max(q.p.len(), 1) - 1)
+    .Some(match op {
+        "l1_loss" => g.l1_loss(x, q.ts[1], last)?, "mse_loss" => g.mse_loss(x, q.ts[1], last)?, "huber_loss" => g.huber_loss(x, q.ts[1], num_one_f64(q, 0)?, last)?, "smooth_l1_loss" => g.smooth_l1_loss(x, q.ts[1], num_one_f64(q, 0)?, last)?,
+        "bce" => { let w: Option<torch64.Tensor> = if q.ts.len() > 2 { .Some(q.ts[2]) } else { .None }; g.binary_cross_entropy(x, q.ts[1], w, last)? }
+        "bce_logits" => g.binary_cross_entropy_with_logits(x, q.ts[1], .None, .None, last)?, "bce_logits_pos" => g.binary_cross_entropy_with_logits(x, q.ts[1], .None, .Some(q.ts[2]), last)?,
+        "nll_loss" => g.nll_loss(x, nats_one_f64(q, 0)?, .None, .None, last)?, "cross_entropy" => g.cross_entropy(x, nats_one_f64(q, 0)?, .None, maybe_one_f64(q, 1)?, num_one_f64(q, 2)?, last)?,
+        "cross_entropy_weight" => { let w = g.values(q.ts[1])?.to_vec(); g.cross_entropy(x, nats_one_f64(q, 0)?, .Some(w), maybe_one_f64(q, 1)?, num_one_f64(q, 2)?, last)? }
+        "cross_entropy_soft" => g.cross_entropy_soft(x, q.ts[1], .None, num_one_f64(q, 0)?, last)?, "kl_div" => g.kl_div(x, q.ts[1], yes_one_f64(q, 0), last)?,
+        "hinge_embedding" => g.hinge_embedding_loss(x, q.ts[1], num_one_f64(q, 0)?, last)?, "margin_ranking" => g.margin_ranking_loss(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, last)?, "cosine_embedding" => g.cosine_embedding_loss(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, last)?,
+        "soft_margin" => g.soft_margin_loss(x, q.ts[1], last)?, "multi_margin" => g.multi_margin_loss(x, nats_one_f64(q, 0)?, num_one_f64(q, 1)?.to_u64(), num_one_f64(q, 2)?, .None, last)?,
+        "multilabel_margin" => g.multilabel_margin_loss(x, ints_one_f64(q, 0)?, last)?, "multilabel_soft_margin" => g.multilabel_soft_margin_loss(x, q.ts[1], .None, last)?,
+        "triplet_margin" => g.triplet_margin_loss(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, 2.0, 1e-6, yes_one_f64(q, 1), last)?, "poisson_nll" => g.poisson_nll_loss(x, q.ts[1], yes_one_f64(q, 0), yes_one_f64(q, 1), 1e-8, last)?,
+        "gaussian_nll" => g.gaussian_nll_loss(x, q.ts[1], q.ts[2], yes_one_f64(q, 0), 1e-6, last)?,
+        "ctc_loss" => { let l = g.log_softmax(x, 2)?; g.ctc_loss(l, nats_one_f64(q, 0)?, nats_one_f64(q, 1)?, nats_one_f64(q, 2)?, num_one_f64(q, 3)?.to_u64(), yes_one_f64(q, 4), last)? }
+        _ => return .None,
+    })
+}
+/// The layers read their weights from the tensors that follow the inputs.
+fn rest_one_f64(q: Ask_one_f64, from_here: u64) -> Vec<torch64.Tensor> { q.ts[from_here..q.ts.len()].to_vec() }
+fn heads_one_f64(t: [torch64.Tensor], d: u64, h: u64, bf: bool) -> torch64.MultiheadAttention { torch64.MultiheadAttention { in_proj_weight: t[0], in_proj_bias: .Some(t[1]), out_proj: torch64.Linear { weight: t[2], bias: .Some(t[3]) }, embed_dim: d, num_heads: h, dropout: 0.0, batch_first: bf } }
+fn line_one_f64(t: [torch64.Tensor], i: u64) -> torch64.Linear { torch64.Linear { weight: t[i], bias: .Some(t[i + 1]) } }
+fn even_one_f64(t: [torch64.Tensor], i: u64) -> torch64.LayerNorm { torch64.LayerNorm { weight: .Some(t[i]), bias: .Some(t[i + 1]), dims: 1, eps: 1e-5 } }
+fn encoder_one_f64(t: [torch64.Tensor], d: u64, h: u64, act: torch64.Activation, bf: bool, nf: bool) -> torch64.TransformerEncoderLayer {
+    torch64.TransformerEncoderLayer { self_attn: heads_one_f64(t, d, h, bf), linear1: line_one_f64(t, 4), linear2: line_one_f64(t, 6), norm1: even_one_f64(t, 8), norm2: even_one_f64(t, 10), dropout: 0.0, activation: act, norm_first: nf }
+}
+fn decoder_one_f64(t: [torch64.Tensor], d: u64, h: u64, act: torch64.Activation, bf: bool, nf: bool) -> torch64.TransformerDecoderLayer {
+    torch64.TransformerDecoderLayer { self_attn: heads_one_f64(t, d, h, bf), multihead_attn: heads_one_f64(t[4..8], d, h, bf), linear1: line_one_f64(t, 8), linear2: line_one_f64(t, 10), norm1: even_one_f64(t, 12), norm2: even_one_f64(t, 14), norm3: even_one_f64(t, 16), dropout: 0.0, activation: act, norm_first: nf }
+}
+fn layer_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<Vec<torch64.Tensor>> needs { blas.Blas } fails { torch64.Error, blas.Error, std.Malformed, std.Overflow } {
+    let x = q.ts[0]
+    .Some([match op {
+        "matmul" => g.matmul(x, q.ts[1])?, "addmm" => g.addmm(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, num_one_f64(q, 1)?)?, "einsum" => g.einsum(text_one_f64(q, 0), q.ts)?,
+        "bilinear" => g.bilinear(x, q.ts[1], q.ts[2], .Some(q.ts[3]))?, "linear" => g.linear(x, q.ts[1], .Some(q.ts[2]))?,
+        "conv" => g.conv(x, q.ts[1], .Some(q.ts[2]), how_one_f64(q, 0)?)?, "conv_transpose" => g.conv_transpose(x, q.ts[1], .Some(q.ts[2]), how_one_f64(q, 0)?, nats_one_f64(q, 4)?)?,
+        "attention" => { let m: Option<torch64.Tensor> = if q.ts.len() > 3 { .Some(q.ts[3]) } else { .None }; g.scaled_dot_product_attention(x, q.ts[1], q.ts[2], m)? }
+        "causal_attention" => { let n = g.shape(x)?[1]; let m = g.causal_mask(n)?; g.scaled_dot_product_attention(x, x, x, .Some(m))? }
+        "recurrent" => {
+            let cell: torch64.Cell = match text_one_f64(q, 0) { "lstm" => .Lstm, "gru" => .Gru, "relu" => .Relu, _ => .Tanh }
+            let bias = yes_one_f64(q, 6)
+            let given = yes_one_f64(q, 7)
+            let skip: u64 = if !given { 1 } else if cell == .Lstm { 3 } else { 2 }
+            let t = rest_one_f64(q, skip)
+            let each: u64 = if bias { 4 } else { 2 }
+            let w: Vec<(torch64.Tensor, torch64.Tensor, Option<(torch64.Tensor, torch64.Tensor)>)> = []
+            for i in 0..t.len() / each { let b: Option<(torch64.Tensor, torch64.Tensor)> = if bias { .Some((t[i * each + 2], t[i * each + 3])) } else { .None }; w.push((t[i * each], t[i * each + 1], b)) }
+            let l = torch64.Recurrent { cell, hidden_size: num_one_f64(q, 2)?.to_u64(), num_layers: num_one_f64(q, 3)?.to_u64(), bidirectional: yes_one_f64(q, 4), batch_first: yes_one_f64(q, 5), dropout: 0.0, weights: move w }
+            let start: Option<torch64.State> = if given { let c: Option<torch64.Tensor> = if skip == 3 { .Some(q.ts[2]) } else { .None }; .Some(torch64.State { h: q.ts[1], c }) } else { .None }
+            let (y, s) = l.forward(mut g, x, start)?
+            return .Some(if s.c is .Some(c) { [y, s.h, c] } else { [y, s.h] })
+        }
+        "multihead" => { let l = heads_one_f64(rest_one_f64(q, 2), num_one_f64(q, 0)?.to_u64(), num_one_f64(q, 1)?.to_u64(), yes_one_f64(q, 2)); let (y, w) = l.forward(mut g, x, q.ts[1], q.ts[1], torch64.Looking { padding: mask_one_f64(q, 3)? })?; return .Some([y, w]) }
+        "multihead_mask" => { let l = heads_one_f64(rest_one_f64(q, 3), num_one_f64(q, 0)?.to_u64(), num_one_f64(q, 1)?.to_u64(), yes_one_f64(q, 2)); let (y, w) = l.forward(mut g, x, q.ts[1], q.ts[1], torch64.Looking { mask: .Some(q.ts[2]) })?; return .Some([y, w]) }
+        "encoder_layer" => { let l = encoder_one_f64(rest_one_f64(q, 1), num_one_f64(q, 0)?.to_u64(), num_one_f64(q, 1)?.to_u64(), act_one_f64(text_one_f64(q, 2)), yes_one_f64(q, 3), yes_one_f64(q, 4)); l.forward(mut g, x)? }
+        "decoder_layer" => {
+            let bf = yes_one_f64(q, 3)
+            let l = decoder_one_f64(rest_one_f64(q, 2), num_one_f64(q, 0)?.to_u64(), num_one_f64(q, 1)?.to_u64(), act_one_f64(text_one_f64(q, 2)), bf, yes_one_f64(q, 4))
+            let n = g.shape(x)?[if bf { 1 } else { 0 }]
+            let m = g.causal_mask(n)?
+            l.forward(mut g, x, q.ts[1], torch64.Looking { mask: .Some(m) })?
+        }
+        "transformer" => {
+            let t = rest_one_f64(q, 2)
+            let d = num_one_f64(q, 0)?.to_u64()
+            let h = num_one_f64(q, 1)?.to_u64()
+            let act = act_one_f64(text_one_f64(q, 2))
+            let bf = yes_one_f64(q, 3)
+            let nf = yes_one_f64(q, 4)
+            let l = torch64.Transformer {
+                encoder: [encoder_one_f64(t, d, h, act, bf, nf), encoder_one_f64(t[12..t.len()], d, h, act, bf, nf)], encoder_norm: even_one_f64(t, 24),
+                decoder: [decoder_one_f64(t[26..t.len()], d, h, act, bf, nf), decoder_one_f64(t[44..t.len()], d, h, act, bf, nf)], decoder_norm: even_one_f64(t, 62),
+            }
+            l.forward(mut g, x, q.ts[1])?
+        }
+        _ => return .None,
+    }])
+}
+fn method_one_f64(q: Ask_one_f64) -> (torch64.Method, Option<f64>, Option<f64>) fails { std.Malformed } {
+    let n: Vec<f64> = []
+    for i in 1..q.p.len() { n.push(num_one_f64(q, i)?) }
+    if n.is_empty() {
+        return (match text_one_f64(q, 0) { "defaults_adam" => .Adam {}, "defaults_adamw" => .AdamW {}, "defaults_rmsprop" => .RMSprop {}, "defaults_adagrad" => .Adagrad {}, "defaults_adadelta" => .Adadelta {}, "defaults_adamax" => .Adamax {}, _ => .NAdam {} }, .None, .None)
+    }
+    (match text_one_f64(q, 0) {
+        "sgd" => .Sgd { momentum: n[2], dampening: n[3], nesterov: n[4] == 1.0 }, "adam" => .Adam { beta1: n[2], beta2: n[3], eps: n[4], amsgrad: n[5] == 1.0 }, "adamw" => .AdamW { beta1: n[2], beta2: n[3], eps: n[4], amsgrad: n[5] == 1.0 },
+        "adamax" => .Adamax { beta1: n[2], beta2: n[3], eps: n[4] }, "nadam" => .NAdam { beta1: n[2], beta2: n[3], eps: n[4], momentum_decay: n[5] }, "radam" => .RAdam { beta1: n[2], beta2: n[3], eps: n[4] },
+        "adagrad" => .Adagrad { lr_decay: n[2], initial: n[3], eps: n[4] }, "adadelta" => .Adadelta { rho: n[2], eps: n[3] }, "rmsprop" => .RMSprop { alpha: n[2], eps: n[3], momentum: n[4], centered: n[5] == 1.0 },
+        "muon" => .Muon { momentum: n[2], nesterov: n[3] == 1.0, eps: n[4], ns_steps: n[5].to_u64() }, "asgd" => .Asgd { lambd: n[2], alpha: n[3], t0: n[4] }, "rprop" => .Rprop { eta_minus: n[2], eta_plus: n[3], step_min: n[4], step_max: n[5] }, _ => .Adafactor { eps2: n[2], clip: n[3], decay: n[4] },
+    }, .Some(n[0]), .Some(n[1]))
+}
+fn schedule_one_f64(q: Ask_one_f64) -> torch64.Schedule fails { std.Malformed, std.Overflow } {
+    match text_one_f64(q, 0) {
+        "step" => .Step { step_size: num_one_f64(q, 3)?.to_u64(), gamma: num_one_f64(q, 4)? }, "multistep" => .MultiStep { milestones: nats_one_f64(q, 3)?, gamma: num_one_f64(q, 4)? },
+        "constant" => .Constant { factor: num_one_f64(q, 3)?, total_iters: num_one_f64(q, 4)?.to_u64() }, "linear" => .Linear { start_factor: num_one_f64(q, 3)?, end_factor: num_one_f64(q, 4)?, total_iters: num_one_f64(q, 5)?.to_u64() },
+        "exponential" => .Exponential { gamma: num_one_f64(q, 3)? }, "polynomial" => .Polynomial { total_iters: num_one_f64(q, 3)?.to_u64(), power: num_one_f64(q, 4)? }, "cosine" => .CosineAnnealing { t_max: num_one_f64(q, 3)?.to_u64(), eta_min: num_one_f64(q, 4)? },
+        "restarts" => .CosineWarmRestarts { t_0: num_one_f64(q, 3)?.to_u64(), t_mult: num_one_f64(q, 4)?.to_u64(), eta_min: num_one_f64(q, 5)? },
+        "onecycle" => .OneCycle { max_lr: num_one_f64(q, 3)?, total_steps: num_one_f64(q, 4)?.to_u64(), pct_start: num_one_f64(q, 5)?, linear: yes_one_f64(q, 6), div_factor: num_one_f64(q, 7)?, final_div_factor: num_one_f64(q, 8)?, three_phase: yes_one_f64(q, 9) },
+        "cyclic" => .Cyclic { base_lr: num_one_f64(q, 3)?, max_lr: num_one_f64(q, 4)?, step_size_up: num_one_f64(q, 5)?.to_u64(), step_size_down: .Some(num_one_f64(q, 6)?.to_u64()), mode: num_one_f64(q, 7)?.to_u64(), gamma: num_one_f64(q, 8)? },
+        "sequence" => .Sequence { parts: [.Constant { factor: 0.1, total_iters: 100 }, .Exponential { gamma: 0.9 }], milestones: [5] },
+        _ => .Chained { parts: [.Constant { factor: 0.1, total_iters: 4 }, .Exponential { gamma: 0.9 }] },
+    }
+}
+fn wide_one_f64(v: [f64]) -> Vec<f64> { v.to_vec() }
+/// Cases whose answer is a plain list of numbers.
+fn numbers_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<Vec<f64>> needs { blas.Blas } fails { torch64.Error, blas.Error, std.Malformed, std.Overflow } {
+    .Some(match op {
+        "argmax" => places(g.argmax(q.ts[0], int_one_f64(q, 0)?)?), "argmin" => places(g.argmin(q.ts[0], int_one_f64(q, 0)?)?),
+        "compare" => flags_one_f64(match text_one_f64(q, 0) {
+            "eq" => g.eq(q.ts[0], q.ts[1])?, "ne" => g.ne(q.ts[0], q.ts[1])?, "lt" => g.lt(q.ts[0], q.ts[1])?, "le" => g.le(q.ts[0], q.ts[1])?, "gt" => g.gt(q.ts[0], q.ts[1])?, "ge" => g.ge(q.ts[0], q.ts[1])?,
+            _ => g.isclose(q.ts[0], q.ts[1], 0.3, 0.2)?,
+        }),
+        "floor_divide" => { let r = g.floor_divide(q.ts[0], q.ts[1])?; wide_one_f64(g.values(r)?) }
+        "holes" => {
+            let (x, y) = (q.ts[0], q.ts[1])
+            match text_one_f64(q, 0) {
+                "fmax" => { let r = g.fmax(x, y)?; wide_one_f64(g.values(r)?) }
+                "fmin" => { let r = g.fmin(x, y)?; wide_one_f64(g.values(r)?) }
+                "cummax" => { let (r, i) = g.cummax(x, 0)?; all_of([wide_one_f64(g.values(r)?), places(i)]) }
+                _ => { let (r, i) = g.cummin(x, 0)?; all_of([wide_one_f64(g.values(r)?), places(i)]) }
+            }
+        }
+        "bce_edge" => { let r = g.binary_cross_entropy(q.ts[0], q.ts[1], .None, .None)?; wide_one_f64(g.values(r)?) }
+        "grid_edge" => { let r = g.grid_sample(q.ts[0], q.ts[1], true, match text_one_f64(q, 0) { "border" => .Border, "reflection" => .Reflection, _ => .Zeros }, yes_one_f64(q, 1))?; wide_one_f64(g.values(r)?) }
+        "heaviside" => { let r = g.heaviside(q.ts[0], q.ts[1])?; wide_one_f64(g.values(r)?) }
+        "nan_to_num" => { let r = g.nan_to_num(q.ts[0], num_one_f64(q, 0)?, .Some(num_one_f64(q, 1)?), .Some(num_one_f64(q, 2)?))?; wide_one_f64(g.values(r)?) }
+        "nansum" => { let r = g.nansum(q.ts[0], ints_one_f64(q, 0)?)?; wide_one_f64(g.values(r)?) }
+        "nanmean" => { let r = g.nanmean(q.ts[0], ints_one_f64(q, 0)?)?; wide_one_f64(g.values(r)?) }
+        "nonzero" => { let out: Vec<f64> = []; for r in g.nonzero(q.ts[0])? { for x in places(r) { out.push(x) } }; move out }
+        "unique" => { let (a, b, c) = g.unique(q.ts[0])?; all_of([wide_one_f64(a), places(b), places(c)]) }
+        "histc" => places(g.histc(q.ts[0], num_one_f64(q, 0)?.to_u64(), num_one_f64(q, 1)?, num_one_f64(q, 2)?)?),
+        "slogdet" => { let (s, l) = g.slogdet(q.ts[0])?; all_of([wide_one_f64(s), wide_one_f64(g.values(l)?)]) }
+        "lstsq" => { let r = g.lstsq(q.ts[0], q.ts[1])?; wide_one_f64(g.values(r)?) }
+        "optim" => {
+            let (m, lr, wd) = method_one_f64(q)?
+            let values: Vec<Vec<f64>> = []
+            for t in q.ts { values.push(g.values(t)?.to_vec()) }
+            let shape = g.shape(q.ts[0])?.to_vec()
+            let p = g.parameter("p", values[0].clone(), shape)?
+            let o = torch64.Optimizer.new([p], m, lr, wd)?
+            let out: Vec<f64> = []
+            for i in 1..values.len() {
+                g.zero_grad()
+                g.backward_from(p, values[i])?
+                o.step(mut g)?
+                for x in wide_one_f64(g.values(p)?) { out.push(x) }
+            }
+            move out
+        }
+        "lbfgs" => {
+            let start = g.values(q.ts[0])?.to_vec()
+            let p = g.parameter("p", move start, [2])?
+            let o = torch64.Lbfgs { lr: num_one_f64(q, 0)?, max_iter: num_one_f64(q, 1)?.to_u64(), history_size: num_one_f64(q, 2)?.to_u64(), strong_wolfe: yes_one_f64(q, 3) }
+            let out: Vec<f64> = []
+            for _ in 0u64..5 {
+                out.push(o.step<torch64.Error>(mut g, [p]) { g =>
+                    let a = g.select(p, 0, 0)?
+                    let b = g.select(p, 0, 1)?
+                    let n = g.neg(a)?
+                    let u = g.add_scalar(n, 1.0)?
+                    let v = g.square(u)?
+                    let w = g.square(a)?
+                    let d = g.sub(b, w)?
+                    let e = g.square(d)?
+                    let f = g.mul_scalar(e, 5.0)?
+                    g.add(v, f)?
+                }?)
+                for x in wide_one_f64(g.values(p)?) { out.push(x) }
+            }
+            move out
+        }
+        "schedule" => {
+            let p = g.parameter("p", [0.0], [1])?
+            let o = torch64.Optimizer.new([p], .Sgd {}, .Some(num_one_f64(q, 2)?))?
+            let s = torch64.Scheduler.new(mut o, schedule_one_f64(q)?)
+            let out: Vec<f64> = []
+            for _ in 0..num_one_f64(q, 1)?.to_u64() { out.push(o.lr); s.step(mut o) }
+            move out
+        }
+        "plateau" => {
+            let ms = wide_one_f64(g.values(q.ts[0])?)
+            let p = g.parameter("p", [0.0], [1])?
+            let o = torch64.Optimizer.new([p], .Sgd {}, .Some(1.0))?
+            let s = torch64.ReduceLROnPlateau { max: yes_one_f64(q, 0), factor: 0.5, patience: 2, threshold: 0.05, absolute: yes_one_f64(q, 1), cooldown: num_one_f64(q, 2)?.to_u64(), min_lr: 0.01 }
+            let out: Vec<f64> = []
+            for m in ms { s.step(m, mut o); out.push(o.lr) }
+            move out
+        }
+        "clip_norm" | "clip_value" => {
+            let start = g.values(q.ts[0])?.to_vec()
+            let shape = g.shape(q.ts[0])?.to_vec()
+            let p = g.parameter("p", move start, shape)?
+            let s = g.square(p)?
+            let l = g.sum(s)?
+            g.backward(l)?
+            let out: Vec<f64> = []
+            if op == "clip_norm" { out.push(g.clip_grad_norm([p], num_one_f64(q, 0)?, num_one_f64(q, 1)?)?) } else { g.clip_grad_value([p], num_one_f64(q, 0)?)? }
+            if g.grad(p)? is .Some(d) { for x in wide_one_f64(d) { out.push(x) } }
+            move out
+        }
+        _ => return .None,
+    })
+}
+/// The loss weights `uneven` of the recorder.
+fn uneven_one_f64(n: u64) -> Vec<f64> { [((((i * 7) % 11).to_f64() - 5.0) / 4.0 + 0.1) for i in 0..n] }
+
+/// The answer to one line, `.None` for an operation nobody knows.
+fn answer_one_f64(op: str, params: str, tables: str) -> Option<Vec<f64>> needs { blas.Blas } fails { torch64.Error, blas.Error, std.Malformed, std.Overflow } {
+    let g = torch64.Graph.new(1)
+    let ts: Vec<torch64.Tensor> = []
+    if !tables.is_empty() { for t in std.text.split(tables, ";") {
+        let fixed = t.starts_with("~")
+        let parts = std.text.split(t, ":")
+        let head = parts[0].replace("~", "")
+        let dims: Vec<u64> = if head.is_empty() { [] } else { [whole_number(d)?.to_u64() for d in std.text.split(head, "x")] }
+        let v: Vec<f64> = if parts[1].is_empty() { [] } else { [real(x)? for x in std.text.split(parts[1], " ")] }
+        ts.push(g.tensor(v, dims, !fixed)?)
+    } }
+    let q = Ask_one_f64 { p: [s.clone() for s in std.text.split(params, "|")], ts: ts.clone() }
+    if numbers_one_f64(op, mut g, q)? is .Some(v) { return .Some(v.clone()) }
+    let outs: Vec<torch64.Tensor> = []
+    if element_one_f64(op, mut g, q)? is .Some(t) { outs = [t] }
+    else if shaped_one_f64(op, mut g, q)? is .Some(t) { outs = t.clone() }
+    else if more_one_f64(op, mut g, q)? is .Some(t) { outs = t.clone() }
+    else if loss_one_f64(op, mut g, q)? is .Some(t) { outs = [t] }
+    else if layer_one_f64(op, mut g, q)? is .Some(t) { outs = t.clone() }
+    else { return .None }
+    let out: Vec<f64> = []
+    let total: Option<torch64.Tensor> = .None
+    for o in outs {
+        for x in wide_one_f64(g.values(o)?) { out.push(x) }
+        let shape = g.shape(o)?.to_vec()
+        let w = g.tensor(uneven_one_f64(g.numel(o)?), shape)?
+        let p = g.mul(o, w)?
+        let s = g.sum(p)?
+        total = .Some(match total { .Some(t) => g.add(t, s)?, .None => s })
+    }
+    if total is .Some(t) { try { g.backward(t)? } catch { torch64.Error.BadArgument { .. } => {}, _ => ? } }
+    for t in ts { if g.grad(t)? is .Some(d) { for x in wide_one_f64(d) { out.push(x) } } else { for _ in 0..g.numel(t)? { out.push(0.0) } } }
+    .Some(move out)
+}
+fn check_tensor64(line: str) -> Verdict fails { std.Malformed, std.Overflow } {
+    let f = std.text.split(line, "\t")
+    let tol = real(f[if LOOSE_one_f64 == 1.0 { 5 } else { 4 }])?
+    provide { blas.Ref } {
+        try {
+            let .Some(got) = answer_one_f64(f[0], f[1], f[2])? else { return .Unknown }
+            if f[3] == "!" { return .Different }
+            let want: Vec<f64> = if f[3].is_empty() { [] } else { [real(x)? for x in std.text.split(f[3], " ")] }
+            if same_numbers(want, got, tol) { .Same } else { .Different }
+        } catch { _ => if f[3] == "!" { .Same } else { .Different } }
+    }
+}
+fn show_tensor64(line: str) -> str {
+    let f = std.text.split(line, "\t")
+    provide { blas.Ref } { try { if answer_one_f64(f[0], f[1], f[2])? is .Some(v) { std.text.join([ "$x" for x in v ], " ") } else { "unknown" } } catch { _ => "!" } }
+}
