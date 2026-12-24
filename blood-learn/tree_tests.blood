@@ -80,3 +80,25 @@ test "tree cuts stay between neighbouring floats" {
     assert (try fit_tree(x, [1])) is .Err(.BadLength { .. })
     assert (try fit_tree(x, y, 3, 0)) is .Err(.BadOption { .. })
 }
+
+test "a midpoint that rounds up to the higher value is not used" {
+    let bits = (1.0f64).to_bits()
+    // The midpoint of these neighbours rounds to the even one, which is `b`.
+    let a = std.f64.from_bits(bits + 1)
+    let b = std.f64.from_bits(bits + 2)
+    assert a * 0.5 + b * 0.5 == b
+    let x = nd.from_vec([a, b], [2, 1])?
+    let y: Vec<u64> = [1, 2]
+    assert fit_tree(x, y)?.predict(x)? == y
+}
+
+test "min_leaf holds on both sides when the best cut would break it" {
+    let x = arange_column(4)?
+    for y in [[1u64, 1, 1, 2], [2u64, 1, 1, 1]] {
+        let t = fit_tree(x, y, 1, 2)?
+        let cut = if t.nodes[0] is .Split { cut, .. } { cut } else { -1.0 }
+        assert cut == 1.5
+    }
+}
+
+fn arange_column(n: u64) -> nd.Array fails { nd.Error } { nd.arange(n).reshape([n, 1])? }
