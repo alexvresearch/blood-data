@@ -1,0 +1,6 @@
+/// `df`: typed column tables with CSV, filtering, sorting, group-by and joins.
+Package {
+    name: "df"
+    version: "0.1.0"
+    deps: [Dep { name: "nd" }, Dep { name: "csv", source: .Blood }]
+}

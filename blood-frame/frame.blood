@@ -1,0 +1,193 @@
+/// Tables of typed, equal-length columns. As in classic pandas, a missing number is NaN, so an
+/// integer column with gaps is read as `f64`; missing text is the empty string.
+namespace df
+
+@derive(std.Eq, std.Show)
+pub enum Column {
+    F64(Vec<f64>),
+    I64(Vec<i64>),
+    Str(Vec<str>),
+    Bool(Vec<bool>),
+}
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    NoColumn { name: str },
+    DuplicateColumn { name: str },
+    /// A column or mask length differs from the row count.
+    BadLength { expected: u64, actual: u64 },
+    /// The operation does not support this column's type.
+    BadType { name: str },
+    RowOutOfBounds { row: u64, rows: u64 },
+    /// A CSV record had a different number of fields than the header (1-based line).
+    RaggedRow { line: u64, expected: u64, actual: u64 },
+    /// CSV text was not valid UTF-8.
+    BadText { line: u64 },
+}
+
+@derive(std.Eq, std.Show)
+pub struct Frame {
+    priv names: Vec<str>,
+    priv cols: Vec<Column>,
+    priv rows: u64,
+}
+
+pub fn Column.len(c: Column) -> u64 {
+    match c {
+        .F64(v) => v.len(),
+        .I64(v) => v.len(),
+        .Str(v) => v.len(),
+        .Bool(v) => v.len(),
+    }
+}
+
+/// The values at `rows`, in that order. Every index must be in bounds.
+priv fn take_rows(c: Column, rows: [u64]) -> Column {
+    match c {
+        .F64(v) => Column.F64([v[i] for i in rows]),
+        .I64(v) => Column.I64([v[i] for i in rows]),
+        .Str(v) => Column.Str([v[i].clone() for i in rows]),
+        .Bool(v) => Column.Bool([v[i] for i in rows]),
+    }
+}
+
+/// The column as numbers (`true` is 1), or `None` for text.
+pub fn Column.numbers(c: Column) -> Option<Vec<f64>> {
+    match c {
+        .F64(v) => .Some(v.clone()),
+        .I64(v) => .Some([x.to_f64() for x in v]),
+        .Bool(v) => .Some([if x { 1.0 } else { 0.0 } for x in v]),
+        .Str(_) => .None,
+    }
+}
+
+pub fn Frame.new() -> Frame { Frame { names: [], cols: [], rows: 0 } }
+pub fn Frame.rows(f: Frame) -> u64 { f.rows }
+pub fn Frame.names(f: Frame) -> [str] { f.names.view_of() }
+
+priv fn position_of(f: Frame, name: str) -> Option<u64> {
+    for i in 0..f.names.len() { if f.names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn index_of(f: Frame, name: str) -> u64 fails { Error } {
+    let .Some(i) = position_of(f, name) else { fail Error.NoColumn { name: name.clone() } }
+    i
+}
+
+/// Adds a column, or replaces the one with this name. The first column sets the row count.
+pub fn Frame.with(move f: Frame, name: str, move col: Column) -> Frame fails { Error } {
+    let n = col.len()
+    if !f.cols.is_empty() && n != f.rows { fail Error.BadLength { expected: f.rows, actual: n } }
+    f.rows = n
+    if position_of(f, name) is .Some(i) {
+        f.cols[i] = move col
+    } else {
+        f.names.push(name.clone())
+        f.cols.push(move col)
+    }
+    move f
+}
+
+pub fn Frame.column(f: Frame, name: str) -> view Column from { f } fails { Error } {
+    let i = index_of(f, name)?
+    f.cols[i]
+}
+
+/// A column as numbers; fails with `BadType` for text.
+pub fn Frame.numbers(f: Frame, name: str) -> Vec<f64> fails { Error } {
+    let i = index_of(f, name)?
+    let .Some(v) = f.cols[i].numbers() else { fail Error.BadType { name: name.clone() } }
+    move v
+}
+
+pub fn Frame.select(f: Frame, names: [str]) -> Frame fails { Error } {
+    let out = Frame.new()
+    for name in names {
+        if position_of(out, name).is_some() { fail Error.DuplicateColumn { name: name.clone() } }
+        let i = index_of(f, name)?
+        out.names.push(name.clone())
+        out.cols.push(f.cols[i].clone())
+    }
+    out.rows = f.rows
+    move out
+}
+
+priv fn pick_rows(f: Frame, rows: [u64]) -> Frame {
+    Frame { names: f.names.clone(), cols: [take_rows(c, rows) for c in f.cols], rows: rows.len() }
+}
+
+/// The given rows, in the given order; repeats are allowed.
+pub fn Frame.take(f: Frame, rows: [u64]) -> Frame fails { Error } {
+    for r in rows { if r >= f.rows { fail Error.RowOutOfBounds { row: r, rows: f.rows } } }
+    pick_rows(f, rows)
+}
+
+pub fn Frame.head(f: Frame, n: u64) -> Frame {
+    let rows = [i for i in 0..std.num.min(n, f.rows)]
+    pick_rows(f, rows)
+}
+
+/// Keeps the rows where `mask` is true.
+pub fn Frame.filter(f: Frame, mask: [bool]) -> Frame fails { Error } {
+    if mask.len() != f.rows { fail Error.BadLength { expected: f.rows, actual: mask.len() } }
+    let rows = [i for i in 0..f.rows if mask[i]]
+    pick_rows(f, rows)
+}
+
+/// Keeps the rows whose numeric `name` value passes `keep`.
+pub fn Frame.where_num(f: Frame, name: str, keep: f64 -> bool) -> Frame fails { Error } {
+    let v = f.numbers(name)?
+    let mask = [keep(x) for x in v]
+    f.filter(mask)?
+}
+
+/// Keeps the rows whose text `name` value equals `want`.
+pub fn Frame.where_eq(f: Frame, name: str, want: str) -> Frame fails { Error } {
+    let i = index_of(f, name)?
+    let mask: Vec<bool> = match f.cols[i] {
+        .Str(v) => [s == want for s in v],
+        _ => fail Error.BadType { name: name.clone() },
+    }
+    f.filter(mask)?
+}
+
+// NaN sorts after every number, so missing values land at the end of an ascending sort.
+priv fn compare_f64(x: f64, y: f64) -> Ordering {
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    let x_nan = x != x
+    let y_nan = y != y
+    if x_nan == y_nan { return .Equal }
+    if x_nan { .Greater } else { .Less }
+}
+
+priv fn Column.compare(c: Column, a: u64, b: u64) -> Ordering {
+    match c {
+        .F64(v) => compare_f64(v[a], v[b]),
+        .I64(v) => v[a].cmp(v[b]),
+        .Str(v) => v[a].cmp(v[b]),
+        .Bool(v) => (if v[a] { 1u64 } else { 0 }).cmp(if v[b] { 1u64 } else { 0 }),
+    }
+}
+
+/// Sorts by one column. Equal rows keep their order in both directions.
+pub fn Frame.sort_by(f: Frame, name: str, descending: bool = false) -> Frame fails { Error } {
+    let at = index_of(f, name)?
+    let rows = [i for i in 0..f.rows]
+    let col = f.cols[at]
+    std.slice.sort_by(mut rows) { a, b =>
+        let o = if descending { col.compare(b, a) } else { col.compare(a, b) }
+        o.then(a.cmp(b))
+    }
+    pick_rows(f, rows)
+}
+
+/// Copies numeric columns into a `rows x names.len()` array, ready for modelling.
+pub fn Frame.to_array(f: Frame, names: [str]) -> nd.Array fails { Error, nd.Error } {
+    let cols: Vec<Vec<f64>> = []
+    for name in names { cols.push(f.numbers(name)?) }
+    let data: Vec<f64> = Vec.with_capacity<f64>(f.rows * names.len())
+    for r in 0..f.rows { for c in 0..cols.len() { data.push(cols[c][r]) } }
+    nd.from_vec(move data, [f.rows, names.len()])?
+}

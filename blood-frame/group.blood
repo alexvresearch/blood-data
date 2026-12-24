@@ -1,0 +1,169 @@
+/// Group-by and joins.
+namespace df
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Agg { Sum, Mean, Min, Max, Count }
+
+priv fn codes_of<K: std.Eq + std.Hash + std.Clone>(keys: [K]) -> Vec<u64> {
+    let seen: Map<K, u64> = Map.new<K, u64>()
+    let out: Vec<u64> = Vec.with_capacity<u64>(keys.len())
+    for k in keys {
+        if seen.lookup(k) is .Some(c) {
+            out.push(c)
+        } else {
+            let c = seen.len()
+            seen.insert(k.clone(), c)
+            out.push(c)
+        }
+    }
+    move out
+}
+
+// Equal floats share bits here: -0.0 becomes 0.0, and every NaN is the same key.
+priv fn float_key(x: f64) -> u64 {
+    if x != x { std.f64.NAN.to_bits() } else { (x + 0.0).to_bits() }
+}
+
+/// Numbers each distinct value 0, 1, .. in order of first appearance.
+priv fn Column.codes(c: Column) -> Vec<u64> {
+    match c {
+        .F64(v) => {
+            let keys = [float_key(x) for x in v]
+            codes_of<u64>(keys)
+        }
+        .I64(v) => codes_of<i64>(v),
+        .Str(v) => codes_of<str>(v),
+        .Bool(v) => codes_of<bool>(v),
+    }
+}
+
+/// Rows grouped by equal keys, in order of first appearance.
+pub struct Groups {
+    priv ids: Vec<u64>,
+    /// The first row of each group.
+    priv first: Vec<u64>,
+    priv keys: Vec<str>,
+}
+
+pub fn Groups.len(g: Groups) -> u64 { g.first.len() }
+
+pub fn Frame.group_by(f: Frame, keys: [str]) -> Groups fails { Error } {
+    let ids: Vec<u64> = [0u64 for _ in 0..f.rows]
+    for name in keys {
+        let i = index_of(f, name)?
+        let codes = f.cols[i].codes()
+        // Both factors are at most `rows`, so the pair fits in u64 for any table in memory.
+        let pairs = [ids[r] * f.rows + codes[r] for r in 0..f.rows]
+        ids = codes_of<u64>(pairs)
+    }
+    let first: Vec<u64> = []
+    for r in 0..f.rows { if ids[r] == first.len() { first.push(r) } }
+    Groups { ids: move ids, first: move first, keys: keys.to_vec() }
+}
+
+/// One row per group: the key columns, then `name_agg` for each request. NaN is skipped, so
+/// `Count` counts present values and a group with none has a NaN mean, min and max.
+pub fn Frame.agg(f: Frame, keys: [str], wanted: [(str, Agg)]) -> Frame fails { Error } {
+    let g = f.group_by(keys)?
+    let out = Frame.new()
+    out.rows = g.first.len()
+    for name in g.keys {
+        let i = index_of(f, name)?
+        if position_of(out, name).is_some() { fail Error.DuplicateColumn { name: name.clone() } }
+        out.names.push(name.clone())
+        out.cols.push(take_rows(f.cols[i], g.first))
+    }
+    for w in wanted {
+        let label = "${w.0}_${w.1.suffix()}"
+        if position_of(out, label).is_some() { fail Error.DuplicateColumn { name: move label } }
+        let i = index_of(f, w.0)?
+        let col = g.reduce(f.cols[i], w.0, w.1)?
+        out.names.push(move label)
+        out.cols.push(move col)
+    }
+    move out
+}
+
+priv fn Agg.suffix(a: Agg) -> str {
+    match a {
+        .Sum => "sum",
+        .Mean => "mean",
+        .Min => "min",
+        .Max => "max",
+        .Count => "count",
+    }
+}
+
+priv fn Groups.reduce(g: Groups, c: Column, name: str, agg: Agg) -> Column fails { Error } {
+    let n = g.first.len()
+    let counts: Vec<i64> = [0i64 for _ in 0..n]
+    if c is .Str(_) {
+        if agg != .Count { fail Error.BadType { name: name.clone() } }
+        for id in g.ids { counts[id] = counts[id] + 1 }
+        return Column.I64(move counts)
+    }
+    let values = c.numbers() ?? []
+    let acc: Vec<f64> = [0.0 for _ in 0..n]
+    for r in 0..values.len() {
+        let x = values[r]
+        if x != x { continue }
+        let id = g.ids[r]
+        let first = counts[id] == 0
+        counts[id] = counts[id] + 1
+        match agg {
+            .Sum | .Mean => acc[id] = acc[id] + x,
+            .Min => if first || x < acc[id] { acc[id] = x },
+            .Max => if first || x > acc[id] { acc[id] = x },
+            .Count => {},
+        }
+    }
+    match agg {
+        .Count => Column.I64(move counts),
+        .Sum => Column.F64(move acc),
+        .Mean => Column.F64([acc[i] / counts[i].to_f64() for i in 0..n]),
+        .Min | .Max => Column.F64([if counts[i] == 0 { std.f64.NAN } else { acc[i] } for i in 0..n]),
+    }
+}
+
+priv fn concat(a: Column, b: Column, name: str) -> Column fails { Error } {
+    match (a, b) {
+        (.F64(x), .F64(y)) => Column.F64([if i < x.len() { x[i] } else { y[i - x.len()] } for i in 0..x.len() + y.len()]),
+        (.I64(x), .I64(y)) => Column.I64([if i < x.len() { x[i] } else { y[i - x.len()] } for i in 0..x.len() + y.len()]),
+        (.Bool(x), .Bool(y)) => Column.Bool([if i < x.len() { x[i] } else { y[i - x.len()] } for i in 0..x.len() + y.len()]),
+        (.Str(x), .Str(y)) => {
+            let out = x.clone()
+            for s in y { out.push(s.clone()) }
+            Column.Str(move out)
+        }
+        _ => fail Error.BadType { name: name.clone() },
+    }
+}
+
+/// Inner join on one column of the same type in both tables. Rows follow the left table, then
+/// the right. A right-hand column whose name is taken gets the suffix `_right`.
+pub fn Frame.join(f: Frame, other: Frame, on: str) -> Frame fails { Error } {
+    let li = index_of(f, on)?
+    let ri = index_of(other, on)?
+    let both = concat(f.cols[li], other.cols[ri], on)?
+    let codes = both.codes()
+    let buckets: Vec<Vec<u64>> = [[] for _ in 0..codes.len()]
+    for r in 0..other.rows { buckets[codes[f.rows + r]].push(r) }
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    for r in 0..f.rows {
+        for m in buckets[codes[r]] {
+            left.push(r)
+            right.push(m)
+        }
+    }
+    let out = pick_rows(f, left)
+    for i in 0..other.cols.len() {
+        if i == ri { continue }
+        let name = other.names[i].clone()
+        if position_of(out, name).is_some() { name.push("_right") }
+        if position_of(out, name).is_some() { fail Error.DuplicateColumn { name: move name } }
+        out.names.push(move name)
+        out.cols.push(take_rows(other.cols[i], right))
+    }
+    move out
+}

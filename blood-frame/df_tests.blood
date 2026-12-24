@@ -1,0 +1,138 @@
+namespace df
+
+fn sales() -> Frame fails { Error, csv.Error } {
+    read_csv("city,units,price\nOslo,3,1.5\nRome,1,\nOslo,5,2.5\nLima,2,4\nRome,7,3\n")?
+}
+
+test "csv columns get the narrowest type" {
+    let f = read_csv("a,b,c,d,e\n1,1.5,true,x,\n-2,3,false,7,\n")?
+    assert f.rows() == 2
+    assert f.column("a")? == Column.I64([1, -2])
+    assert f.column("b")? == Column.F64([1.5, 3.0])
+    assert f.column("c")? == Column.Bool([true, false])
+    assert f.column("d")? == Column.Str(["x", "7"])
+    assert f.column("e")? == Column.Str(["", ""])
+}
+
+test "integers with gaps become floats and huge ones stay text" {
+    let f = read_csv("a,b\n1,99999999999999999999\n,1\n")?
+    let a = f.numbers("a")?
+    assert a[0] == 1.0 && a[1] != a[1]
+    assert f.column("b")? == Column.Str(["99999999999999999999", "1"])
+}
+
+test "csv round trip keeps quotes commas newlines and lone blanks" {
+    let f = Frame.new().with("t", .Str(["a,b", "say \"hi\"", "two\nlines", ""]))?
+    let back = read_csv(f.to_csv())?
+    assert back == f
+    let s = sales()?.select(["city", "units"])?
+    assert read_csv(s.to_csv())? == s
+}
+
+fn bad_line(text: str) -> u64 fails { csv.Error } {
+    try { let _ = read_csv(text)?; 0 } catch {
+        Error.RaggedRow { line, .. } => line,
+        Error.BadText { line } => line,
+        Error.NoColumn { .. } | Error.DuplicateColumn { .. } | Error.BadLength { .. } => 999,
+        Error.BadType { .. } | Error.RowOutOfBounds { .. } => 999,
+        csv.Error.UnclosedQuote { .. } => 998,
+        _ => ?,
+    }
+}
+
+test "bad csv is refused with the line it starts on" {
+    assert bad_line("a,b\n1\n")? == 2
+    assert bad_line("a,b\n1,2\n\n\"x\ny\",2\n1,2,3\n")? == 6
+    assert bad_line("a,a\n1,2\n")? == 999
+    assert bad_line("a,b\n\"1,2\n")? == 998
+    assert bad_line("a,b\n1,2")? == 0
+    assert read_csv("")?.names().len() == 0
+}
+
+test "filter select take and head" {
+    let f = sales()?
+    assert f.where_num("units") { x => x > 2.0 }?.column("city")? == Column.Str(["Oslo", "Oslo", "Rome"])
+    assert f.where_eq("city", "Rome")?.column("units")? == Column.I64([1, 7])
+    assert f.head(2).rows() == 2 && f.head(99).rows() == 5
+    assert f.take([4, 0, 0])?.column("units")? == Column.I64([7, 3, 3])
+    assert (try f.take([5])) is .Err(.RowOutOfBounds { .. })
+    assert (try f.filter([true])) is .Err(.BadLength { .. })
+    assert (try f.select(["nope"])) is .Err(.NoColumn { .. })
+    assert (try f.numbers("city")) is .Err(.BadType { .. })
+}
+
+test "sort is stable both ways and puts NaN last ascending" {
+    let f = sales()?
+    assert f.sort_by("city")?.column("units")? == Column.I64([2, 3, 5, 1, 7])
+    assert f.sort_by("city", true)?.column("units")? == Column.I64([1, 7, 3, 5, 2])
+    assert f.sort_by("price")?.column("units")? == Column.I64([3, 5, 7, 2, 1])
+}
+
+test "aggregates skip NaN" {
+    let out = sales()?.agg(["city"], [("units", .Sum), ("price", .Mean), ("price", .Count), ("price", .Max)])?
+    assert out.column("city")? == Column.Str(["Oslo", "Rome", "Lima"])
+    assert out.column("units_sum")? == Column.F64([8.0, 8.0, 2.0])
+    assert out.column("price_mean")? == Column.F64([2.0, 3.0, 4.0])
+    assert out.column("price_count")? == Column.I64([2, 1, 1])
+    assert out.column("price_max")? == Column.F64([2.5, 3.0, 4.0])
+}
+
+test "a group of only NaN has no mean and a zero count" {
+    let f = Frame.new().with("k", .I64([1, 1]))?.with("v", .F64([std.f64.NAN, std.f64.NAN]))?
+    let out = f.agg(["k"], [("v", .Mean), ("v", .Min), ("v", .Count)])?
+    let mean = out.numbers("v_mean")?
+    let low = out.numbers("v_min")?
+    assert mean[0] != mean[0] && low[0] != low[0]
+    assert out.column("v_count")? == Column.I64([0])
+}
+
+test "float keys treat signed zeros and NaNs as equal" {
+    let f = Frame.new().with("k", .F64([0.0, -0.0, std.f64.NAN, std.f64.NAN]))?
+    assert f.group_by(["k"])?.len() == 2
+}
+
+test "inner join keeps every match and renames clashes" {
+    let left = Frame.new().with("k", .Str(["a", "b", "c"]))?.with("v", .I64([1, 2, 3]))?
+    let right = Frame.new().with("k", .Str(["b", "a", "b"]))?.with("v", .I64([10, 20, 30]))?
+    let out = left.join(right, "k")?
+    assert out.column("k")? == Column.Str(["a", "b", "b"])
+    assert out.column("v")? == Column.I64([1, 2, 2])
+    assert out.column("v_right")? == Column.I64([20, 10, 30])
+}
+
+test "random joins and two-key groups match brute force" (seed: u64) {
+    let x = seed * 7919 + 13
+    let a: Vec<i64> = []
+    let b: Vec<i64> = []
+    for _ in 0u64..40 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        a.push((x / 65536 % 5).to_i64())
+        x = (x * 1103515245 + 12345) % 2147483648
+        b.push((x / 65536 % 4).to_i64())
+    }
+    let f = Frame.new().with("a", .I64(a.clone()))?.with("b", .I64(b.clone()))?
+    let g = Frame.new().with("a", .I64(b.clone()))?
+    let matches: u64 = 0
+    for p in a { for q in b { if p == q { matches = matches + 1 } } }
+    assert f.join(g, "a")?.rows() == matches
+
+    let out = f.agg(["a", "b"], [("a", .Count)])?
+    let .I64(ka) = out.column("a")? else { return }
+    let .I64(kb) = out.column("b")? else { return }
+    let .I64(n) = out.column("a_count")? else { return }
+    let total: i64 = 0
+    for i in 0..out.rows() {
+        let want: i64 = 0
+        for r in 0..a.len() { if a[r] == ka[i] && b[r] == kb[i] { want = want + 1 } }
+        assert n[i] == want
+        total = total + want
+    }
+    assert total == 40
+}
+
+test "to_array lays columns side by side" {
+    let f = Frame.new().with("a", .I64([1, 2]))?.with("b", .Bool([true, false]))?
+    let m = f.to_array(["b", "a"])?
+    assert m.shape() == [2u64, 2u64]
+    assert m.values() == [1.0f64, 1.0, 0.0, 2.0]
+}

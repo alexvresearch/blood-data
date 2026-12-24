@@ -1,0 +1,111 @@
+/// CSV reading with type inference, and writing.
+namespace df
+
+@derive(Copy, std.Eq)
+priv enum Kind { Unknown, Bool, Int, Float, Text }
+
+priv fn kind_of(s: str) -> Kind {
+    if s.is_empty() { return .Unknown }
+    if s == "true" || s == "false" { return .Bool }
+    let int = try { let _ = std.num.parse_i64(s)?; Kind.Int } catch {
+        std.Malformed { .. } => Kind.Unknown,
+        // Too big for i64: keep the digits as text instead of rounding them.
+        std.Overflow {} => Kind.Text,
+    }
+    if int != .Unknown { return int }
+    if (try std.num.parse_f64(s)) is .Ok(_) { .Float } else { .Text }
+}
+
+priv fn Kind.merge(a: Kind, b: Kind) -> Kind {
+    if a == b || b == .Unknown { return a }
+    if a == .Unknown { return b }
+    if (a == .Int && b == .Float) || (a == .Float && b == .Int) { return .Float }
+    .Text
+}
+
+priv fn parse_column(move cells: Vec<str>) -> Column {
+    let kind = Kind.Unknown
+    let gaps = false
+    for s in cells {
+        kind = kind.merge(kind_of(s))
+        if s.is_empty() { gaps = true }
+    }
+    match kind {
+        .Int if !gaps => Column.I64([std.num.parse_i64(s) ?? 0 for s in cells]),
+        .Int | .Float => Column.F64([std.num.parse_f64(s) ?? std.f64.NAN for s in cells]),
+        .Bool if !gaps => Column.Bool([s == "true" for s in cells]),
+        _ => Column.Str(move cells),
+    }
+}
+
+/// Reads CSV text whose first record is the header. Each column becomes the narrowest of
+/// `i64`, `f64`, `bool` or text that fits every value; blank lines are skipped.
+pub fn read_csv(data: [u8], opts: csv.Options = csv.Options.rfc4180()) -> Frame
+    fails { Error, csv.Error }
+{
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let names: Vec<str> = []
+    let cells: Vec<Vec<str>> = []
+    let rows: u64 = 0
+    loop {
+        // `row.line` is where the next record starts, so note where this one does.
+        let line = cur.line
+        let .Some(row) = cur.next_record(data, opts, mut rec)? else { break }
+        if row.fields == 0 { continue }
+        let header = names.is_empty()
+        if !header && row.fields != names.len() {
+            fail Error.RaggedRow { line, expected: names.len(), actual: row.fields }
+        }
+        for i in 0..row.fields {
+            let text = try { std.text.from_utf8_slice(rec.field(i))? } catch {
+                std.Malformed { .. } => fail Error.BadText { line },
+            }
+            if header {
+                if names.contains(text) { fail Error.DuplicateColumn { name: move text } }
+                names.push(move text)
+                cells.push([])
+            } else {
+                cells[i].push(move text)
+            }
+        }
+        if !header { rows = rows + 1 }
+    }
+    let cols: Vec<Column> = []
+    for c in move cells { cols.push(parse_column(move c)) }
+    Frame { names: move names, cols: move cols, rows }
+}
+
+priv fn Column.text_at(c: Column, i: u64) -> str {
+    match c {
+        .F64(v) => if v[i] != v[i] { "" } else { "${v[i]}" },
+        .I64(v) => "${v[i]}",
+        .Str(v) => v[i].clone(),
+        .Bool(v) => "${v[i]}",
+    }
+}
+
+priv fn write_line(mut out: std.bytes.Bytes, fields: [str], opts: csv.Options) {
+    // A lone empty field must be quoted, or the line would read back as blank.
+    if fields.len() == 1 && fields[0].is_empty() {
+        out.push_str("\"\"\n")
+        return
+    }
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte(opts.delimiter) }
+        csv.write_field(mut out, fields[i], opts)
+    }
+    out.push_str("\n")
+}
+
+/// Writes a header and one line per row. NaN is written as an empty field.
+pub fn Frame.to_csv(f: Frame, opts: csv.Options = csv.Options.rfc4180()) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if f.cols.is_empty() { return move out }
+    write_line(mut out, f.names, opts)
+    for r in 0..f.rows {
+        let line = [c.text_at(r) for c in f.cols]
+        write_line(mut out, line, opts)
+    }
+    move out
+}
