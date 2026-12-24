@@ -213,3 +213,20 @@ test "group sums do not collect rounding errors" {
     let f = Frame.new().with("k", .I64([i % 2 for i in 0i64..2000]))?.with("v", .F64([0.1 for _ in 0i64..2000]))?
     assert f.agg(["k"], [("v", .Sum), ("v", .Mean)])?.column("v_sum")? == Column.F64([100.0, 100.0])
 }
+
+test "quantiles found by selection equal those found by sorting" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let n = r.below(400) + 1
+    let kinds = r.below(300) + 1
+    let v: Vec<f64> = [r.below(kinds).to_f64() for _ in 0..n]
+    let sorted = v.clone()
+    std.slice.sort_unstable_by(mut sorted) { a, b => compare_f64(a, b) }
+    for q in [0.0f64, 0.01, 0.25, 0.5, 0.77, 1.0] {
+        assert quantile_of(v.clone(), q) == quantile_sorted(sorted, q)
+    }
+    let f = Frame.new().with("v", .F64(v.clone()))?
+    let d = f.describe()?.numbers("v")?
+    assert d[4] == quantile_sorted(sorted, 0.25) && d[5] == quantile_sorted(sorted, 0.5) && d[6] == quantile_sorted(sorted, 0.75)
+    assert Column.F64(v.clone()).nunique() == sorted_kinds(sorted)
+}
+fn sorted_kinds(v: [f64]) -> u64 { let n: u64 = 1; for i in 1..v.len() { if v[i] != v[i - 1] { n = n + 1 } }; n }

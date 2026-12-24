@@ -4,7 +4,13 @@ namespace df
 /// Values that are not missing.
 pub fn Column.count(c: Column) -> u64 {
     let n: u64 = 0
-    for i in 0..c.len() { if !missing_at(c, i) { n = n + 1 } }
+    match c {
+        .I64(v) => return v.len(),
+        .Bool(v) => return v.len(),
+        .F64(v) => for x in v { n = n + (if x == x { 1 } else { 0 }) },
+        .Time(v) => for t in v { n = n + (if t != NAT { 1 } else { 0 }) },
+        .Str(v) => for x in v { n = n + (if x.is_some() { 1 } else { 0 }) },
+    }
     n
 }
 /// Whole numbers are added exactly, wrapping around on overflow as in pandas.
@@ -30,16 +36,56 @@ pub fn Column.kurt(c: Column) -> f64 fails { Error } { kurt_of(present(c)?) }
 /// Correlation of the column with itself `lag` rows earlier.
 pub fn Column.autocorr(c: Column, lag: i64 = 1) -> f64 fails { Error } { c.corr(c.shift(lag)?)? }
 
+/// The sum with its rounding error added back, so the order of the values hardly matters.
 priv fn total(v: [f64]) -> f64 {
-    // Neumaier's sum keeps the rounding error that plain addition loses.
+    // Four running sums at once, each with what it has lost so far.
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let e0: f64 = 0.0
+    let e1: f64 = 0.0
+    let e2: f64 = 0.0
+    let e3: f64 = 0.0
+    let whole = v.len() / 4 * 4
+    let i: u64 = 0
+    while i + 4 <= whole {
+        let a = v[i]
+        let b = v[i + 1]
+        let c = v[i + 2]
+        let d = v[i + 3]
+        let t0 = s0 + a
+        let t1 = s1 + b
+        let t2 = s2 + c
+        let t3 = s3 + d
+        let b0 = t0 - s0
+        let b1 = t1 - s1
+        let b2 = t2 - s2
+        let b3 = t3 - s3
+        e0 = e0 + ((s0 - (t0 - b0)) + (a - b0))
+        e1 = e1 + ((s1 - (t1 - b1)) + (b - b1))
+        e2 = e2 + ((s2 - (t2 - b2)) + (c - b2))
+        e3 = e3 + ((s3 - (t3 - b3)) + (d - b3))
+        s0 = t0
+        s1 = t1
+        s2 = t2
+        s3 = t3
+        i = i + 4
+    }
     let sum: f64 = 0.0
-    let lost: f64 = 0.0
-    for x in v {
+    let lost = e0 + e1 + e2 + e3
+    let ends: [f64; 7] = [s0, s1, s2, s3, if whole < v.len() { v[whole] } else { 0.0 }, if whole + 1 < v.len() { v[whole + 1] } else { 0.0 }, if whole + 2 < v.len() { v[whole + 2] } else { 0.0 }]
+    for x in ends {
         let t = sum + x
-        if t.is_finite() { lost = lost + (if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum }) }
+        let back = t - sum
+        lost = lost + ((sum - (t - back)) + (x - back))
         sum = t
     }
-    if sum.is_finite() { sum + lost } else { sum }
+    if (sum + lost).is_finite() { return sum + lost }
+    // Infinite values, or a total too large: add plainly, so the answer is infinity or NaN.
+    let plain: f64 = 0.0
+    for x in v { plain = plain + x }
+    plain
 }
 priv fn mean_of(v: [f64]) -> f64 { if v.is_empty() { std.f64.NAN } else { total(v) / v.len().to_f64() } }
 priv fn low_of(v: [f64]) -> f64 { let m = std.f64.NAN; for x in v { if !(m <= x) { m = x } }; m }
@@ -52,8 +98,45 @@ priv fn var_of(v: [f64], ddof: u64) -> f64 {
 }
 priv fn quantile_of(move v: Vec<f64>, q: f64) -> f64 {
     if v.is_empty() { return std.f64.NAN }
-    std.slice.sort_unstable_by(mut v) { a, b => compare_f64(a, b) }
+    place(mut v, 0, q)
     quantile_sorted(v, q)
+}
+/// Puts the two values that quantile `q` lies between where sorting would, with smaller values
+/// before them and larger ones after. Everything before `from` must already be in place.
+priv fn place(mut v: Vec<f64>, from: u64, q: f64) {
+    let i = (q * (v.len() - 1).to_f64()).floor().to_u64()
+    if i < from { return }
+    settle(mut v, from, i)
+    if i + 1 >= v.len() { return }
+    let low = i + 1
+    for k in i + 2..v.len() { if v[k] < v[low] { low = k } }
+    let t = v[i + 1]
+    v[i + 1] = v[low]
+    v[low] = t
+}
+/// Quickselect: settles position `k` within `v[from..]`.
+priv fn settle(mut v: Vec<f64>, from: u64, k: u64) {
+    let low = from
+    let high = v.len()
+    let turns: u64 = 0
+    while high - low > 24 {
+        turns = turns + 1
+        // Bad luck with the pivots: sort instead, which cannot be slow.
+        if turns > 128 { break }
+        let a = v[low + (high - low) / 4]
+        let b = v[low + (high - low) / 2]
+        let c = v[high - 1 - (high - low) / 4]
+        let p = std.f64.max(std.f64.min(a, b), std.f64.min(std.f64.max(a, b), c))
+        // Smaller values, then those equal to the pivot, then larger ones.
+        let lt = low
+        for i in low..high { let x = v[i]; v[i] = v[lt]; v[lt] = x; lt = lt + (if x < p { 1 } else { 0 }) }
+        if k < lt { high = lt; continue }
+        let eq = lt
+        for i in lt..high { let x = v[i]; v[i] = v[eq]; v[eq] = x; eq = eq + (if x <= p { 1 } else { 0 }) }
+        if k < eq { return }
+        low = eq
+    }
+    std.slice.sort_unstable_by(mut v[low..high]) { a, b => compare_f64(a, b) }
 }
 priv fn quantile_sorted(v: [f64], q: f64) -> f64 {
     let at = q * (v.len() - 1).to_f64()
@@ -224,7 +307,18 @@ pub fn Frame.describe(f: Frame) -> Frame fails { Error } {
     for name in numeric_names(f) {
         let c = f.column(name)?
         if c is .Bool(_) { continue }
-        append(mut out, name, Column.F64([c.count().to_f64(), c.mean()?, c.std()?, c.min()?, c.quantile(0.25)?, c.quantile(0.5)?, c.quantile(0.75)?, c.max()?]))?
+        let v = present(c)?
+        let stats: Vec<f64> = [v.len().to_f64(), mean_of(v), var_of(v, 1).sqrt(), low_of(v)]
+        let high = high_of(v)
+        let done: u64 = 0
+        for q in [0.25f64, 0.5, 0.75] {
+            if v.is_empty() { stats.push(std.f64.NAN); continue }
+            place(mut v, done, q)
+            stats.push(quantile_sorted(v, q))
+            done = (q * (v.len() - 1).to_f64()).floor().to_u64()
+        }
+        stats.push(high)
+        append(mut out, name, Column.F64(move stats))?
     }
     move out
 }

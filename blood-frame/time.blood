@@ -182,6 +182,7 @@ priv enum Field { Year, Month, Day, Hour, Minute, Second, Microsecond, Weekday, 
 priv fn field(c: Column, which: Field) -> Column fails { Error } {
     let v = times_of(c)?
     let n: Vec<i64> = [if t == NAT { 0 } else { part_of(t, which) } for t in v]
+    if c.count() == v.len() { return Column.I64(move n) }
     let rows = [if v[i] == NAT { NONE } else { i } for i in 0..v.len()]
     take_or_missing(Column.I64(move n), rows)
 }

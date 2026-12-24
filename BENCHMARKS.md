@@ -70,34 +70,36 @@ milliseconds. Both gave the same answers. To repeat: `python bench/pandas_bench.
 
 | Case | `df` | pandas |
 |---|---:|---:|
-| read_csv 200k x 7 | 25.59 | 38.34 |
-| to_csv 200k x 7 | 46.76 | 207.14 |
-| filter rows | 3.81 | 2.13 |
-| sort by float | 60.44 | 107.16 |
-| sort by text | 149.69 | 209.12 |
-| sort by two columns | 115.04 | 228.98 |
-| group mean, 1000 int keys | 4.91 | 4.14 |
-| group sum, text key | 9.70 | 26.73 |
-| group sum, two keys | 13.45 | 14.91 |
-| group median | 44.67 | 11.53 |
-| group std | 10.33 | 4.06 |
-| merge 1M x 1000 | 21.06 | 5.32 |
-| pivot_table | 15.87 | 36.11 |
-| value_counts, text | 8.03 | 31.03 |
-| drop_duplicates, large ints | 31.06 | 6.56 |
-| describe | 485.21 | 32.22 |
-| median | 73.98 | 9.38 |
-| rank | 51.30 | 103.10 |
-| fillna | 0.69 | 0.59 |
-| cumsum | 1.66 | 3.69 |
-| rolling mean 100 | 17.46 | 4.96 |
-| rolling max 100 | 17.20 | 11.90 |
-| rolling std 100 | 17.31 | 10.72 |
-| rolling median 100 | 161.84 | 156.96 |
-| ewm mean | 4.00 | 3.71 |
-| text upper | 25.64 | 51.04 |
-| text contains | 7.68 | 41.15 |
-| to_datetime | 28.53 | 74.39 |
-| dt month | 8.77 | 2.71 |
-| resample to days | 7.90 | 10.39 |
-| corr | 12.15 | 3.37 |
+| read_csv 200k x 7 | 24.87 | 38.34 |
+| to_csv 200k x 7 | 44.98 | 207.14 |
+| filter rows | 3.64 | 2.13 |
+| sort by float | 57.19 | 107.16 |
+| sort by text | 145.73 | 209.12 |
+| sort by two columns | 110.20 | 228.98 |
+| group mean, 1000 int keys | 4.88 | 4.14 |
+| group sum, text key | 9.35 | 26.73 |
+| group sum, two keys | 13.76 | 14.91 |
+| group median | 10.12 | 11.53 |
+| group std | 4.98 | 4.06 |
+| merge 1M x 1000 | 21.86 | 5.32 |
+| pivot_table | 15.81 | 36.11 |
+| value_counts, text | 7.77 | 31.03 |
+| drop_duplicates, large ints | 23.09 | 6.56 |
+| describe | 18.04 | 32.22 |
+| median | 3.44 | 9.38 |
+| rank | 48.25 | 103.10 |
+| fillna | 0.68 | 0.59 |
+| cumsum | 1.54 | 3.69 |
+| rolling mean 100 | 2.68 | 4.96 |
+| rolling max 100 | 2.18 | 11.90 |
+| rolling std 100 | 16.70 | 10.72 |
+| rolling median 100 | 158.06 | 156.96 |
+| ewm mean | 4.04 | 3.71 |
+| text upper | 23.94 | 51.04 |
+| text contains | 7.96 | 41.15 |
+| to_datetime | 26.93 | 74.39 |
+| dt month | 6.91 | 2.71 |
+| resample to days | 7.92 | 10.39 |
+| corr | 7.55 | 3.37 |
+
+`merge` and `drop_duplicates` are slower because `df` copies every text cell of the result.

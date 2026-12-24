@@ -23,14 +23,33 @@ priv fn codes_of<K: std.Eq + std.Hash + std.Clone>(keys: [K]) -> Vec<u64> {
     move out
 }
 
-/// `codes_of` for whole numbers. A narrow range of values needs only a table, not a hash map.
+/// `codes_of` by a table of codes, about half full, searched forward from each value's hash.
+priv fn codes_by_hash(v: [i64]) -> Vec<u64> {
+    let bits: u64 = 4
+    while (1u64 << bits) < v.len() * 2 { bits = bits + 1 }
+    let mask = (1u64 << bits) - 1
+    let slots: Vec<u64> = [NONE for _ in 0..mask + 1]
+    let keys: Vec<i64> = []
+    let out: Vec<u64> = Vec.with_capacity<u64>(v.len())
+    for x in v {
+        let h = x.to_u64()
+        h = (h ^ (h >> 32)).wrapping_mul(0x9E3779B97F4A7C15)
+        let at = h >> (64 - bits)
+        while slots[at] != NONE && keys[slots[at]] != x { at = (at + 1) & mask }
+        if slots[at] == NONE { slots[at] = keys.len(); keys.push(x) }
+        out.push(slots[at])
+    }
+    move out
+}
+
+/// `codes_of` for whole numbers. A narrow range of values needs only a table, not a hash.
 priv fn codes_of_ints(v: [i64]) -> Vec<u64> {
     if v.is_empty() { return [] }
     let low = v[0]
     let high = v[0]
     for x in v { if x < low { low = x }; if x > high { high = x } }
     let span = high.to_u64().wrapping_sub(low.to_u64())
-    if span > v.len() * 4 + 1024 { return codes_of<i64>(v) }
+    if span > v.len() * 4 + 1024 { return codes_by_hash(v) }
     let table: Vec<u64> = [NONE for _ in 0..span + 1]
     let next: u64 = 0
     let out: Vec<u64> = Vec.with_capacity<u64>(v.len())
@@ -51,11 +70,11 @@ priv fn float_key(x: f64) -> u64 {
 priv fn codes(c: Column) -> Vec<u64> {
     match c {
         .F64(v) => {
-            let keys = [float_key(x) for x in v]
-            codes_of<u64>(keys)
+            let keys = [float_key(x).to_i64() for x in v]
+            codes_by_hash(keys)
         }
         .I64(v) => codes_of_ints(v),
-        .Time(v) => codes_of<i64>(v),
+        .Time(v) => codes_by_hash(v),
         .Str(v) => codes_of<Option<str>>(v),
         .Bool(v) => { let keys: Vec<i64> = [if x { 1 } else { 0 } for x in v]; codes_of_ints(keys) }
     }
@@ -308,6 +327,24 @@ priv fn reduce(g: Groups, c: Column, name: str, agg: Agg) -> Column fails { Erro
         }
         if agg == .Sum { return Column.F64(move sum) }
         return Column.F64([sum[i] / counts[i] for i in 0..n])
+    }
+    if agg == .Var || agg == .Std || agg == .Sem {
+        // Welford's running mean and squared distance, one pair per group.
+        let count: Vec<f64> = [0.0 for _ in 0..n]
+        let mean: Vec<f64> = [0.0 for _ in 0..n]
+        let m2: Vec<f64> = [0.0 for _ in 0..n]
+        for r in 0..values.len() {
+            let x = values[r]
+            let id = g.ids[r]
+            if x != x || id == NONE { continue }
+            count[id] = count[id] + 1.0
+            let d = x - mean[id]
+            mean[id] = mean[id] + d / count[id]
+            m2[id] = m2[id] + d * (x - mean[id])
+        }
+        let var = [if count[k] < 2.0 { std.f64.NAN } else { m2[k] / (count[k] - 1.0) } for k in 0..n]
+        if agg == .Var { return Column.F64(move var) }
+        return Column.F64([if agg == .Std { var[k].sqrt() } else { (var[k] / count[k]).sqrt() } for k in 0..n])
     }
     let (rows, starts) = layout(g)
     let out: Vec<f64> = []

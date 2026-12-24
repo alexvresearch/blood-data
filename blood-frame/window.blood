@@ -81,6 +81,8 @@ priv fn windowed(v: [f64], w: u64, ahead: u64, least: u64, agg: Agg) -> Vec<f64>
         }
     }
     if w == 0 { return [if least == 0 && (agg == .Sum || agg == .Count) { 0.0 } else { std.f64.NAN } for _ in v] }
+    if ahead == 0 && (agg == .Sum || agg == .Mean) { return sliding_sums(v, w, least, agg == .Mean) }
+    if ahead == 0 && (agg == .Min || agg == .Max) { return sliding_best(v, w, least, agg == .Max) }
     // Cut the rows into blocks of `w`. A window is the end of one block and the start of the
     // next, so running totals in both directions answer every window in constant time.
     let fore: Vec<Part> = Vec.with_capacity<Part>(v.len())
@@ -99,6 +101,74 @@ priv fn windowed(v: [f64], w: u64, ahead: u64, least: u64, agg: Agg) -> Vec<f64>
         let p = if start % w == 0 { fore[last] } else if start / w == last / w { aft[start] } else { both(aft[start], fore[last]) }
         let blank = p.n < least.to_f64() || (p.n == 0.0 && agg != .Sum && agg != .Count)
         out.push(if blank { std.f64.NAN } else { read_part(p, agg) })
+    }
+    move out
+}
+
+/// Sums or means of the last `w` rows, by the same blocks as `windowed`.
+priv fn sliding_sums(v: [f64], w: u64, least: u64, mean: bool) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(v.len())
+    // For the previous block: totals from each row to the block's end.
+    let tail_sum: Vec<f64> = [0.0 for _ in 0..std.num.min(w, v.len()) + 1]
+    let tail_n: Vec<f64> = [0.0 for _ in 0..tail_sum.len()]
+    let least = least.to_f64()
+    let start: u64 = 0
+    while start < v.len() {
+        let end = std.num.min(start + w, v.len())
+        let sum: f64 = 0.0
+        let n: f64 = 0.0
+        for i in start..end {
+            let x = v[i]
+            if x == x { sum = sum + x; n = n + 1.0 }
+            let k = i - start + 1
+            let all = tail_n[k] + n
+            let s = tail_sum[k] + sum
+            out.push(if all < least || (mean && all == 0.0) { std.f64.NAN } else if mean { s / all } else { s })
+        }
+        if end - start < w { break }
+        tail_sum[w] = 0.0
+        tail_n[w] = 0.0
+        for back in 1..w {
+            let k = w - back
+            let x = v[start + k]
+            let here = x == x
+            tail_sum[k] = tail_sum[k + 1] + (if here { x } else { 0.0 })
+            tail_n[k] = tail_n[k + 1] + (if here { 1.0 } else { 0.0 })
+        }
+        start = end
+    }
+    move out
+}
+/// Smallest or largest of the last `w` rows, by the same blocks.
+priv fn sliding_best(v: [f64], w: u64, least: u64, high: bool) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(v.len())
+    let flip: f64 = if high { -1.0 } else { 1.0 }
+    let worst = std.f64.INFINITY
+    let tail: Vec<f64> = [worst for _ in 0..std.num.min(w, v.len()) + 1]
+    let tail_n: Vec<u64> = [0 for _ in 0..tail.len()]
+    let start: u64 = 0
+    while start < v.len() {
+        let end = std.num.min(start + w, v.len())
+        let best = worst
+        let n: u64 = 0
+        for i in start..end {
+            let x = v[i] * flip
+            if x < best { best = x }
+            if x == x { n = n + 1 }
+            let k = i - start + 1
+            let all = tail_n[k] + n
+            out.push(if all < least || all == 0 { std.f64.NAN } else { (if tail[k] < best { tail[k] } else { best }) * flip })
+        }
+        if end - start < w { break }
+        tail[w] = worst
+        tail_n[w] = 0
+        for back in 1..w {
+            let k = w - back
+            let x = v[start + k] * flip
+            tail[k] = if x < tail[k + 1] { x } else { tail[k + 1] }
+            tail_n[k] = tail_n[k + 1] + (if x == x { 1 } else { 0 })
+        }
+        start = end
     }
     move out
 }
