@@ -80,6 +80,21 @@ test "exhaustive: joins of every pair of key columns of up to 3 rows" {
             let out = left.join(right, "k")?
             assert out.column("l")? == Column.I64(move want_l)
             assert out.column("r")? == Column.I64(move want_r)
+
+            let all_l: Vec<i64> = []
+            let all_r: Vec<f64> = []
+            for i in 0..p.len() {
+                let hits: u64 = 0
+                for j in 0..q.len() {
+                    if class[p[i]] == class[q[j]] { all_l.push(i.to_i64()); all_r.push(j.to_f64()); hits = hits + 1 }
+                }
+                if hits == 0 { all_l.push(i.to_i64()); all_r.push(std.f64.NAN) }
+            }
+            let kept = left.left_join(right, "k")?
+            assert kept.column("l")? == Column.I64(move all_l)
+            let r = kept.numbers("r")?
+            assert r.len() == all_r.len()
+            for i in 0..r.len() { assert alike(r[i], all_r[i]) }
         }
     }
 }

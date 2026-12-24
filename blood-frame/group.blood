@@ -142,6 +142,27 @@ priv fn concat(a: Column, b: Column, name: str) -> Column fails { Error } {
 /// Inner join on one column of the same type in both tables. Rows follow the left table, then
 /// the right. A right-hand column whose name is taken gets the suffix `_right`.
 pub fn Frame.join(f: Frame, other: Frame, on: str) -> Frame fails { Error } {
+    join_rows(f, other, on, false)?
+}
+
+/// Like `join`, but keeps left rows that have no match. Their right-hand cells are missing, so
+/// text becomes empty and an `i64` or `bool` column with gaps becomes `f64` with NaN.
+pub fn Frame.left_join(f: Frame, other: Frame, on: str) -> Frame fails { Error } {
+    join_rows(f, other, on, true)?
+}
+
+/// The values at `rows`, where `None` is a missing cell.
+priv fn take_or_missing(c: Column, rows: [Option<u64>]) -> Column {
+    let full = [r.unwrap_or(0) for r in rows if r.is_some()]
+    if full.len() == rows.len() { return take_rows(c, full) }
+    if c is .Str(v) {
+        return Column.Str([if r is .Some(i) { v[i].clone() } else { "" } for r in rows])
+    }
+    let v = c.numbers() ?? []
+    Column.F64([if r is .Some(i) { v[i] } else { std.f64.NAN } for r in rows])
+}
+
+priv fn join_rows(f: Frame, other: Frame, on: str, keep: bool) -> Frame fails { Error } {
     let li = index_of(f, on)?
     let ri = index_of(other, on)?
     let both = concat(f.cols[li], other.cols[ri], on)?
@@ -149,11 +170,15 @@ pub fn Frame.join(f: Frame, other: Frame, on: str) -> Frame fails { Error } {
     let buckets: Vec<Vec<u64>> = [[] for _ in 0..codes.len()]
     for r in 0..other.rows { buckets[codes[f.rows + r]].push(r) }
     let left: Vec<u64> = []
-    let right: Vec<u64> = []
+    let right: Vec<Option<u64>> = []
     for r in 0..f.rows {
+        if keep && buckets[codes[r]].is_empty() {
+            left.push(r)
+            right.push(.None)
+        }
         for m in buckets[codes[r]] {
             left.push(r)
-            right.push(m)
+            right.push(.Some(m))
         }
     }
     let out = pick_rows(f, left)
@@ -163,7 +188,7 @@ pub fn Frame.join(f: Frame, other: Frame, on: str) -> Frame fails { Error } {
         if position_of(out, name).is_some() { name.push("_right") }
         if position_of(out, name).is_some() { fail Error.DuplicateColumn { name: move name } }
         out.names.push(move name)
-        out.cols.push(take_rows(other.cols[i], right))
+        out.cols.push(take_or_missing(other.cols[i], right))
     }
     move out
 }

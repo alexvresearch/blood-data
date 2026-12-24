@@ -149,3 +149,14 @@ test "number sorting handles signs, zeros, infinities and NaN" {
     let b = Frame.new().with("b", .Bool([true, false, true]))?
     assert b.sort_by("b")?.column("b")? == Column.Bool([false, true, true])
 }
+
+test "left join keeps unmatched rows and only changes types when it must" {
+    let left = Frame.new().with("k", .Str(["a", "b"]))?
+    let right = Frame.new().with("k", .Str(["a"]))?.with("n", .I64([5]))?.with("s", .Str(["x"]))?
+    let out = left.left_join(right, "k")?
+    assert out.column("k")? == Column.Str(["a", "b"])
+    assert out.column("s")? == Column.Str(["x", ""])
+    let n = out.numbers("n")?
+    assert n[0] == 5.0 && n[1] != n[1]
+    assert left.head(1).left_join(right, "k")?.column("n")? == Column.I64([5])
+}

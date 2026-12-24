@@ -1,0 +1,109 @@
+/// Decision-tree classifier.
+namespace learn
+
+priv enum Node {
+    Leaf { label: u64 },
+    /// Rows with `x[feature] <= cut` go to node `left`, the rest to node `right`.
+    Split { feature: u64, cut: f64, left: u64, right: u64 },
+}
+
+pub struct Tree { priv nodes: Vec<Node>, priv cols: u64 }
+
+/// Fits a tree by choosing, at each node, the split with the lowest Gini impurity. Ties go to
+/// the earlier column, then the lower cut. Growth stops when a node holds one class, reaches
+/// `max_depth`, or cannot be split with `min_leaf` rows on both sides.
+pub fn fit_tree(x: nd.Array, labels: [u64], max_depth: u64 = 16, min_leaf: u64 = 1) -> Tree
+    fails { Error }
+{
+    let (rows, cols) = table(x)?
+    if labels.len() != rows { fail Error.BadLength { expected: rows, actual: labels.len() } }
+    if min_leaf == 0 { fail Error.BadOption { name: "min_leaf" } }
+    let names = labels.to_vec()
+    names.sort()
+    names.dedup()
+    let ids: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..names.len() { ids.insert(names[i], i) }
+    let class = [ids.lookup(l) ?? 0 for l in labels]
+    let t = Tree { nodes: [Node.Leaf { label: 0 }], cols }
+    // Each job is (node to fill, its depth, its rows).
+    let jobs: Vec<(u64, u64, Vec<u64>)> = [(0, 0, [i for i in 0..rows])]
+    while !jobs.is_empty() {
+        let (at, depth, here) = jobs.pop() ?? (0, 0, [])
+        let tally: Vec<u64> = [0u64 for _ in 0..names.len()]
+        for r in here { tally[class[r]] = tally[class[r]] + 1 }
+        let top: u64 = 0
+        for c in 0..tally.len() { if tally[c] > tally[top] { top = c } }
+        let best: Option<Cut> = .None
+        if tally[top] < here.len() && depth < max_depth {
+            best = best_cut(x.values(), cols, class, here, tally, min_leaf)
+        }
+        let .Some(cut) = best else {
+            t.nodes[at] = Node.Leaf { label: names[top] }
+            continue
+        }
+        let v = x.values()
+        let low = [r for r in here if v[r * cols + cut.feature] <= cut.at]
+        let high = [r for r in here if v[r * cols + cut.feature] > cut.at]
+        let left = t.nodes.len()
+        t.nodes.push(Node.Leaf { label: 0 })
+        t.nodes.push(Node.Leaf { label: 0 })
+        t.nodes[at] = Node.Split { feature: cut.feature, cut: cut.at, left, right: left + 1 }
+        jobs.push((left, depth + 1, move low))
+        jobs.push((left + 1, depth + 1, move high))
+    }
+    move t
+}
+
+@derive(Copy)
+priv struct Cut { feature: u64, at: f64, score: f64 }
+
+/// The split maximizing `sum(count^2) / size` over both sides, which minimizes Gini impurity.
+priv fn best_cut(v: [f64], cols: u64, class: [u64], here: [u64], tally: [u64], min_leaf: u64) -> Option<Cut> {
+    let best: Option<Cut> = .None
+    let n = here.len()
+    for f in 0..cols {
+        let order = [(v[r * cols + f], class[r]) for r in here]
+        std.slice.sort_by(mut order) { a, b =>
+            if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+        }
+        let low: Vec<u64> = [0u64 for _ in 0..tally.len()]
+        let high = tally.to_vec()
+        let low_sq: u64 = 0
+        let high_sq: u64 = 0
+        for c in tally { high_sq = high_sq + c * c }
+        for i in 1..n {
+            // Moving one row across changes a squared count by an odd number.
+            let c = order[i - 1].1
+            low_sq = low_sq + 2 * low[c] + 1
+            high_sq = high_sq - (2 * high[c] - 1)
+            low[c] = low[c] + 1
+            high[c] = high[c] - 1
+            let a = order[i - 1].0
+            let b = order[i].0
+            if a == b || i < min_leaf || n - i < min_leaf { continue }
+            let score = low_sq.to_f64() / i.to_f64() + high_sq.to_f64() / (n - i).to_f64()
+            if best is .Some(old) && score <= old.score + 1e-12 * n.to_f64() { continue }
+            // Halving first avoids overflow; rounding must not push the cut up to `b`.
+            let mid = a * 0.5 + b * 0.5
+            best = .Some(Cut { feature: f, at: if mid >= a && mid < b { mid } else { a }, score })
+        }
+    }
+    best
+}
+
+pub fn Tree.predict(t: Tree, x: nd.Array) -> Vec<u64> fails { Error } {
+    let (rows, cols) = table(x)?
+    if cols != t.cols { fail Error.BadLength { expected: t.cols, actual: cols } }
+    let v = x.values()
+    let out: Vec<u64> = Vec.with_capacity<u64>(rows)
+    for r in 0..rows {
+        let at: u64 = 0
+        loop {
+            match t.nodes[at] {
+                .Leaf { label } => { out.push(label); break }
+                .Split { feature, cut, left, right } => at = if v[r * cols + feature] <= cut { left } else { right },
+            }
+        }
+    }
+    move out
+}

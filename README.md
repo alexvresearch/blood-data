@@ -6,8 +6,8 @@ Early days: Blood is pre-alpha, and so is this.
 | Folder | Package | What it does |
 |---|---|---|
 | `blood-array` | `nd` | N-dimensional `f64` arrays: zero-copy views, broadcasting, reductions, matmul |
-| `blood-frame` | `df` | Typed tables: CSV, filter, sort, group-by, inner join |
-| `blood-learn` | `learn` | Linear, ridge and logistic regression, PCA, nearest neighbours, scaling, metrics |
+| `blood-frame` | `df` | Typed tables: CSV, filter, sort, group-by, inner and left joins |
+| `blood-learn` | `learn` | Linear, ridge and logistic regression, decision trees, PCA, nearest neighbours, scaling, metrics |
 | `blood-tensor` | `tensor` | Automatic gradients, cross-entropy, SGD and Adam |
 
 ```sh
@@ -33,5 +33,5 @@ What has and has not been checked is in [CORRECTNESS.md](CORRECTNESS.md).
 - Matmul uses whichever `blas.Blas` you provide; `blas.Ref` is a slow
   reference version, so use `blas.cblas` for real work.
 - Missing numbers are NaN, so an integer column with gaps becomes `f64`.
-- Joins are inner joins on one column. There are no tree models, and `linalg` is not public.
+- Joins match on one column. There are no random forests, and `linalg` is not public.
 - Everything except an external BLAS runs on one thread. Timings are in [BENCHMARKS.md](BENCHMARKS.md).

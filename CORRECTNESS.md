@@ -13,9 +13,10 @@ sizes no case is skipped. Beyond them, correctness is expected but not guarantee
 | Reading and writing one element | shapes up to 3x3x3, indices to one past each end | all |
 | Matmul, on `blas.Ref` and on the native BLAS | sizes 0 to 4, five memory layouts per side | 3,125 each |
 | Sorting a table, both directions | up to 5 rows of chosen edge-case values, each type | all |
-| Joins | up to 3 rows per side, 5 key values with NaN and both zeros | 24,336 |
+| Inner and left joins | up to 3 rows per side, 5 key values with NaN and both zeros | 24,336 |
 | Group-by aggregates | up to 4 rows, two keys, NaN values | all |
 | CSV writing and reading back | one or two cells of up to 3 awkward characters | all |
+| Decision trees: training fit, first cut, depth limit | every 3-class labelling of a 3x2 grid | 729 |
 | Gradients of add, subtract and multiply | pairs of shapes up to 3x3 | all |
 
 Checked by examples, reference answers or random data instead: regression, PCA, nearest
