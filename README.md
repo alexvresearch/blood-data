@@ -148,8 +148,8 @@ that is not there yet. A name that counts can still lack some of its options.
 |---|---:|
 | NumPy functions | 149 of 389 |
 | `numpy.linalg` | 19 of 32 |
-| pandas `DataFrame` | 153 of 204 |
-| pandas `Series` | 160 of 203 |
+| pandas `DataFrame` | 167 of 204 |
+| pandas `Series` | 171 of 203 |
 | pandas `Series.str` | 57 of 57 |
 | pandas `Series.dt` | 36 of 42 |
 | scikit-learn estimators | 207 of 207 |

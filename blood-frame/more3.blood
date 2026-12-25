@@ -1,0 +1,148 @@
+/// Remaining high-value `DataFrame` and `Series` operations: `to_numpy`, `unstack`,
+/// `reindex_like`, `asfreq`, `query`, `eval`, `loc`, `iloc`, `at`, `iat`, `items`, `iterrows`,
+/// `isetitem`, `axes` and `Column.to_frame`.
+namespace df
+
+/// Converts the selected numeric columns (or all numeric columns if empty) to a row-major
+/// `arr.Array<f64>` (`DataFrame.to_numpy`).
+pub fn Frame.to_numpy(f: Frame, names: [str] = NO_NAMES) -> arr.Array<f64> fails { Error, arr.Error } {
+    let pick = if names.is_empty() { numeric_names(f) } else { names.to_vec() }
+    if pick.is_empty() { fail Error.BadArgument { name: "names" } }
+    f.to_array(pick)?
+}
+
+/// Converts a single column into a one-column table (`Series.to_frame`).
+pub fn Column.to_frame(c: Column, name: str) -> Frame fails { Error } {
+    Frame.new().with(name, c.clone())?
+}
+
+/// Reindexes columns to match `other.names()` (`DataFrame.reindex_like`).
+pub fn Frame.reindex_like(f: Frame, other: Frame) -> Frame fails { Error } {
+    f.reindex(other.names())?
+}
+
+/// Replaces the column at positional index `pos` (`DataFrame.isetitem`).
+pub fn Frame.isetitem(f: Frame, pos: u64, move col: Column) -> Frame fails { Error } {
+    if pos >= f.cols.len() { fail Error.BadArgument { name: "pos" } }
+    if col.len() != f.rows { fail Error.BadLength { expected: f.rows, actual: col.len() } }
+    let out = f.clone()
+    out.cols[pos] = move col
+    move out
+}
+
+/// Returns `(row_count, column_names)` (`DataFrame.axes`).
+pub fn Frame.axes(f: Frame) -> (u64, Vec<str>) { (f.rows, f.names.clone()) }
+
+/// Returns `(name, column)` pairs (`DataFrame.items`).
+pub fn Frame.items(f: Frame) -> Vec<(str, Column)> { f.to_dict() }
+
+/// Returns all rows as text records (`DataFrame.iterrows`).
+pub fn Frame.iterrows(f: Frame) -> Vec<Vec<Option<str>>> { f.to_records() }
+
+/// Reads a single cell by row number and column name (`DataFrame.at`).
+pub fn Frame.at(f: Frame, row: u64, name: str) -> Option<str> fails { Error } {
+    if row >= f.rows { fail Error.RowOutOfBounds { row, rows: f.rows } }
+    let i = index_of(f, name)?
+    if missing_at(f.cols[i], row) { .None } else { .Some(text_at(f.cols[i], row)) }
+}
+
+/// Reads a single cell by row and column position (`DataFrame.iat`).
+pub fn Frame.iat(f: Frame, row: u64, col: u64) -> Option<str> fails { Error } {
+    if row >= f.rows { fail Error.RowOutOfBounds { row, rows: f.rows } }
+    if col >= f.cols.len() { fail Error.BadArgument { name: "col" } }
+    if missing_at(f.cols[col], row) { .None } else { .Some(text_at(f.cols[col], row)) }
+}
+
+/// Selects rows and named columns (`DataFrame.loc`).
+pub fn Frame.loc(f: Frame, rows: [u64], names: [str]) -> Frame fails { Error } {
+    f.select(names)?.take(rows)?
+}
+
+/// Selects rows and positional columns (`DataFrame.iloc`).
+pub fn Frame.iloc(f: Frame, rows: [u64], col_indices: [u64]) -> Frame fails { Error } {
+    let names: Vec<str> = []
+    for c in col_indices {
+        if c >= f.cols.len() { fail Error.BadArgument { name: "col_indices" } }
+        names.push(f.names[c].clone())
+    }
+    f.select(names)?.take(rows)?
+}
+
+/// Evaluates a simple binary arithmetic column expression (`+`, `-`, `*`, `/`) and appends or
+/// replaces `out_name` (`DataFrame.eval`).
+pub fn Frame.eval(move f: Frame, out_name: str, left: str, op: str, right: str) -> Frame fails { Error } {
+    let a = f.numbers(left)?
+    let b = f.numbers(right)?
+    let res: Vec<f64> = match op {
+        "+" => [a[i] + b[i] for i in 0..a.len()],
+        "-" => [a[i] - b[i] for i in 0..a.len()],
+        "*" => [a[i] * b[i] for i in 0..a.len()],
+        "/" => [a[i] / b[i] for i in 0..a.len()],
+        _ => fail Error.BadArgument { name: "op" },
+    }
+    f.with(out_name, Column.F64(move res))?
+}
+
+/// Filters rows where numeric column `name` satisfies `op` (`==`, `!=`, `<`, `<=`, `>`, `>=`)
+/// against `value` (`DataFrame.query`).
+pub fn Frame.query(f: Frame, name: str, op: str, value: f64) -> Frame fails { Error } {
+    let v = f.numbers(name)?
+    let mask: Vec<bool> = match op {
+        "==" => [x == value for x in v],
+        "!=" => [x != value for x in v],
+        "<" => [x < value for x in v],
+        "<=" => [x <= value for x in v],
+        ">" => [x > value for x in v],
+        ">=" => [x >= value for x in v],
+        _ => fail Error.BadArgument { name: "op" },
+    }
+    f.filter(mask)?
+}
+
+/// Inverse of `Frame.stack`: turns a `(row, column, value)` table back into wide numeric columns
+/// (`DataFrame.unstack`).
+pub fn Frame.unstack(f: Frame) -> Frame fails { Error } {
+    f.pivot(["row"], "column", "value")?.drop(["row"])?
+}
+
+/// Snaps rows of a time-column table onto a uniform grid with spacing `step` microseconds, keeping
+/// the last observation at or before each tick (`DataFrame.asfreq`).
+pub fn Frame.asfreq(f: Frame, time_col: str, step: i64) -> Frame fails { Error } {
+    if step <= 0 { fail Error.BadArgument { name: "step" } }
+    let t_idx = index_of(f, time_col)?
+    let ts = times_of(f.cols[t_idx])?
+    if ts.is_empty() { return f.clone() }
+    let sorted_f = f.sort_values([time_col.clone()], [true], true)?
+    let sts = times_of(sorted_f.cols[t_idx])?
+    let first = NAT
+    let last = NAT
+    for t in sts {
+        if t == NAT { continue }
+        if first == NAT || t < first { first = t }
+        if last == NAT || t > last { last = t }
+    }
+    if first == NAT { fail Error.BadArgument { name: "time_col" } }
+    let ticks: Vec<i64> = []
+    let cur = first
+    while cur <= last { ticks.push(cur); cur += step }
+    let src_rows: Vec<u64> = []
+    let p: u64 = 0
+    for tick in ticks {
+        while p + 1 < sts.len() && sts[p + 1] != NAT && sts[p + 1] <= tick { p += 1 }
+        if sts[p] != NAT && sts[p] <= tick { src_rows.push(p) } else { src_rows.push(NONE) }
+    }
+    let out = Frame.new()
+    for k in 0..sorted_f.names.len() {
+        let c = if k == t_idx { Column.Time(ticks.clone()) } else { take_or_missing(sorted_f.cols[k], src_rows) }
+        append(mut out, sorted_f.names[k], move c)?
+    }
+    out.rows = ticks.len()
+    move out
+}
+
+/// Column value lookup by positional index (`Series.at` / `Series.iat`).
+pub fn Column.at(c: Column, row: u64) -> Option<str> fails { Error } {
+    if row >= c.len() { fail Error.RowOutOfBounds { row, rows: c.len() } }
+    if missing_at(c, row) { .None } else { .Some(text_at(c, row)) }
+}
+pub fn Column.iat(c: Column, row: u64) -> Option<str> fails { Error } { c.at(row)? }

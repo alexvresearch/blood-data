@@ -334,3 +334,32 @@ test "dt helpers and frame info, ewm, records, stack, align, combine, asof" {
     let comb = f.combine<Error>(g) { c1, c2 => c1.combine_first(c2)? }?
     assert comb.names() == ["a", "b", "c"]
 }
+
+test "to_numpy, unstack, asfreq, query, eval, loc, iloc, at, iat and to_frame" {
+    let f = Frame.new()
+        .with("a", .F64([1.0, 2.0, 3.0]))?
+        .with("b", .F64([10.0, 20.0, 30.0]))?
+    let np = f.to_numpy()?
+    assert np.shape() == [3, 2] && np.values()[0] == 1.0 && np.values()[5] == 30.0
+    assert Column.I64([5, 6]).to_frame("z")?.names() == ["z"]
+    let ev = f.clone().eval("c", "a", "+", "b")?
+    assert ev.numbers("c")? == [11.0, 22.0, 33.0]
+    let q = f.query("a", ">=", 2.0)?
+    assert q.rows() == 2 && q.numbers("b")? == [20.0, 30.0]
+    assert f.at(1, "b")? == .Some("20.0") && f.iat(2, 0)? == .Some("3.0")
+    assert f.loc([0, 2], ["b"])?.numbers("b")? == [10.0, 30.0]
+    assert f.iloc([1], [1])?.numbers("b")? == [20.0]
+    assert f.isetitem(0, .F64([9.0, 8.0, 7.0]))?.numbers("a")? == [9.0, 8.0, 7.0]
+    assert f.axes().0 == 3 && f.items().len() == 2 && f.iterrows().len() == 3
+    let st = f.stack(false)?
+    let wide = st.unstack()?
+    assert wide.rows() == 3 && wide.names() == ["a", "b"]
+    let other = Frame.new().with("b", .F64([1.0, 2.0, 3.0]))?.with("d", .F64([4.0, 5.0, 6.0]))?
+    assert f.reindex_like(other)?.names() == ["b", "d"]
+    let tf = Frame.new()
+        .with("t", .Time([0, 2 * SECOND]))?
+        .with("v", .F64([10.0, 30.0]))?
+    let af = tf.asfreq("t", SECOND)?
+    assert af.rows() == 3 && af.numbers("v")? == [10.0, 10.0, 30.0]
+    assert Column.I64([7, 8]).at(1)? == .Some("8")
+}
