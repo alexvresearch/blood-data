@@ -469,3 +469,40 @@ test "loads a real safetensors file written by Python safetensors" {
     assert g.values(w)?.to_vec() == [1.0, -2.5, 3.25, 0.0]
     assert g.values(b)?.to_vec() == [0.5, -1.5]
 }
+
+test "sparse adam, lu solve, special math, scatter, layers and predicates" {
+    provide { blas.Ref } {
+        let g = Graph.new(1)
+        let w = g.parameter("w", [2.0, -3.0], [2])?
+        let (ll, ly) = lazy_linear(mut g, "ll", g.tensor([1.0, 2.0, 3.0, 4.0], [2, 2])?, 3)?
+        assert g.shape(ly)? == [2, 3] && g.shape(ll.weight)? == [3, 2]
+        let x4 = g.reshape(g.linspace(0.0, 1.0, 16), [1, 1, 4, 4])?
+        assert g.shape(CrossMapLRN { size: 3 }.forward(mut g, x4)?)? == [1, 1, 4, 4]
+        assert g.shape(FractionalMaxPool { output_h: 2, output_w: 2 }.forward(mut g, x4)?)? == [1, 1, 2, 2]
+        let opt = SparseAdam.new(g, [w], 0.1)?
+        g.backward_from(w, [1.0, 0.0])?
+        opt.step(mut g)?
+        assert wide(g.values(w)?[0]) < 2.0 && wide(g.values(w)?[1]) == -3.0
+        // LU solve
+        let a = g.tensor([2.0, 1.0, 1.0, 3.0], [2, 2])?
+        let b = g.tensor([5.0, 10.0], [2])?
+        let (lu, piv) = g.lu(a)?
+        let sol = g.lu_solve(b, lu, piv)?
+        assert near(wide(g.values(sol)?[0]), 1.0, 1e-4) && near(wide(g.values(sol)?[1]), 3.0, 1e-4)
+        // Special math & predicates
+        assert g.values(g.gcd(g.tensor([12.0, 18.0], [2])?, g.tensor([8.0, 24.0], [2])?)?)?.to_vec() == [4.0, 6.0]
+        assert g.values(g.lcm(g.tensor([4.0, 6.0], [2])?, g.tensor([6.0, 8.0], [2])?)?)?.to_vec() == [12.0, 24.0]
+        assert near(wide(g.values(g.igamma(g.tensor([1.0], [1])?, g.tensor([1.0], [1])?)?)?[0]), 0.6321205588, 1e-5)
+        assert near(wide(g.values(g.igammac(g.tensor([1.0], [1])?, g.tensor([1.0], [1])?)?)?[0]), 0.3678794412, 1e-5)
+        assert near(wide(g.values(g.polygamma(1, g.tensor([1.0], [1])?)?)?[0]), 1.6449340668, 1e-4)
+        let d = g.dist(g.tensor([0.0, 0.0], [2])?, g.tensor([3.0, 4.0], [2])?, 2.0)?
+        assert near(g.item(d)?, 5.0, 1e-5)
+        let ds = g.diagonal_scatter(a, g.tensor([9.0, 8.0], [2])?)?
+        assert g.values(ds)?.to_vec() == [9.0, 1.0, 1.0, 8.0]
+        let ms = g.masked_scatter(a, [true, false, false, true], g.tensor([7.0, 6.0], [2])?)?
+        assert g.values(ms)?.to_vec() == [7.0, 1.0, 1.0, 6.0]
+        assert g.is_floating_point(a)? && g.is_contiguous(a)? && g.is_signed(a)? && !g.is_neg(a)?
+        assert g.unsafe_chunk(a, 2)?.len() == 2 && g.unsafe_split(a, 1)?.len() == 2
+        assert g.tolist(g.zero(b)?)? == [0.0, 0.0] && g.tolist(g.fill(b, 3.0)?)? == [3.0, 3.0]
+    }
+}

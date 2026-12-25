@@ -775,4 +775,12 @@ if __name__ == "__main__":
     spd = spd @ spd.t() + 2.0 * torch.eye(3, dtype=torch.float64)
     L = torch.linalg.cholesky(spd)
     plain("cholesky_inverse", [], [L], lambda x: flat([torch.cholesky_inverse(x)]))
+    # --- Batch D ops checked against PyTorch 2.16.0 ---
+    pa = x_([2, 3], 3).abs() + 0.5
+    pb = x_([2, 3], 3).abs() + 0.2
+    case("positive", [], [pa], lambda x: torch.positive(x))
+    case("dist", [2.0], [pa, pb], lambda x, y: torch.dist(x, y, 2.0))
+    plain("igamma", [], [pa, pb], lambda x, y: flat([torch.special.gammainc(x, y)]), 1e-6)
+    plain("igammac", [], [pa, pb], lambda x, y: flat([torch.special.gammaincc(x, y)]), 1e-6)
+    plain("polygamma", [1], [pa], lambda x: flat([torch.special.polygamma(1, x)]), 1e-5)
     print("\n".join(OUT))

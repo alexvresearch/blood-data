@@ -104,7 +104,7 @@ LDA and QDA divide by the number of rows, as scikit-learn 1.10 does; earlier ver
 ## `torch` against PyTorch
 
 `conformance/torch_reference.py` records answers from PyTorch 2.16.0 on the CPU, and `conform` replays them
-through `torch` and `torch64`: all 4,901 cases match in both. For most operations a case covers the result and
+through `torch` and `torch64`: all 4,906 cases match in both. For most operations a case covers the result and
 the gradient of every input. Expected numbers are always PyTorch's in 64 bits; each line holds one
 tolerance for 64 bits, mostly 1e-9, and a looser one for 32 bits, mostly 2e-4 and up to 5e-2 for
 matrix inverses. Fourteen more recordings from other random seeds, 68,000 cases, also matched in both, apart from one

@@ -109,6 +109,7 @@ fn more_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<Vec<tor
         "logaddexp2" => g.logaddexp2(x, q.ts[1])?, "float_power" => g.float_power(x, q.ts[1])?, "ldexp" => g.ldexp(x, q.ts[1])?,
         "scaled_addmm" => g.scaled_addmm(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, num_one_f64(q, 1)?)?,
         "sum_to_size" => g.sum_to_size(x, nats_one_f64(q, 0)?)?,
+        "positive" => g.positive(x)?, "dist" => g.dist(x, q.ts[1], num_one_f64(q, 0)?)?,
         _ => return .None,
     }])
 }
@@ -294,6 +295,9 @@ fn numbers_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<Vec<
         }
         "i0" => wide_one_f64(g.values(g.i0(q.ts[0])?)?),
         "cholesky_inverse" => wide_one_f64(g.values(g.cholesky_inverse(q.ts[0])?)?),
+        "igamma" => wide_one_f64(g.values(g.igamma(q.ts[0], q.ts[1])?)?),
+        "igammac" => wide_one_f64(g.values(g.igammac(q.ts[0], q.ts[1])?)?),
+        "polygamma" => wide_one_f64(g.values(g.polygamma(num_one_f64(q, 0)?.to_u64(), q.ts[0])?)?),
         "plateau" => {
             let ms = wide_one_f64(g.values(q.ts[0])?)
             let p = g.parameter("p", [0.0], [1])?

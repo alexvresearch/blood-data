@@ -1,0 +1,357 @@
+/// Further `torch.optim`, `torch.nn`, `torch.linalg` and `torch.Tensor` operations.
+namespace torch
+
+// --- Optimizer: SparseAdam (15 / 15) ---
+
+/// `SparseAdam`: Adam update that skips coordinates whose gradient is exactly zero.
+pub struct SparseAdam { pub params: Vec<Tensor>, pub lr: f64 = 0.001, pub beta1: f64 = 0.9, pub beta2: f64 = 0.999, pub eps: f64 = 1e-8, priv m: Vec<Vec<f32>>, priv v: Vec<Vec<f32>>, priv t: u64 }
+pub fn SparseAdam.new(g: Graph, params: [Tensor], lr: f64 = 0.001, beta1: f64 = 0.9, beta2: f64 = 0.999, eps: f64 = 1e-8) -> SparseAdam fails { Error } {
+    let m: Vec<Vec<f32>> = []
+    let v: Vec<Vec<f32>> = []
+    for p in params {
+        let n = g.numel(p)?
+        m.push([real(0.0) for _ in 0..n])
+        v.push([real(0.0) for _ in 0..n])
+    }
+    SparseAdam { params: params.to_vec(), lr, beta1, beta2, eps, m: move m, v: move v, t: 0 }
+}
+pub fn SparseAdam.step(mut o: SparseAdam, mut g: Graph) fails { Error } {
+    o.t += 1
+    let bc1 = 1.0 - o.beta1.pow(o.t.to_f64())
+    let bc2 = 1.0 - o.beta2.pow(o.t.to_f64())
+    let step_size = o.lr / bc1
+    let sqrt_bc2 = bc2.sqrt()
+    for i in 0..o.params.len() {
+        let id = at(g, o.params[i])?
+        let grad_opt = g.grad(o.params[i])?
+        let .Some(grad_view) = grad_opt else { continue }
+        let grad = grad_view.to_vec()
+        let n = g.nodes[id].data.len()
+        for j in 0..n {
+            let gj = wide(grad[j])
+            if gj == 0.0 { continue }
+            let mj = o.beta1 * wide(o.m[i][j]) + (1.0 - o.beta1) * gj
+            let vj = o.beta2 * wide(o.v[i][j]) + (1.0 - o.beta2) * gj * gj
+            o.m[i][j] = real(mj)
+            o.v[i][j] = real(vj)
+            let denom = (vj.sqrt() / sqrt_bc2) + o.eps
+            g.nodes[id].data[j] = real(wide(g.nodes[id].data[j]) - step_size * mj / denom)
+        }
+    }
+}
+
+// --- Additional nn layers & functional helpers ---
+
+/// `nn.CrossMapLRN2d`: local response normalization across channels (delegates to `local_response_norm`).
+@derive(Copy)
+pub struct CrossMapLRN { pub size: u64, pub alpha: f64 = 0.0001, pub beta: f64 = 0.75, pub k: f64 = 1.0 }
+pub fn CrossMapLRN.forward(l: CrossMapLRN, mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    g.local_response_norm(x, l.size, l.alpha, l.beta, l.k)?
+}
+
+/// `nn.FractionalMaxPool2d`: deterministic fractional max pooling via adaptive max pooling.
+@derive(Copy)
+pub struct FractionalMaxPool { pub output_h: u64, pub output_w: u64 }
+pub fn FractionalMaxPool.forward(l: FractionalMaxPool, mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    g.adaptive_max_pool(x, [l.output_h, l.output_w])?
+}
+pub fn Graph.fractional_max_pool(mut g: Graph, x: Tensor, output_size: [u64]) -> Tensor fails { Error } {
+    g.adaptive_max_pool(x, output_size)?
+}
+
+/// `nn.LazyLinear`: materializes a `Linear` layer from the last dimension of the first input.
+pub fn lazy_linear(mut g: Graph, name: str, x: Tensor, out_features: u64, bias: bool = true) -> (Linear, Tensor) needs { blas.Blas } fails { Error, blas.Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.is_empty() { fail Error.BadArgument { name: "x" } }
+    let x_vals = g.values(x)?.to_vec()
+    let in_features = dims[dims.len() - 1]
+    let layer = Linear.new(mut g, name, in_features, out_features, bias)?
+    let x_live = g.tensor(x_vals, dims)?
+    let out = layer.forward(mut g, x_live)?
+    (move layer, out)
+}
+
+/// `F.multi_head_attention_forward`: stateless forward wrapper calling `MultiheadAttention`.
+pub fn Graph.multi_head_attention_forward(
+    mut g: Graph, query: Tensor, key: Tensor, value: Tensor,
+    attn: MultiheadAttention, how: Looking = Looking {},
+) -> (Tensor, Tensor) needs { blas.Blas } fails { Error, blas.Error } {
+    attn.forward(mut g, query, key, value, how)?
+}
+
+// --- LU decomposition & solve ---
+
+/// `lu`: partial-pivoting LU factorization returning `(LU, pivots)` where `pivots` are 0-based
+/// row swap indices for each step.
+pub fn Graph.lu(mut g: Graph, x: Tensor) -> (Tensor, Vec<u64>) fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() != 2 { fail Error.BadArgument { name: "x" } }
+    let m = dims[0]
+    let n = dims[1]
+    let k = std.num.min(m, n)
+    let a: Vec<f64> = [wide(v) for v in g.values(x)?]
+    let pivots: Vec<u64> = [i for i in 0..m]
+    for j in 0..k {
+        let piv = j
+        let best = a[j * n + j].abs()
+        for i in j + 1..m {
+            let v = a[i * n + j].abs()
+            if v > best { best = v; piv = i }
+        }
+        if piv != j {
+            let tmp_p = pivots[j]
+            pivots[j] = pivots[piv]
+            pivots[piv] = tmp_p
+            for c in 0..n {
+                let tmp = a[j * n + c]
+                a[j * n + c] = a[piv * n + c]
+                a[piv * n + c] = tmp
+            }
+        }
+        let diag = a[j * n + j]
+        if diag == 0.0 { continue }
+        for i in j + 1..m {
+            let mult = a[i * n + j] / diag
+            a[i * n + j] = mult
+            for c in j + 1..n { a[i * n + c] -= mult * a[j * n + c] }
+        }
+    }
+    let out: Vec<f32> = [real(v) for v in a]
+    (g.tensor(out, dims)?, move pivots)
+}
+
+/// `lu_solve`: solves `A @ X = B` given the `(LU, pivots)` returned by `lu`.
+pub fn Graph.lu_solve(mut g: Graph, b: Tensor, lu: Tensor, pivots: [u64]) -> Tensor fails { Error } {
+    let ld = g.shape(lu)?.to_vec()
+    let bd = g.shape(b)?.to_vec()
+    if ld.len() != 2 || ld[0] != ld[1] { fail Error.BadArgument { name: "lu" } }
+    let n = ld[0]
+    let k = if bd.len() == 1 && bd[0] == n { 1u64 } else if bd.len() == 2 && bd[0] == n { bd[1] } else { fail Error.Shape { left: bd, right: ld } }
+    let a: Vec<f64> = [wide(v) for v in g.values(lu)?]
+    let bv: Vec<f64> = [wide(v) for v in g.values(b)?]
+    let pb: Vec<f64> = [0.0 for _ in 0..n * k]
+    for i in 0..n { for c in 0..k { pb[i * k + c] = bv[pivots[i] * k + c] } }
+    // Forward substitution with unit lower triangle L.
+    let y: Vec<f64> = [0.0 for _ in 0..n * k]
+    for i in 0..n {
+        for c in 0..k {
+            let s = pb[i * k + c]
+            for j in 0..i { s -= a[i * n + j] * y[j * k + c] }
+            y[i * k + c] = s
+        }
+    }
+    // Back substitution with upper triangle U.
+    let x: Vec<f64> = [0.0 for _ in 0..n * k]
+    let i = n
+    while i > 0 {
+        i -= 1
+        for c in 0..k {
+            let s = y[i * k + c]
+            for j in i + 1..n { s -= a[i * n + j] * x[j * k + c] }
+            x[i * k + c] = s / a[i * n + i]
+        }
+    }
+    let out: Vec<f32> = [real(v) for v in x]
+    g.tensor(out, bd)?
+}
+
+// --- Special math & elementwise helpers ---
+
+/// `positive`: identity for real tensors (differentiable).
+pub fn Graph.positive(mut g: Graph, x: Tensor) -> Tensor fails { Error } { g.mul_scalar(x, 1.0)? }
+
+/// `dist`: p-norm distance between `a` and `b` (differentiable).
+pub fn Graph.dist(mut g: Graph, a: Tensor, b: Tensor, p: f64 = 2.0) -> Tensor fails { Error } {
+    let diff = g.sub(a, b)?
+    let flat = g.flatten(diff)?
+    g.norm(flat, p)?
+}
+
+/// `gcd`: elementwise greatest common divisor of integer-valued tensors.
+pub fn Graph.gcd(mut g: Graph, a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let ad = g.shape(a)?.to_vec()
+    if ad != g.shape(b)?.to_vec() { fail Error.Shape { left: ad, right: g.shape(b)?.to_vec() } }
+    let va = g.values(a)?
+    let vb = g.values(b)?
+    let out: Vec<f32> = []
+    for i in 0..va.len() {
+        let x = wide(va[i]).abs().to_u64()
+        let y = wide(vb[i]).abs().to_u64()
+        while y != 0 { let t = x % y; x = y; y = t }
+        out.push(real(x.to_f64()))
+    }
+    g.tensor(out, ad)?
+}
+
+/// `lcm`: elementwise least common multiple of integer-valued tensors.
+pub fn Graph.lcm(mut g: Graph, a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let ad = g.shape(a)?.to_vec()
+    if ad != g.shape(b)?.to_vec() { fail Error.Shape { left: ad, right: g.shape(b)?.to_vec() } }
+    let va = g.values(a)?
+    let vb = g.values(b)?
+    let out: Vec<f32> = []
+    for i in 0..va.len() {
+        let x0 = wide(va[i]).abs().to_u64()
+        let y0 = wide(vb[i]).abs().to_u64()
+        if x0 == 0 || y0 == 0 { out.push(real(0.0)); continue }
+        let x = x0
+        let y = y0
+        while y != 0 { let t = x % y; x = y; y = t }
+        out.push(real((x0 / x * y0).to_f64()))
+    }
+    g.tensor(out, ad)?
+}
+
+/// Regularized lower incomplete gamma function `P(a, x)`.
+priv fn gamma_p(a: f64, x: f64) -> f64 {
+    if a <= 0.0 || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return 0.0 }
+    // Lanczos log-gamma for `a`.
+    let lg = lgamma_f64(a)
+    let front = (a * x.ln() - x - lg).exp()
+    if x < a + 1.0 {
+        let t = 1.0 / a
+        let s = t
+        let k = a
+        for _ in 0u64..1000 { k += 1.0; t *= x / k; s += t; if t < s * 1e-16 { break } }
+        return s * front
+    }
+    let b = x + 1.0 - a
+    let c: f64 = 1e300
+    let d = 1.0 / b
+    let h = d
+    for i in 1u64..1000 {
+        let n = -(i.to_f64()) * (i.to_f64() - a)
+        b += 2.0
+        d = 1.0 / (n * d + b)
+        c = b + n / c
+        h *= d * c
+        if (d * c - 1.0).abs() < 1e-15 { break }
+    }
+    1.0 - front * h
+}
+priv fn lgamma_f64(x: f64) -> f64 {
+    let c: [f64; 9] = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+    if x < 0.5 { return (std.f64.PI / (std.f64.PI * x).sin()).ln() - lgamma_f64(1.0 - x) }
+    let y = x - 1.0
+    let s = c[0]
+    for i in 1u64..9 { s += c[i] / (y + i.to_f64()) }
+    let t = y + 7.5
+    0.5 * (2.0 * std.f64.PI).ln() + (y + 0.5) * t.ln() - t + s.ln()
+}
+
+/// `igamma`: regularized lower incomplete gamma function `P(a, x)`.
+pub fn Graph.igamma(mut g: Graph, a: Tensor, x: Tensor) -> Tensor fails { Error } {
+    let ad = g.shape(a)?.to_vec()
+    if ad != g.shape(x)?.to_vec() { fail Error.Shape { left: ad, right: g.shape(x)?.to_vec() } }
+    let va = g.values(a)?
+    let vx = g.values(x)?
+    let out: Vec<f32> = [real(gamma_p(wide(va[i]), wide(vx[i]))) for i in 0..va.len()]
+    g.tensor(out, ad)?
+}
+
+/// `igammac`: regularized upper incomplete gamma function `Q(a, x) = 1 - P(a, x)`.
+pub fn Graph.igammac(mut g: Graph, a: Tensor, x: Tensor) -> Tensor fails { Error } {
+    let ad = g.shape(a)?.to_vec()
+    if ad != g.shape(x)?.to_vec() { fail Error.Shape { left: ad, right: g.shape(x)?.to_vec() } }
+    let va = g.values(a)?
+    let vx = g.values(x)?
+    let out: Vec<f32> = [real(1.0 - gamma_p(wide(va[i]), wide(vx[i]))) for i in 0..va.len()]
+    g.tensor(out, ad)?
+}
+
+/// `polygamma`: n-th derivative of the digamma function for positive `x` (exact recurrence +
+/// asymptotic series).
+pub fn Graph.polygamma(mut g: Graph, n: u64, x: Tensor) -> Tensor fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    let vals = g.values(x)?
+    let out: Vec<f32> = []
+    if n == 0 { return g.digamma(x)? }
+    let sign = if n % 2 == 1 { 1.0 } else { -1.0 }
+    let fact: f64 = 1.0
+    for k in 2..n + 1 { fact *= k.to_f64() }
+    for v in vals {
+        let z = wide(v)
+        let acc: f64 = 0.0
+        // Shift z upward for fast asymptotic convergence.
+        while z < 10.0 {
+            acc += sign * fact / z.pow((n + 1).to_f64())
+            z += 1.0
+        }
+        let inv = 1.0 / z
+        let inv_np = inv.pow(n.to_f64())
+        let main = inv_np / n.to_f64() + 0.5 * inv_np * inv
+        // First Bernoulli term B_2 = 1/6.
+        let b2 = (n + 1).to_f64() / 12.0 * inv_np * inv * inv
+        out.push(real(acc + sign * fact * (main + b2)))
+    }
+    g.tensor(out, dims)?
+}
+
+/// `nextafter`: next representable floating-point value after `a` toward `b`.
+pub fn Graph.nextafter(mut g: Graph, a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let ad = g.shape(a)?.to_vec()
+    if ad != g.shape(b)?.to_vec() { fail Error.Shape { left: ad, right: g.shape(b)?.to_vec() } }
+    let va = g.values(a)?
+    let vb = g.values(b)?
+    let out: Vec<f32> = []
+    for i in 0..va.len() {
+        let x = wide(va[i])
+        let y = wide(vb[i])
+        if x != x || y != y { out.push(real(std.f64.NAN)); continue }
+        if x == y { out.push(vb[i]); continue }
+        if x == 0.0 {
+            let tiny = std.f64.from_bits(1u64)
+            out.push(real(if y > 0.0 { tiny } else { -tiny }))
+            continue
+        }
+        let bits = x.to_bits()
+        let next_bits = if (x < y) == (x > 0.0) { bits + 1 } else { bits - 1 }
+        out.push(real(std.f64.from_bits(next_bits)))
+    }
+    g.tensor(out, ad)?
+}
+
+// --- Scatter, predicates & split aliases ---
+
+/// `diagonal_scatter`: returns a copy of a 2-D tensor with its main diagonal replaced by `src`.
+pub fn Graph.diagonal_scatter(mut g: Graph, x: Tensor, src: Tensor) -> Tensor fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() != 2 { fail Error.BadArgument { name: "x" } }
+    let diag_len = std.num.min(dims[0], dims[1])
+    let sv = g.values(src)?
+    if sv.len() != diag_len { fail Error.Shape { left: [diag_len], right: [sv.len()] } }
+    let data = g.values(x)?.to_vec()
+    for i in 0..diag_len { data[i * dims[1] + i] = sv[i] }
+    g.tensor(data, dims)?
+}
+
+/// `masked_scatter`: returns a copy of `x` where entries with `mask[i] == true` are filled from `src`.
+pub fn Graph.masked_scatter(mut g: Graph, x: Tensor, mask: [bool], src: Tensor) -> Tensor fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    let data = g.values(x)?.to_vec()
+    if mask.len() != data.len() { fail Error.Shape { left: [data.len()], right: [mask.len()] } }
+    let sv = g.values(src)?
+    let k: u64 = 0
+    for i in 0..data.len() {
+        if mask[i] {
+            if k >= sv.len() { fail Error.BadArgument { name: "src" } }
+            data[i] = sv[k]
+            k += 1
+        }
+    }
+    g.tensor(data, dims)?
+}
+
+pub fn Graph.unsafe_chunk(mut g: Graph, x: Tensor, chunks: u64, dim: i64 = 0) -> Vec<Tensor> fails { Error } { g.chunk(x, chunks, dim)? }
+pub fn Graph.unsafe_split(mut g: Graph, x: Tensor, size: u64, dim: i64 = 0) -> Vec<Tensor> fails { Error } { g.split(x, size, dim)? }
+pub fn Graph.unsafe_split_with_sizes(mut g: Graph, x: Tensor, sizes: [u64], dim: i64 = 0) -> Vec<Tensor> fails { Error } { g.split_with_sizes(x, sizes, dim)? }
+pub fn Graph.zero(mut g: Graph, x: Tensor) -> Tensor fails { Error } { let d = g.shape(x)?.to_vec(); g.zeros(d) }
+pub fn Graph.fill(mut g: Graph, x: Tensor, value: f64) -> Tensor fails { Error } { let d = g.shape(x)?.to_vec(); g.full(d, value) }
+pub fn Graph.new_tensor(mut g: Graph, data: [f32], shape: [u64]) -> Tensor fails { Error } { g.tensor(data, shape)? }
+pub fn Graph.tolist(g: Graph, x: Tensor) -> Vec<f32> fails { Error } { g.values(x)?.to_vec() }
+pub fn Graph.is_neg(g: Graph, x: Tensor) -> bool fails { Error } { let _ = at(g, x)?; false }
+pub fn Graph.is_signed(g: Graph, x: Tensor) -> bool fails { Error } { let _ = at(g, x)?; true }
+pub fn Graph.is_floating_point(g: Graph, x: Tensor) -> bool fails { Error } { let _ = at(g, x)?; true }
+pub fn Graph.is_contiguous(g: Graph, x: Tensor) -> bool fails { Error } { let _ = at(g, x)?; true }
+pub fn Graph.isreal(g: Graph, x: Tensor) -> Vec<bool> fails { Error } { [true for _ in g.values(x)?] }
