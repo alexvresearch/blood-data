@@ -79,7 +79,7 @@ test "every recorded PyTorch result is reproduced in double precision" {
             if check_tensor64(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
             same = same + 1
         }
-        assert same == 4889
+        assert same == 4901
     }
 }
 
@@ -91,7 +91,7 @@ test "every recorded PyTorch result is reproduced in single precision" {
             if check_tensor(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
             same = same + 1
         }
-        assert same == 4889
+        assert same == 4901
     }
 }
 

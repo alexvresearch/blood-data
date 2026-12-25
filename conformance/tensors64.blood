@@ -106,6 +106,9 @@ fn more_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<Vec<tor
         "grid_sample" => g.grid_sample(x, q.ts[1], text_one_f64(q, 0) == "nearest", match text_one_f64(q, 1) { "border" => .Border, "reflection" => .Reflection, _ => .Zeros }, yes_one_f64(q, 2))?,
         "fliplr" => g.fliplr(x)?, "flipud" => g.flipud(x)?, "diagflat" => g.diagflat(x, int_one_f64(q, 0)?)?,
         "inner" => g.inner(x, q.ts[1])?, "vdot" => g.vdot(x, q.ts[1])?, "true_divide" => g.true_divide(x, q.ts[1])?,
+        "logaddexp2" => g.logaddexp2(x, q.ts[1])?, "float_power" => g.float_power(x, q.ts[1])?, "ldexp" => g.ldexp(x, q.ts[1])?,
+        "scaled_addmm" => g.scaled_addmm(x, q.ts[1], q.ts[2], num_one_f64(q, 0)?, num_one_f64(q, 1)?)?,
+        "sum_to_size" => g.sum_to_size(x, nats_one_f64(q, 0)?)?,
         _ => return .None,
     }])
 }
@@ -289,6 +292,8 @@ fn numbers_one_f64(op: str, mut g: torch64.Graph, q: Ask_one_f64) -> Option<Vec<
             for _ in 0..num_one_f64(q, 1)?.to_u64() { out.push(o.lr); s.step(mut o) }
             move out
         }
+        "i0" => wide_one_f64(g.values(g.i0(q.ts[0])?)?),
+        "cholesky_inverse" => wide_one_f64(g.values(g.cholesky_inverse(q.ts[0])?)?),
         "plateau" => {
             let ms = wide_one_f64(g.values(q.ts[0])?)
             let p = g.parameter("p", [0.0], [1])?

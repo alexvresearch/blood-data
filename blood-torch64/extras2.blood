@@ -1,0 +1,274 @@
+// Made by scripts/double.py from blood-torch/extras2.blood; change that file instead.
+/// Additional `torch64.Tensor`, `torch.nn.functional` and `torch.linalg` operations.
+namespace torch64
+
+// --- Functional helpers ---
+
+/// `F.upsample_nearest`: delegates to `interpolate` with nearest-neighbor sampling.
+pub fn Graph.upsample_nearest(mut g: Graph, x: Tensor, size: [u64]) -> Tensor fails { Error } {
+    g.interpolate(x, size, .Nearest)?
+}
+
+/// `F.upsample_bilinear`: delegates to `interpolate` with bilinear sampling.
+pub fn Graph.upsample_bilinear(mut g: Graph, x: Tensor, size: [u64], align_corners: bool = false) -> Tensor fails { Error } {
+    g.interpolate(x, size, .Linear, align_corners)?
+}
+
+/// `scaled_addmm`: computes `beta * input + alpha * (mat1 @ mat2)`.
+pub fn Graph.scaled_addmm(mut g: Graph, input: Tensor, mat1: Tensor, mat2: Tensor, beta: f64 = 1.0, alpha: f64 = 1.0) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let prod = g.matmul(mat1, mat2)?
+    let scaled_p = g.mul_scalar(prod, alpha)?
+    let scaled_b = g.mul_scalar(input, beta)?
+    g.add(scaled_b, scaled_p)?
+}
+
+/// `scaled_mm`: computes `(a @ b) * scale_a * scale_b`.
+pub fn Graph.scaled_mm(mut g: Graph, a: Tensor, b: Tensor, scale_a: f64 = 1.0, scale_b: f64 = 1.0) -> Tensor needs { blas.Blas } fails { Error, blas.Error } {
+    let prod = g.matmul(a, b)?
+    g.mul_scalar(prod, scale_a * scale_b)?
+}
+
+// --- Differentiable math & shape helpers ---
+
+/// `logaddexp2`: computes `log2(2^a + 2^b)` in a numerically stable, differentiable way.
+pub fn Graph.logaddexp2(mut g: Graph, a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    let ln2 = 2.0f64.ln()
+    let ma = g.mul_scalar(a, ln2)?
+    let mb = g.mul_scalar(b, ln2)?
+    let s = g.logaddexp(ma, mb)?
+    g.div_scalar(s, ln2)?
+}
+
+/// `float_power`: elementwise floating-point exponentiation (alias of `pow_tensor`).
+pub fn Graph.float_power(mut g: Graph, a: Tensor, b: Tensor) -> Tensor fails { Error } {
+    g.pow_tensor(a, b)?
+}
+
+/// `sgn`: sign function for real tensors (alias of `sign`).
+pub fn Graph.sgn(mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    g.sign(x)?
+}
+
+/// `ldexp`: computes `x * 2^exp` (differentiable with respect to `x`).
+pub fn Graph.ldexp(mut g: Graph, x: Tensor, exp: Tensor) -> Tensor fails { Error } {
+    let scale = g.exp2(exp)?
+    g.mul(x, scale)?
+}
+
+/// `sum_to_size`: sums `x` along broadcast axes so the result matches `shape`.
+pub fn Graph.sum_to_size(mut g: Graph, x: Tensor, shape: [u64]) -> Tensor fails { Error } {
+    let cur = g.shape(x)?.to_vec()
+    if cur == shape.to_vec() { return x }
+    if shape.len() > cur.len() { fail Error.Shape { left: cur, right: shape.to_vec() } }
+    let t = x
+    let lead = cur.len() - shape.len()
+    // Collapse leading extra dimensions first.
+    if lead > 0 {
+        let drop_axes: Vec<i64> = [i.to_i64() for i in 0..lead]
+        t = g.sum(t, drop_axes, false)?
+    }
+    // Collapse any dimension where target size is 1 and current size > 1.
+    let now = g.shape(t)?.to_vec()
+    let keep_axes: Vec<i64> = []
+    for i in 0..shape.len() {
+        if now[i] == shape[i] { continue }
+        if shape[i] == 1 { keep_axes.push(i.to_i64()) }
+        else { fail Error.Shape { left: cur, right: shape.to_vec() } }
+    }
+    if !keep_axes.is_empty() { t = g.sum(t, keep_axes, true)? }
+    t
+}
+
+/// `take_along_dim`: gathers elements along `dim` using `indices` (alias of `gather`).
+pub fn Graph.take_along_dim(mut g: Graph, x: Tensor, indices: [u64], index_shape: [u64], dim: i64 = -1) -> Tensor fails { Error } {
+    let rank = g.shape(x)?.len().to_i64()
+    let d = if dim < 0 { dim + rank } else { dim }
+    g.gather(x, d, indices, index_shape)?
+}
+
+/// `i0`: modified Bessel function of the first kind, order 0 (Chebyshev approximation).
+pub fn Graph.i0(mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    let vals = g.values(x)?
+    let out: Vec<f64> = []
+    for v in vals {
+        let ax = wide(v).abs()
+        let y: f64 = if ax < 3.75 {
+            let t = (ax / 3.75) * (ax / 3.75)
+            1.0 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492 + t * (0.2659732 + t * (0.0360768 + t * 0.0045813)))))
+        } else {
+            let t = 3.75 / ax
+            (ax.exp() / ax.sqrt()) * (0.39894228 + t * (0.01328592 + t * (0.00225319 + t * (-0.00157565 + t * (0.00916281 + t * (-0.02057706 + t * (0.02635537 + t * (-0.01647633 + t * 0.00392377))))))))
+        }
+        out.push(real(y))
+    }
+    g.tensor(out, dims)?
+}
+
+/// `frexp`: decomposes each element into `(mantissa, exponent)` such that `x = mantissa * 2^exponent`.
+pub fn Graph.frexp(mut g: Graph, x: Tensor) -> (Tensor, Vec<i64>) fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    let vals = g.values(x)?
+    let mant: Vec<f64> = []
+    let exps: Vec<i64> = []
+    for v in vals {
+        let w = wide(v)
+        if w == 0.0 || !w.is_finite() {
+            mant.push(v)
+            exps.push(0)
+        } else {
+            let bits = w.to_bits()
+            let sign = (bits >> 63) << 63
+            let raw_exp = ((bits >> 52) & 0x7ff).to_i64()
+            let e = raw_exp - 1022
+            let mant_bits = sign | (1022u64 << 52) | (bits & 0xfffffffffffffu64)
+            mant.push(real(f64.from_bits(mant_bits)))
+            exps.push(e)
+        }
+    }
+    (g.tensor(mant, dims)?, move exps)
+}
+
+/// `nanmedian`: global median ignoring NaN values.
+pub fn Graph.nanmedian(mut g: Graph, x: Tensor) -> Tensor fails { Error } {
+    let finite: Vec<f64> = [wide(v) for v in g.values(x)? if wide(v) == wide(v)]
+    if finite.is_empty() { return g.scalar(std.f64.NAN) }
+    std.slice.sort_by(mut finite) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = finite.len()
+    let m = if n % 2 == 1 { finite[n / 2] } else { finite[n / 2 - 1] }
+    g.scalar(m)
+}
+
+/// `nanquantile`: global quantile `q` in `[0, 1]` ignoring NaN values (linear interpolation).
+pub fn Graph.nanquantile(mut g: Graph, x: Tensor, q: f64) -> Tensor fails { Error } {
+    if !(q >= 0.0 && q <= 1.0) { fail Error.BadArgument { name: "q" } }
+    let finite: Vec<f64> = [wide(v) for v in g.values(x)? if wide(v) == wide(v)]
+    if finite.is_empty() { return g.scalar(std.f64.NAN) }
+    std.slice.sort_by(mut finite) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if finite.len() == 1 { return g.scalar(finite[0]) }
+    let pos = q * (finite.len() - 1).to_f64()
+    let lo = pos.floor().to_u64()
+    let hi = std.num.min(lo + 1, finite.len() - 1)
+    let frac = pos - lo.to_f64()
+    g.scalar(finite[lo] + frac * (finite[hi] - finite[lo]))
+}
+
+/// `histogram`: computes histogram bin counts and bin edges over flattened `x`.
+pub fn Graph.histogram(mut g: Graph, x: Tensor, bins: u64 = 10, lo: f64 = 0.0, hi: f64 = 0.0) -> (Tensor, Tensor) fails { Error } {
+    if bins == 0 { fail Error.BadArgument { name: "bins" } }
+    let vals = g.values(x)?
+    let min_v = lo
+    let max_v = hi
+    if min_v == max_v {
+        min_v = std.f64.INFINITY
+        max_v = -std.f64.INFINITY
+        for v in vals { let w = wide(v); min_v = std.f64.min(min_v, w); max_v = std.f64.max(max_v, w) }
+        if !min_v.is_finite() { min_v = 0.0; max_v = 1.0 }
+        if min_v == max_v { min_v -= 0.5; max_v += 0.5 }
+    }
+    if min_v > max_v { fail Error.BadArgument { name: "range" } }
+    let counts: Vec<f64> = [real(0.0) for _ in 0..bins]
+    let span = max_v - min_v
+    for v in vals {
+        let w = wide(v)
+        if w < min_v || w > max_v || w != w { continue }
+        let idx = if w == max_v { bins - 1 } else { std.num.min(((w - min_v) / span * bins.to_f64()).floor().to_u64(), bins - 1) }
+        counts[idx] = real(wide(counts[idx]) + 1.0)
+    }
+    let edges: Vec<f64> = [real(min_v + span * i.to_f64() / bins.to_f64()) for i in 0..bins + 1]
+    (g.tensor(counts, [bins])?, g.tensor(edges, [bins + 1])?)
+}
+
+/// `mode`: most frequent value of flattened `x` (smallest wins ties).
+pub fn Graph.mode(mut g: Graph, x: Tensor) -> (Tensor, u64) fails { Error } {
+    let vals = g.values(x)?
+    if vals.is_empty() { fail Error.BadArgument { name: "x" } }
+    let best_v = vals[0]
+    let best_i: u64 = 0
+    let best_c: u64 = 0
+    for i in 0..vals.len() {
+        let c: u64 = 0
+        for j in 0..vals.len() { if vals[j] == vals[i] { c += 1 } }
+        if c > best_c || (c == best_c && wide(vals[i]) < wide(best_v)) {
+            best_c = c
+            best_v = vals[i]
+            best_i = i
+        }
+    }
+    (g.scalar(wide(best_v)), best_i)
+}
+
+// --- Matrix decompositions & triangular solvers ---
+
+/// `linalg.qr`: reduced Householder QR factorization returning `(Q, R)` for a 2-D matrix.
+pub fn Graph.qr(mut g: Graph, x: Tensor) -> (Tensor, Tensor) fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() != 2 { fail Error.BadArgument { name: "x" } }
+    let vals = g.values(x)?
+    let wide_a = try { arr.from_vec<f64>([wide(v) for v in vals], dims)? } catch { _ => fail Error.BadArgument { name: "x" } }
+    let (q_arr, r_arr) = try { arr.qr(wide_a)? } catch { _ => fail Error.BadArgument { name: "x" } }
+    let q_dims = q_arr.shape().to_vec()
+    let r_dims = r_arr.shape().to_vec()
+    let q_data: Vec<f64> = [real(v) for v in q_arr.values()]
+    let r_data: Vec<f64> = [real(v) for v in r_arr.values()]
+    (g.tensor(q_data, q_dims)?, g.tensor(r_data, r_dims)?)
+}
+
+/// `linalg.svd`: reduced singular value decomposition returning `(U, S, Vh)`.
+pub fn Graph.svd(mut g: Graph, x: Tensor) -> (Tensor, Tensor, Tensor) fails { Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() != 2 { fail Error.BadArgument { name: "x" } }
+    let vals = g.values(x)?
+    let wide_a = try { arr.from_vec<f64>([wide(v) for v in vals], dims)? } catch { _ => fail Error.BadArgument { name: "x" } }
+    let svd_res = try { arr.svd(wide_a)? } catch { _ => fail Error.BadArgument { name: "x" } }
+    let u_dims = svd_res.u.shape().to_vec()
+    let s_dims = svd_res.s.shape().to_vec()
+    let vt_dims = svd_res.vt.shape().to_vec()
+    let u_data: Vec<f64> = [real(v) for v in svd_res.u.values()]
+    let s_data: Vec<f64> = [real(v) for v in svd_res.s.values()]
+    let vt_data: Vec<f64> = [real(v) for v in svd_res.vt.values()]
+    (g.tensor(u_data, u_dims)?, g.tensor(s_data, s_dims)?, g.tensor(vt_data, vt_dims)?)
+}
+
+/// `triangular_solve`: solves `A @ X = B` for a square triangular matrix `A`.
+pub fn Graph.triangular_solve(mut g: Graph, b: Tensor, a: Tensor, upper: bool = true) -> Tensor fails { Error } {
+    let ad = g.shape(a)?.to_vec()
+    let bd = g.shape(b)?.to_vec()
+    if ad.len() != 2 || ad[0] != ad[1] { fail Error.BadArgument { name: "a" } }
+    let n = ad[0]
+    let k = if bd.len() == 1 && bd[0] == n { 1u64 } else if bd.len() == 2 && bd[0] == n { bd[1] } else { fail Error.Shape { left: bd, right: ad } }
+    let av: Vec<f64> = [wide(v) for v in g.values(a)?]
+    let bv: Vec<f64> = [wide(v) for v in g.values(b)?]
+    let out: Vec<f64> = [0.0 for _ in 0..n * k]
+    for col in 0..k {
+        if upper {
+            let i = n
+            while i > 0 {
+                i -= 1
+                let s = bv[i * k + col]
+                for j in i + 1..n { s -= av[i * n + j] * out[j * k + col] }
+                out[i * k + col] = s / av[i * n + i]
+            }
+        } else {
+            for i in 0..n {
+                let s = bv[i * k + col]
+                for j in 0..i { s -= av[i * n + j] * out[j * k + col] }
+                out[i * k + col] = s / av[i * n + i]
+            }
+        }
+    }
+    let data: Vec<f64> = [real(v) for v in out]
+    g.tensor(data, bd)?
+}
+
+/// `cholesky_inverse`: computes `(L @ L^T)^{-1}` from a lower-triangular Cholesky factor `L`.
+pub fn Graph.cholesky_inverse(mut g: Graph, l: Tensor) -> Tensor fails { Error } {
+    let dims = g.shape(l)?.to_vec()
+    if dims.len() != 2 || dims[0] != dims[1] { fail Error.BadArgument { name: "l" } }
+    let n = dims[0]
+    let eye = g.eye(n)
+    // Solve L @ Y = I, then L^T @ X = Y.
+    let y = g.triangular_solve(eye, l, false)?
+    let lt = g.t(l)?
+    g.triangular_solve(y, lt, true)?
+}
