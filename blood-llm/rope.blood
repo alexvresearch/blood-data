@@ -1,0 +1,75 @@
+/// Rotary Positional Embeddings (RoPE) for decoder-only attention.
+namespace llm
+
+pub struct RopeTable { pub cos: Vec<f64>, pub sin: Vec<f64>, pub head_dim: u64, pub max_seq: u64 }
+
+/// Precomputes `(cos, sin)` rotation tables of shape `[max_seq, head_dim / 2]`.
+pub fn RopeTable.new(head_dim: u64, max_seq: u64, base: f64 = 10000.0) -> RopeTable fails { torch.Error } {
+    if head_dim == 0 || head_dim % 2 != 0 { fail torch.Error.BadArgument { name: "head_dim" } }
+    let half = head_dim / 2
+    let cos: Vec<f64> = Vec.with_capacity<f64>(max_seq * half)
+    let sin: Vec<f64> = Vec.with_capacity<f64>(max_seq * half)
+    for pos in 0..max_seq {
+        for i in 0..half {
+            let freq = 1.0 / base.pow((2 * i).to_f64() / head_dim.to_f64())
+            let angle = pos.to_f64() * freq
+            cos.push(angle.cos())
+            sin.push(angle.sin())
+        }
+    }
+    RopeTable { cos: move cos, sin: move sin, head_dim, max_seq }
+}
+
+/// Applies RoPE rotation to a raw vector slice of shape `[batch * heads, seq, head_dim]`,
+/// preserving the Euclidean norm of every head vector exactly.
+pub fn apply_rope_values(
+    table: RopeTable, data: [f32], batch_heads: u64, seq_len: u64, pos_offset: u64 = 0,
+) -> Vec<f32> fails { torch.Error } {
+    let d = table.head_dim
+    let half = d / 2
+    if pos_offset + seq_len > table.max_seq { fail torch.Error.BadArgument { name: "pos_offset" } }
+    if data.len() != batch_heads * seq_len * d { fail torch.Error.Shape { left: [data.len()], right: [batch_heads * seq_len * d] } }
+    let out = data.to_vec()
+    for bh in 0..batch_heads {
+        for s in 0..seq_len {
+            let base = (bh * seq_len + s) * d
+            let t_off = (pos_offset + s) * half
+            for i in 0..half {
+                let c = table.cos[t_off + i]
+                let sn = table.sin[t_off + i]
+                let x0 = out[base + 2 * i].to_f64()
+                let x1 = out[base + 2 * i + 1].to_f64()
+                out[base + 2 * i] = (x0 * c - x1 * sn).to_f32()
+                out[base + 2 * i + 1] = (x0 * sn + x1 * c).to_f32()
+            }
+        }
+    }
+    move out
+}
+
+/// Differentiable RoPE applied to a tensor `x` of shape `[batch, heads, seq, head_dim]`.
+pub fn apply_rope(
+    mut g: torch.Graph, table: RopeTable, x: torch.Tensor, pos_offset: u64 = 0,
+) -> torch.Tensor fails { torch.Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() != 4 || dims[3] != table.head_dim { fail torch.Error.BadArgument { name: "x" } }
+    let seq_len = dims[2]
+    let half = table.head_dim / 2
+    if pos_offset + seq_len > table.max_seq { fail torch.Error.BadArgument { name: "pos_offset" } }
+    let cos_v: Vec<f32> = Vec.with_capacity<f32>(seq_len * half)
+    let sin_v: Vec<f32> = Vec.with_capacity<f32>(seq_len * half)
+    for s in 0..seq_len {
+        for i in 0..half {
+            cos_v.push(table.cos[(pos_offset + s) * half + i].to_f32())
+            sin_v.push(table.sin[(pos_offset + s) * half + i].to_f32())
+        }
+    }
+    let cos_t = g.tensor(cos_v, [1, 1, seq_len, half])?
+    let sin_t = g.tensor(sin_v, [1, 1, seq_len, half])?
+    let x_even = g.slice(x, 3, 0, table.head_dim.to_i64(), 2)?
+    let x_odd = g.slice(x, 3, 1, table.head_dim.to_i64(), 2)?
+    let r_even = g.sub(g.mul(x_even, cos_t)?, g.mul(x_odd, sin_t)?)?
+    let r_odd = g.add(g.mul(x_even, sin_t)?, g.mul(x_odd, cos_t)?)?
+    let stacked = g.stack([r_even, r_odd], 4)?
+    g.reshape(stacked, [dims[0].to_i64(), dims[1].to_i64(), seq_len.to_i64(), table.head_dim.to_i64()])?
+}

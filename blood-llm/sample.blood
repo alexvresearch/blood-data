@@ -1,0 +1,106 @@
+/// Autoregressive sampling: greedy, temperature, top-k, top-p (nucleus) and repetition penalty.
+namespace llm
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Sampling {
+    Greedy,
+    Temperature { temp: f64 },
+    TopK { k: u64, temp: f64 = 1.0 },
+    TopP { p: f64, temp: f64 = 1.0 },
+}
+
+/// Scales logits of previously generated tokens down by `penalty` (>= 1.0).
+pub fn apply_repetition_penalty(logits: [f64], seen: [u64], penalty: f64) -> Vec<f64> {
+    let out = logits.to_vec()
+    if penalty <= 1.0 { return move out }
+    for id in seen {
+        if id < out.len() {
+            out[id] = if out[id] > 0.0 { out[id] / penalty } else { out[id] * penalty }
+        }
+    }
+    move out
+}
+
+pub fn greedy_sample(logits: [f64]) -> u64 {
+    let best: u64 = 0
+    for i in 1..logits.len() { if logits[i] > logits[best] { best = i } }
+    best
+}
+
+priv fn probs_with_temp(logits: [f64], temp: f64) -> Vec<f64> {
+    let t = std.f64.max(temp, 1e-6)
+    let scaled: Vec<f64> = [v / t for v in logits]
+    let m = scaled[0]
+    for v in scaled { m = std.f64.max(m, v) }
+    let exps: Vec<f64> = [(v - m).exp() for v in scaled]
+    let sum: f64 = 0.0
+    for e in exps { sum += e }
+    [e / sum for e in exps]
+}
+
+priv fn draw_from(probs: [f64], mut r: std.rand.Rng) -> u64 {
+    let u = r.range_f64(0.0, 1.0)
+    let acc: f64 = 0.0
+    for i in 0..probs.len() {
+        acc += probs[i]
+        if u <= acc { return i }
+    }
+    probs.len() - 1
+}
+
+/// Samples one token ID from `logits` using the chosen strategy.
+pub fn sample(logits: [f64], strategy: Sampling, mut r: std.rand.Rng) -> u64 {
+    match strategy {
+        .Greedy => greedy_sample(logits),
+        .Temperature { temp } => draw_from(probs_with_temp(logits, temp), mut r),
+        .TopK { k, temp } => {
+            let n = logits.len()
+            let keep = std.num.clamp(k, 1, n)
+            let ord = [i for i in 0..n]
+            std.slice.sort_by(mut ord) { a, b => if logits[b] < logits[a] { .Less } else if logits[b] > logits[a] { .Greater } else { a.cmp(b) } }
+            let filtered: Vec<f64> = [-std.f64.INFINITY for _ in 0..n]
+            for i in 0..keep { filtered[ord[i]] = logits[ord[i]] }
+            draw_from(probs_with_temp(filtered, temp), mut r)
+        }
+        .TopP { p, temp } => {
+            let probs = probs_with_temp(logits, temp)
+            let n = probs.len()
+            let ord = [i for i in 0..n]
+            std.slice.sort_by(mut ord) { a, b => if probs[b] < probs[a] { .Less } else if probs[b] > probs[a] { .Greater } else { a.cmp(b) } }
+            let masked: Vec<f64> = [0.0 for _ in 0..n]
+            let cum: f64 = 0.0
+            let sum: f64 = 0.0
+            for idx in ord {
+                masked[idx] = probs[idx]
+                cum += probs[idx]
+                sum += probs[idx]
+                if cum >= p { break }
+            }
+            let norm: Vec<f64> = [v / sum for v in masked]
+            draw_from(norm, mut r)
+        }
+    }
+}
+
+/// Autoregressively generates `max_new` tokens continuing `prompt`.
+pub fn generate(
+    mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
+    strategy: Sampling, seed: u64 = 0,
+) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let seq = prompt.to_vec()
+    let r = std.rand.seeded(seed)
+    let saved = g.grad_enabled
+    g.grad_enabled = false
+    for _ in 0..max_new {
+        let start = if seq.len() > model.cfg.max_seq { seq.len() - model.cfg.max_seq } else { 0 }
+        let ctx = seq[start..seq.len()].to_vec()
+        let clen = ctx.len()
+        let logits = model.forward(mut g, ctx, 1, clen)?
+        let v = model.cfg.vocab_size
+        let all = g.values(logits)?
+        let last: Vec<f64> = [all[(clen - 1) * v + j].to_f64() for j in 0..v]
+        seq.push(sample(last, strategy, mut r))
+    }
+    g.grad_enabled = saved
+    move seq
+}

@@ -1,0 +1,81 @@
+namespace llm
+
+test "byte-level BPE compresses repeated text and round-trips UTF-8 losslessly" {
+    let corpus = "banana bandana banana bandana banana bandana"
+    let tok = BpeTokenizer.train(corpus, 265)
+    assert tok.vocab_size() > 256
+    let ids = tok.encode(corpus)
+    assert ids.len() < corpus.len()
+    assert tok.decode(ids) == corpus
+    // Arbitrary unseen UTF-8 text still round-trips without <unk>.
+    let tricky = "café 🚀 123\n"
+    assert tok.decode(tok.encode(tricky)) == tricky
+}
+
+test "RoPE preserves Euclidean norm of every head vector" {
+    let rope = RopeTable.new(4, 8)?
+    let x: Vec<f32> = [1.0, 2.0, -3.0, 4.0, 0.5, -1.5, 2.5, -0.5]
+    let rot = apply_rope_values(rope, x, 1, 2, 1)?
+    for s in 0u64..2 {
+        let n1: f64 = 0.0
+        let n2: f64 = 0.0
+        for d in 0u64..4 {
+            let a = x[s * 4 + d].to_f64()
+            let b = rot[s * 4 + d].to_f64()
+            n1 += a * a
+            n2 += b * b
+        }
+        assert (n1 - n2).abs() < 1e-5
+    }
+}
+
+test "GQA forward supports MHA, GQA and MQA and sampling obeys invariants" {
+    provide { blas.Ref } {
+        for kv in [4u64, 2, 1] {
+            let g = torch.Graph.new(7)
+            let cfg = LlmConfig { vocab_size: 16, d_model: 8, n_heads: 4, n_kv_heads: kv, n_layers: 1, hidden_dim: 16, max_seq: 8 }
+            let model = LlmModel.new(mut g, cfg)?
+            let logits = model.forward(mut g, [1, 2, 3, 4], 1, 4)?
+            assert g.shape(logits)? == [1, 4, 16]
+        }
+        let pen = apply_repetition_penalty([2.0, -2.0, 1.0], [0, 1], 2.0)
+        assert pen == [1.0, -4.0, 1.0]
+        assert greedy_sample([-1.0, 5.0, 2.0]) == 1
+        let r = std.rand.seeded(42)
+        for _ in 0u64..20 {
+            let id = sample([100.0, 99.0, -100.0], .TopK { k: 2, temp: 1.0 }, mut r)
+            assert id == 0 || id == 1
+        }
+        for _ in 0u64..20 {
+            let id = sample([100.0, -100.0, -100.0], .TopP { p: 0.9, temp: 1.0 }, mut r)
+            assert id == 0
+        }
+    }
+}
+
+test "decoder-only LLM trains with AdamW, lowers perplexity and generates sequence" {
+    provide { blas.Ref } {
+        let g = torch.Graph.new(11)
+        let cfg = LlmConfig { vocab_size: 8, d_model: 8, n_heads: 2, n_kv_heads: 1, n_layers: 1, hidden_dim: 16, max_seq: 8 }
+        let model = LlmModel.new(mut g, cfg)?
+        let opt = torch.Optimizer.new(g.parameters(), .AdamW {}, .Some(0.05))?
+        let src: [u64] = [0, 1, 2, 3]
+        let tgt: [u64] = [1, 2, 3, 4]
+        let first_loss: f64 = 0.0
+        let last_loss: f64 = 0.0
+        for step in 0u64..40 {
+            g.zero_grad()
+            let loss = model.loss(mut g, src, tgt, 1, 4)?
+            let lv = g.item(loss)?
+            if step == 0 { first_loss = lv }
+            last_loss = lv
+            g.backward(loss)?
+            opt.step(mut g)?
+        }
+        assert last_loss < first_loss * 0.25
+        let ppl = model.perplexity(mut g, src, tgt, 1, 4)?
+        assert ppl < 1.5
+        let out = generate(mut g, model, [0], 4, .Greedy)?
+        assert out == [0, 1, 2, 3, 4]
+    }
+}

@@ -1,0 +1,92 @@
+/// Byte-level Byte-Pair Encoding (BPE) tokenizer: lossless on arbitrary UTF-8 because the base
+/// vocabulary is all 256 byte values `0..=255`.
+namespace llm
+
+@derive(Copy, std.Eq, std.Show)
+pub struct MergeRule { pub left: u64, pub right: u64, pub merged: u64 }
+
+pub struct BpeTokenizer {
+    pub merges: Vec<MergeRule>,
+    pub vocab: Vec<Vec<u8>>,
+}
+
+pub fn BpeTokenizer.vocab_size(tok: BpeTokenizer) -> u64 { tok.vocab.len() }
+
+/// Trains a byte-level BPE tokenizer up to `target_vocab_size` (minimum 256).
+pub fn BpeTokenizer.train(corpus: str, target_vocab_size: u64) -> BpeTokenizer {
+    let vocab: Vec<Vec<u8>> = [[b.to_u8()] for b in 0u64..256]
+    let merges: Vec<MergeRule> = []
+    let ids: Vec<u64> = [b.to_u64() for b in std.bytes.of_str(corpus)]
+    let limit = if target_vocab_size > 256 { target_vocab_size } else { 256 }
+    while vocab.len() < limit && ids.len() >= 2 {
+        // Count adjacent pairs using a deterministic map keyed by `(left << 32) | right`.
+        let counts: Map<u64, u64> = Map.new<u64, u64>()
+        for i in 0..ids.len() - 1 {
+            let key = (ids[i] << 32) | ids[i + 1]
+            let prev = counts.lookup(key) ?? 0
+            counts.insert(key, prev + 1)
+        }
+        let best_key: u64 = 0
+        let best_cnt: u64 = 0
+        for (k, c) in counts.entries() {
+            if c > best_cnt || (c == best_cnt && k < best_key) {
+                best_cnt = c
+                best_key = k
+            }
+        }
+        if best_cnt < 2 { break }
+        let left = best_key >> 32
+        let right = best_key & 0xffffffffu64
+        let new_id = vocab.len()
+        let bytes = vocab[left].clone()
+        for b in vocab[right] { bytes.push(b) }
+        vocab.push(move bytes)
+        merges.push(MergeRule { left, right, merged: new_id })
+        // Apply the newly learned merge across the corpus token sequence.
+        let next_ids: Vec<u64> = []
+        let i: u64 = 0
+        while i < ids.len() {
+            if i + 1 < ids.len() && ids[i] == left && ids[i + 1] == right {
+                next_ids.push(new_id)
+                i += 2
+            } else {
+                next_ids.push(ids[i])
+                i += 1
+            }
+        }
+        ids = move next_ids
+    }
+    BpeTokenizer { merges: move merges, vocab: move vocab }
+}
+
+/// Encodes UTF-8 text into token IDs using the learned merge rules in training order.
+pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str) -> Vec<u64> {
+    let ids: Vec<u64> = [b.to_u64() for b in std.bytes.of_str(text)]
+    for rule in tok.merges {
+        if ids.len() < 2 { break }
+        let out: Vec<u64> = []
+        let i: u64 = 0
+        while i < ids.len() {
+            if i + 1 < ids.len() && ids[i] == rule.left && ids[i + 1] == rule.right {
+                out.push(rule.merged)
+                i += 2
+            } else {
+                out.push(ids[i])
+                i += 1
+            }
+        }
+        ids = move out
+    }
+    move ids
+}
+
+/// Decodes token IDs back into a UTF-8 string (lossy only if given malformed byte tokens).
+pub fn BpeTokenizer.decode(tok: BpeTokenizer, ids: [u64]) -> str {
+    let raw: Vec<u8> = []
+    for id in ids {
+        if id < tok.vocab.len() {
+            for b in tok.vocab[id] { raw.push(b) }
+        }
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}

@@ -1,0 +1,8 @@
+/// `llm`: modern decoder-only language model building blocks on top of `torch`:
+/// byte-level BPE tokenizer, RoPE, RMSNorm, SwiGLU, Grouped-Query Attention,
+/// perplexity and autoregressive sampling (greedy, temperature, top-k, top-p).
+Package {
+    name: "llm"
+    version: "0.1.0"
+    deps: [Dep { name: "torch" }, Dep { name: "blas", source: .Blood }]
+}
