@@ -8,7 +8,7 @@ recorded from the original.
 |---|---|---:|
 | [`arr`](blood-array) | NumPy 2.5.5, core only | 15,810 of 15,810 |
 | [`df`](blood-frame) | pandas 3.1.2 | 51,474 of 51,474 |
-| [`learn`](blood-learn) | scikit-learn 1.10.0 | 8,948 of 8,948 |
+| [`learn`](blood-learn) | scikit-learn 1.10.0 | 9,046 of 9,046 |
 | [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,906 of 4,906, in single and in double precision |
 | [`sci`](blood-scipy) | SciPy 1.18.1 (special, optimize/linprog, integrate, interpolate, fft/signal, ndimage, stats, spatial, sparse) | 1,226 of 1,226 |
 | [`llm`](blood-llm) | Decoder-only LLM primitives (BPE, RoPE, GQA, SwiGLU, KV cache, beam search, sampling) | 6 tests |

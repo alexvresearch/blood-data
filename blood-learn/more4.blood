@@ -712,8 +712,8 @@ pub fn RandomTreesEmbedding.fit_transform(o: RandomTreesEmbedding, x: arr.Array<
 
 // --- Final 4 estimators: QuantileRegressor, Pipeline, ColumnTransformer, FeatureUnion ---
 
-/// `QuantileRegressor`: L1-regularized quantile (pinball) linear regression solved by iteratively
-/// reweighted least squares (IRLS).
+/// `QuantileRegressor`: L2-regularized quantile (pinball) linear regression solved by strictly
+/// convex C-infinity smoothed IRLS with continuation on `eps`.
 @derive(Copy)
 pub struct QuantileRegressor { pub quantile: f64 = 0.5, pub alpha: f64 = 0.0, pub fit_intercept: bool = true, pub max_iter: u64 = 200 }
 pub fn QuantileRegressor.fit(o: QuantileRegressor, x: arr.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
@@ -725,32 +725,40 @@ pub fn QuantileRegressor.fit(o: QuantileRegressor, x: arr.Array<f64>, y: [f64]) 
     let m = cols + (if o.fit_intercept { 1u64 } else { 0u64 })
     let v = x.values()
     let w: Vec<f64> = [0.0 for _ in 0..m]
-    let eps: f64 = 1e-6
-    let ridge_pen = o.alpha * rows.to_f64() + 1e-8
-    for _ in 0..o.max_iter {
-        let a: Vec<f64> = [0.0 for _ in 0..m * m]
-        let b: Vec<f64> = [0.0 for _ in 0..m]
-        for j in 0..cols { a[j * m + j] = ridge_pen }
-        if o.fit_intercept { a[cols * m + cols] = 1e-8 }
-        for i in 0..rows {
-            let row = v[i * cols..i * cols + cols]
-            let pred = dot(row, w[0..cols]) + (if o.fit_intercept { w[cols] } else { 0.0 })
-            let r = y[i] - pred
-            let tau = if r >= 0.0 { o.quantile } else { 1.0 - o.quantile }
-            let wt = 2.0 * tau / std.f64.max(r.abs(), eps)
-            for j in 0..cols {
-                let xj = wt * row[j]
-                b[j] += xj * y[i]
-                for c in 0..cols { a[j * m + c] += xj * row[c] }
-                if o.fit_intercept { a[j * m + cols] += xj; a[cols * m + j] += xj }
+    let ridge_pen = o.alpha * rows.to_f64() + 1e-10
+    let tilt = 2.0 * o.quantile - 1.0
+    let bias: Vec<f64> = [0.0 for _ in 0..m]
+    for i in 0..rows {
+        let row = v[i * cols..i * cols + cols]
+        for j in 0..cols { bias[j] += tilt * row[j] }
+        if o.fit_intercept { bias[cols] += tilt }
+    }
+    let inner = std.num.max(o.max_iter / 4, 50)
+    for eps in [1e-1f64, 1e-2, 1e-3, 1e-5, 1e-7, 1e-9] {
+        for _ in 0..inner {
+            let a: Vec<f64> = [0.0 for _ in 0..m * m]
+            let b = bias.clone()
+            for j in 0..cols { a[j * m + j] = ridge_pen }
+            if o.fit_intercept { a[cols * m + cols] = 1e-10 }
+            for i in 0..rows {
+                let row = v[i * cols..i * cols + cols]
+                let pred = dot(row, w[0..cols]) + (if o.fit_intercept { w[cols] } else { 0.0 })
+                let r = y[i] - pred
+                let wt = 1.0 / (r * r + eps * eps).sqrt()
+                for j in 0..cols {
+                    let xj = wt * row[j]
+                    b[j] += xj * y[i]
+                    for c in 0..cols { a[j * m + c] += xj * row[c] }
+                    if o.fit_intercept { a[j * m + cols] += xj; a[cols * m + j] += xj }
+                }
+                if o.fit_intercept { b[cols] += wt * y[i]; a[cols * m + cols] += wt }
             }
-            if o.fit_intercept { b[cols] += wt * y[i]; a[cols * m + cols] += wt }
+            let next = solve_spd(move a, m, move b)?
+            let delta: f64 = 0.0
+            for j in 0..m { delta = std.f64.max(delta, (next[j] - w[j]).abs()) }
+            w = move next
+            if delta < 1e-9 { break }
         }
-        let next = solve_spd(move a, m, move b)?
-        let delta: f64 = 0.0
-        for j in 0..m { delta = std.f64.max(delta, (next[j] - w[j]).abs()) }
-        w = move next
-        if delta < 1e-6 { break }
     }
     let intercept = if o.fit_intercept { w[cols] } else { 0.0 }
     w.truncate(cols)

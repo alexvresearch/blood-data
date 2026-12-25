@@ -6,6 +6,20 @@ fn extra(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> f
         let sets: Vec<Vec<i64>> = [[try { whole_number(w)? } catch { _ => 0 } for w in std.text.split(r, " ") if !w.is_empty()] for r in std.text.split(p[0], "~")]
         return .Some(learn.fit_multi_label_binarizer(sets).transform(sets)?.values().to_vec())
     }
+    if op == "tfidf_vec" {
+        let docs = std.text.split(p[7], "~")
+        let nm: Option<learn.Norm> = match p[3] { "l1" => .Some(.L1), "l2" => .Some(.L2), _ => .None }
+        let tv = learn.TfidfVectorizer {
+            lowercase: n[0] == 1.0,
+            min_n: n[1].to_u64(),
+            max_n: n[2].to_u64(),
+            norm: nm,
+            use_idf: n[4] == 1.0,
+            smooth_idf: n[5] == 1.0,
+            sublinear_tf: n[6] == 1.0,
+        }
+        return .Some(tv.fit(docs)?.transform(docs)?.values().to_vec())
+    }
     let x = a[0]
     .Some(match op {
         "hamming" => [learn.hamming_loss(x, a[1])?],
@@ -74,6 +88,30 @@ fn extra(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> f
         "select_model" => places(learn.select_from_model(x.values(), if n[0] < 0.0 { .None } else { .Some(n[0]) })),
         "nusvr" => learn.NuSVR { nu: n[0], c: n[1], kernel: .Some(.Rbf { gamma: n[2] }), tol: 1e-6 }.fit(x, a[1].values())?.predict(a[2])?,
         "nusvc" => ints(learn.NuSVC { nu: n[0], kernel: .Some(.Rbf { gamma: n[1] }), tol: 1e-6 }.fit(x, labels(a[1]))?.predict(a[2])?),
+        "quantile_reg" => {
+            let tau = n[0]
+            let y = a[1].values()
+            let pred = learn.QuantileRegressor { quantile: tau, alpha: 0.0, max_iter: 400 }.fit(x, y)?.predict(x)?
+            let loss: f64 = 0.0
+            for i in 0..y.len() {
+                let r = y[i] - pred[i]
+                loss += if r >= 0.0 { tau * r } else { (tau - 1.0) * r }
+            }
+            [loss / y.len().to_f64()]
+        }
+        "feat_agglo" => {
+            let mat = learn.FeatureAgglomeration { n_clusters: n[0].to_u64() }.fit(x)?.transform(a[1])?
+            let sh = mat.shape()
+            let r = sh[0]; let c = sh[1]
+            let mv = mat.values()
+            let out: Vec<f64> = []
+            for i in 0..r {
+                let row = mv[i * c..(i + 1) * c].to_vec()
+                std.slice.sort_by(mut row) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+                for v in row { out.push(v) }
+            }
+            move out
+        }
         _ => return .None,
     })
 }

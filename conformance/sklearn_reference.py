@@ -716,6 +716,31 @@ def more_batch():
         x, y = blobs(n, d, k, 1.5)
         q = rng.normal(0, 2, (5, d))
         case("nusvc", [0.4, 0.2], [x, y, q], lambda: svm.NuSVC(nu=0.4, kernel="rbf", gamma=0.2, tol=1e-6).fit(x, y).predict(q), 1e-4)
+    # TfidfVectorizer (checked against sklearn 1.10.0)
+    vocab_words = ["the", "cat", "sat", "on", "mat", "Dog", "dog", "bird", "runs", "fast"]
+    for t in range(12):
+        docs = [" ".join(rng.choice(vocab_words, int(rng.integers(2, 7)))) for _ in range(int(rng.integers(2, 6)))]
+        text = "~".join(docs)
+        for lo, hi in ((1, 1), (1, 2)):
+            for norm in ("l1", "l2"):
+                case("tfidf_vec", [1, lo, hi, norm, 1, 1, 0, text], [], lambda: fe.text.TfidfVectorizer(lowercase=True, ngram_range=(lo, hi), norm=norm, use_idf=True, smooth_idf=True, sublinear_tf=False).fit_transform(docs).toarray(), 1e-9)
+    # QuantileRegressor (alpha=0 exact pinball loss, checked against sklearn 1.10.0 HiGHS)
+    for t in range(10):
+        n, d = int(rng.integers(20, 40)), int(rng.integers(2, 4))
+        u, v = line(n, d)
+        q = rng.normal(0, 2, (5, d))
+        for tau in (0.25, 0.5, 0.75):
+            def qreg():
+                m = lm.QuantileRegressor(quantile=tau, alpha=0.0, solver="highs").fit(u, v)
+                return M.mean_pinball_loss(v, m.predict(u), alpha=tau)
+            case("quantile_reg", [tau], [u, v, q], qreg, 1e-4)
+    # FeatureAgglomeration (mean of Ward-clustered columns, sorted per-row for cluster label invariance)
+    for t in range(10):
+        n, d = int(rng.integers(12, 24)), int(rng.integers(4, 7))
+        x = rng.normal(0, 2, (n, d))
+        q = rng.normal(0, 2, (4, d))
+        for nc in (2, 3):
+            case("feat_agglo", [nc], [x, q], lambda: np.sort(cluster.FeatureAgglomeration(n_clusters=nc).fit(x).transform(q), axis=1), 1e-8)
 
 
 for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words, more, extras, more_batch):
