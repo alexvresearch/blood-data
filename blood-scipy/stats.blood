@@ -146,3 +146,87 @@ pub fn chisquare(observed: [f64], expected: [f64]) -> (f64, f64) fails { Error }
     }
     (stat, 1.0 - chi2_cdf(stat, (n - 1).to_f64()))
 }
+
+// --- Additional stats: skew, kurtosis, iqr, spearmanr, mannwhitneyu ---
+
+/// Sample skewness (Fisher-Pearson coefficient, matching `scipy.stats.skew`).
+pub fn skew(x: [f64]) -> f64 fails { Error } {
+    need(!x.is_empty(), "x")?
+    let m = mean_f(x)
+    let m2: f64 = 0.0
+    let m3: f64 = 0.0
+    for v in x { let d = v - m; let d2 = d * d; m2 += d2; m3 += d2 * d }
+    let n = x.len().to_f64()
+    m2 /= n
+    m3 /= n
+    m3 / m2.pow(1.5)
+}
+
+/// Sample excess kurtosis (Fisher definition, matching `scipy.stats.kurtosis`).
+pub fn kurtosis(x: [f64]) -> f64 fails { Error } {
+    need(!x.is_empty(), "x")?
+    let m = mean_f(x)
+    let m2: f64 = 0.0
+    let m4: f64 = 0.0
+    for v in x { let d = v - m; let d2 = d * d; m2 += d2; m4 += d2 * d2 }
+    let n = x.len().to_f64()
+    m2 /= n
+    m4 /= n
+    m4 / (m2 * m2) - 3.0
+}
+
+priv fn pct(s: [f64], p: f64) -> f64 {
+    if s.len() == 1 { return s[0] }
+    let pos = p * (s.len() - 1).to_f64()
+    let lo = pos.floor().to_u64()
+    let hi = std.num.min(lo + 1, s.len() - 1)
+    s[lo] + (pos - lo.to_f64()) * (s[hi] - s[lo])
+}
+
+/// Interquartile range `Q3 - Q1` (`scipy.stats.iqr`).
+pub fn iqr(x: [f64]) -> f64 fails { Error } {
+    need(!x.is_empty(), "x")?
+    let s = x.to_vec()
+    std.slice.sort_by(mut s) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    pct(s, 0.75) - pct(s, 0.25)
+}
+
+priv fn average_ranks(x: [f64]) -> Vec<f64> {
+    let n = x.len()
+    let ord = [i for i in 0..n]
+    std.slice.sort_by(mut ord) { a, b => if x[a] < x[b] { .Less } else if x[a] > x[b] { .Greater } else { a.cmp(b) } }
+    let ranks: Vec<f64> = [0.0 for _ in 0..n]
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n && x[ord[j]] == x[ord[i]] { j += 1 }
+        let avg = 0.5 * ((i + 1).to_f64() + j.to_f64())
+        for k in i..j { ranks[ord[k]] = avg }
+        i = j
+    }
+    move ranks
+}
+
+/// Spearman rank correlation coefficient and two-sided p-value.
+pub fn spearmanr(x: [f64], y: [f64]) -> (f64, f64) fails { Error } {
+    same_len(x.len(), y.len())?
+    pearsonr(average_ranks(x), average_ranks(y))?
+}
+
+/// Mann-Whitney U rank test (asymptotic normal approximation without continuity correction,
+/// returning `(U1, two_sided_p_value)`).
+pub fn mannwhitneyu(a: [f64], b: [f64]) -> (f64, f64) fails { Error } {
+    need(!a.is_empty() && !b.is_empty(), "a")?
+    let n1 = a.len().to_f64()
+    let n2 = b.len().to_f64()
+    let combined = a.to_vec()
+    for v in b { combined.push(v) }
+    let ranks = average_ranks(combined)
+    let r1: f64 = 0.0
+    for i in 0..a.len() { r1 += ranks[i] }
+    let u1 = r1 - n1 * (n1 + 1.0) / 2.0
+    let mu = 0.5 * n1 * n2
+    let sigma = (n1 * n2 * (n1 + n2 + 1.0) / 12.0).sqrt()
+    let z = (u1 - mu).abs() / sigma
+    (u1, 2.0 * (1.0 - norm_cdf(z)))
+}

@@ -1,0 +1,151 @@
+/// `scipy.sparse` and `scipy.sparse.linalg`: compressed sparse row (`CsrMatrix`) arithmetic and
+/// Conjugate Gradient (`cg`) iterative solver.
+namespace sci
+
+/// Compressed Sparse Row matrix of `rows x cols` floats.
+@derive(std.Eq, std.Show)
+pub struct CsrMatrix {
+    pub rows: u64,
+    pub cols: u64,
+    pub indptr: Vec<u64>,
+    pub indices: Vec<u64>,
+    pub data: Vec<f64>,
+}
+
+pub fn CsrMatrix.from_dense(a: arr.Array<f64>) -> CsrMatrix fails { Error } {
+    let s = a.shape()
+    if s.len() != 2 { fail Error.BadArgument { name: "a" } }
+    let rows = s[0]
+    let cols = s[1]
+    let v = a.values()
+    let indptr: Vec<u64> = [0u64]
+    let indices: Vec<u64> = []
+    let data: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..cols {
+            let x = v[i * cols + j]
+            if x != 0.0 { indices.push(j); data.push(x) }
+        }
+        indptr.push(data.len())
+    }
+    CsrMatrix { rows, cols, indptr: move indptr, indices: move indices, data: move data }
+}
+
+pub fn CsrMatrix.nnz(m: CsrMatrix) -> u64 { m.data.len() }
+
+pub fn CsrMatrix.density(m: CsrMatrix) -> f64 {
+    let total = m.rows * m.cols
+    if total == 0 { 0.0 } else { m.data.len().to_f64() / total.to_f64() }
+}
+
+pub fn CsrMatrix.to_dense(m: CsrMatrix) -> arr.Array<f64> fails { Error } {
+    let out: Vec<f64> = [0.0 for _ in 0..m.rows * m.cols]
+    for i in 0..m.rows {
+        for p in m.indptr[i]..m.indptr[i + 1] {
+            out[i * m.cols + m.indices[p]] = m.data[p]
+        }
+    }
+    try { arr.from_vec<f64>(move out, [m.rows, m.cols])? } catch { _ => fail Error.BadArgument { name: "shape" } }
+}
+
+/// Sparse matrix-vector product `A @ x`.
+pub fn CsrMatrix.matvec(m: CsrMatrix, x: [f64]) -> Vec<f64> fails { Error } {
+    same_len(m.cols, x.len())?
+    let out: Vec<f64> = [0.0 for _ in 0..m.rows]
+    for i in 0..m.rows {
+        let s: f64 = 0.0
+        for p in m.indptr[i]..m.indptr[i + 1] {
+            s += m.data[p] * x[m.indices[p]]
+        }
+        out[i] = s
+    }
+    move out
+}
+
+/// Sparse matrix transpose `A^T`.
+pub fn CsrMatrix.transpose(m: CsrMatrix) -> CsrMatrix {
+    let counts: Vec<u64> = [0u64 for _ in 0..m.cols]
+    for col in m.indices { counts[col] += 1 }
+    let indptr: Vec<u64> = [0u64]
+    let acc: u64 = 0
+    for c in counts { acc += c; indptr.push(acc) }
+    let cursor = indptr[0..m.cols].to_vec()
+    let indices: Vec<u64> = [0u64 for _ in 0..m.data.len()]
+    let data: Vec<f64> = [0.0 for _ in 0..m.data.len()]
+    for i in 0..m.rows {
+        for p in m.indptr[i]..m.indptr[i + 1] {
+            let col = m.indices[p]
+            let dst = cursor[col]
+            cursor[col] = dst + 1
+            indices[dst] = i
+            data[dst] = m.data[p]
+        }
+    }
+    CsrMatrix { rows: m.cols, cols: m.rows, indptr: move indptr, indices: move indices, data: move data }
+}
+
+/// Sparse matrix-matrix product `A @ B`.
+pub fn CsrMatrix.matmul(a: CsrMatrix, b: CsrMatrix) -> CsrMatrix fails { Error } {
+    same_len(a.cols, b.rows)?
+    let indptr: Vec<u64> = [0u64]
+    let indices: Vec<u64> = []
+    let data: Vec<f64> = []
+    let row_acc: Vec<f64> = [0.0 for _ in 0..b.cols]
+    let touched: Vec<bool> = [false for _ in 0..b.cols]
+    for i in 0..a.rows {
+        let used: Vec<u64> = []
+        for pa in a.indptr[i]..a.indptr[i + 1] {
+            let k = a.indices[pa]
+            let av = a.data[pa]
+            for pb in b.indptr[k]..b.indptr[k + 1] {
+                let j = b.indices[pb]
+                if !touched[j] { touched[j] = true; used.push(j) }
+                row_acc[j] += av * b.data[pb]
+            }
+        }
+        used.sort()
+        for j in used {
+            let v = row_acc[j]
+            row_acc[j] = 0.0
+            touched[j] = false
+            if v != 0.0 { indices.push(j); data.push(v) }
+        }
+        indptr.push(data.len())
+    }
+    CsrMatrix { rows: a.rows, cols: b.cols, indptr: move indptr, indices: move indices, data: move data }
+}
+
+/// Conjugate Gradient solver for symmetric positive-definite sparse systems `A x = b`
+/// (`scipy.sparse.linalg.cg`).
+pub fn cg(a: CsrMatrix, b: [f64], tol: f64 = 1e-10, max_iter: u64 = 1000) -> Vec<f64> fails { Error } {
+    same_len(a.rows, a.cols)?
+    same_len(a.rows, b.len())?
+    let n = a.rows
+    let x: Vec<f64> = [0.0 for _ in 0..n]
+    let r = b.to_vec()
+    let p = r.clone()
+    let rs_old: f64 = 0.0
+    for v in r { rs_old += v * v }
+    let b_norm: f64 = 0.0
+    for v in b { b_norm += v * v }
+    let goal = tol * tol * std.f64.max(b_norm, 1.0)
+    if rs_old <= goal { return move x }
+    for _ in 0..max_iter {
+        let ap = a.matvec(p)?
+        let pap: f64 = 0.0
+        for i in 0..n { pap += p[i] * ap[i] }
+        if pap <= 0.0 { fail Error.Singular }
+        let alpha = rs_old / pap
+        let rs_new: f64 = 0.0
+        for i in 0..n {
+            x[i] += alpha * p[i]
+            r[i] -= alpha * ap[i]
+            rs_new += r[i] * r[i]
+        }
+        if rs_new <= goal { return move x }
+        let beta = rs_new / rs_old
+        for i in 0..n { p[i] = r[i] + beta * p[i] }
+        rs_old = rs_new
+    }
+    move x
+}

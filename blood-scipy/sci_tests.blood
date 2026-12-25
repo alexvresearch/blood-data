@@ -92,3 +92,49 @@ test "interpolate, fft, signal and stats match scipy 1.18.1" {
     assert close(entropy([0.5, 0.5])?, 2.0f64.ln(), 1e-12)
     assert close(zscore([1.0, 2.0, 3.0])?[1], 0.0, 1e-12)
 }
+
+test "spatial, sparse csr, cg, pchip, rk45 and rank stats" {
+    // Distances
+    assert close(euclidean([0.0, 0.0], [3.0, 4.0])?, 5.0, 1e-12)
+    assert close(cityblock([0.0, 0.0], [3.0, 4.0])?, 7.0, 1e-12)
+    assert close(chebyshev([0.0, 0.0], [3.0, 4.0])?, 4.0, 1e-12)
+    assert close(minkowski([0.0, 0.0], [3.0, 4.0], 2.0)?, 5.0, 1e-12)
+    assert close(cosine_dist([1.0, 0.0], [0.0, 1.0])?, 1.0, 1e-12)
+    assert close(hamming_dist([1.0, 2.0, 3.0], [1.0, 0.0, 3.0])?, 1.0 / 3.0, 1e-12)
+    assert close(jaccard_dist([true, false, true], [true, true, false])?, 2.0 / 3.0, 1e-12)
+    // Convex hull of square + interior point
+    let hull = convex_hull_2d([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.5, 0.5)])
+    assert hull.len() == 4
+    // KDTree nearest neighbor & ball query
+    let pts = arr.from_vec<f64>([0.0, 0.0, 1.0, 0.0, 10.0, 10.0, 10.5, 10.0], [4, 2])?
+    let kt = KDTree.build(pts)?
+    let (idx, d) = kt.query([0.9, 0.1])?
+    assert idx == 1 && close(d, 0.02f64.sqrt(), 1e-12)
+    assert kt.query_ball_point([0.0, 0.0], 1.5)? == [0, 1]
+    // Sparse CSR & Conjugate Gradient
+    let dense = arr.from_vec<f64>([4.0, 1.0, 0.0, 1.0, 3.0, 0.0, 0.0, 0.0, 2.0], [3, 3])?
+    let csr = CsrMatrix.from_dense(dense)?
+    assert csr.nnz() == 5 && close(csr.density(), 5.0 / 9.0, 1e-12)
+    assert csr.to_dense()? == dense
+    assert csr.transpose().transpose().to_dense()? == dense
+    let prod = csr.matmul(csr)?.to_dense()?
+    assert close(prod.values()[0], 17.0, 1e-12) && close(prod.values()[8], 4.0, 1e-12)
+    let x_sol = cg(csr, [1.0, 2.0, 6.0])?
+    let check = csr.matvec(x_sol)?
+    assert close(check[0], 1.0, 1e-9) && close(check[1], 2.0, 1e-9) && close(check[2], 6.0, 1e-9)
+    // PCHIP monotonicity
+    let pc = Pchip.fit([0.0, 1.0, 2.0, 3.0], [0.0, 1.0, 1.0, 1.0])?
+    let mid = pc.eval(1.5)
+    assert mid >= 1.0 && mid <= 1.01
+    // Adaptive RK45 ODE y' = y, y(0) = 1 -> y(1) = e
+    let (ts, ys) = solve_ivp_rk45(0.0, 1.0, [1.0], 1e-8, 1e-10) { _, y => [y[0]] }?
+    assert close(ts[ts.len() - 1], 1.0, 1e-12) && close(ys[ys.len() - 1][0], 1.0f64.exp(), 1e-7)
+    // Rank stats
+    let (sr, _) = spearmanr([1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0])?
+    assert close(sr, 1.0, 1e-12)
+    assert close(iqr([1.0, 2.0, 3.0, 4.0, 5.0])?, 2.0, 1e-12)
+    assert close(skew([1.0, 2.0, 3.0])?, 0.0, 1e-12)
+    assert close(kurtosis([1.0, 2.0, 3.0, 4.0])?, -1.36, 1e-12)
+    let (u, _) = mannwhitneyu([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])?
+    assert close(u, 0.0, 1e-12)
+}

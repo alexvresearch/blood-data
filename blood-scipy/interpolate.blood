@@ -90,3 +90,54 @@ pub fn barycentric_interpolate(xs: [f64], ys: [f64], q: f64) -> f64 fails { Erro
     }
     num / den
 }
+
+/// Monotonic Piecewise Cubic Hermite Interpolating Polynomial (`scipy.interpolate.PchipInterpolator`)
+/// using the Fritsch-Carlson slope rule so interpolation never overshoots monotone data.
+pub struct Pchip { pub xs: Vec<f64>, pub ys: Vec<f64>, pub slopes: Vec<f64> }
+
+pub fn Pchip.fit(xs: [f64], ys: [f64]) -> Pchip fails { Error } {
+    let n = xs.len()
+    same_len(n, ys.len())?
+    need(n >= 2, "xs")?
+    for i in 1..n { need(xs[i] > xs[i - 1], "xs")? }
+    if n == 2 {
+        let d = (ys[1] - ys[0]) / (xs[1] - xs[0])
+        return Pchip { xs: xs.to_vec(), ys: ys.to_vec(), slopes: [d, d] }
+    }
+    let h: Vec<f64> = [xs[i + 1] - xs[i] for i in 0..n - 1]
+    let mk: Vec<f64> = [(ys[i + 1] - ys[i]) / h[i] for i in 0..n - 1]
+    let d: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 1..n - 1 {
+        if mk[i - 1] == 0.0 || mk[i] == 0.0 || (mk[i - 1] > 0.0) != (mk[i] > 0.0) {
+            d[i] = 0.0
+        } else {
+            let w1 = 2.0 * h[i] + h[i - 1]
+            let w2 = h[i] + 2.0 * h[i - 1]
+            d[i] = (w1 + w2) / (w1 / mk[i - 1] + w2 / mk[i])
+        }
+    }
+    // Endpoint one-sided three-point shape-preserving slopes.
+    d[0] = pchip_end(h[0], h[1], mk[0], mk[1])
+    d[n - 1] = pchip_end(h[n - 2], h[n - 3], mk[n - 2], mk[n - 3])
+    Pchip { xs: xs.to_vec(), ys: ys.to_vec(), slopes: move d }
+}
+
+priv fn pchip_end(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
+    let slope = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1)
+    if (slope > 0.0) != (d0 > 0.0) { return 0.0 }
+    if (d0 > 0.0) != (d1 > 0.0) && slope.abs() > (3.0 * d0).abs() { return 3.0 * d0 }
+    slope
+}
+
+pub fn Pchip.eval(p: Pchip, q: f64) -> f64 {
+    let i = find_seg(p.xs, q)
+    let h = p.xs[i + 1] - p.xs[i]
+    let t = (q - p.xs[i]) / h
+    let t2 = t * t
+    let t3 = t2 * t
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10 = t3 - 2.0 * t2 + t
+    let h01 = -2.0 * t3 + 3.0 * t2
+    let h11 = t3 - t2
+    h00 * p.ys[i] + h10 * h * p.slopes[i] + h01 * p.ys[i + 1] + h11 * h * p.slopes[i + 1]
+}

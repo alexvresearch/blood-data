@@ -106,3 +106,50 @@ pub fn solve_ivp_rk4(t0: f64, t1: f64, y0: [f64], steps: u64, f: (f64, [f64]) ->
     }
     (move ts, move ys)
 }
+
+/// Adaptive Dormand-Prince RK45 ODE integrator (`scipy.integrate.solve_ivp(method="RK45")`).
+pub fn solve_ivp_rk45(
+    t0: f64, t1: f64, y0: [f64], rtol: f64, atol: f64,
+    f: (f64, [f64]) -> Vec<f64>,
+) -> (Vec<f64>, Vec<Vec<f64>>) fails { Error } {
+    need(t1 > t0, "t1")?
+    let d = y0.len()
+    let t = t0
+    let y = y0.to_vec()
+    let h = (t1 - t0) / 10.0
+    let ts: Vec<f64> = [t]
+    let ys: Vec<Vec<f64>> = [y.clone()]
+    for _ in 0u64..10000 {
+        if t >= t1 { break }
+        if t + h > t1 { h = t1 - t }
+        let k1 = f(t, y)
+        let y2: Vec<f64> = [y[i] + h * k1[i] / 5.0 for i in 0..d]
+        let k2 = f(t + h / 5.0, y2)
+        let y3: Vec<f64> = [y[i] + h * (3.0 * k1[i] + 9.0 * k2[i]) / 40.0 for i in 0..d]
+        let k3 = f(t + 3.0 * h / 10.0, y3)
+        let y4: Vec<f64> = [y[i] + h * (44.0 * k1[i] - 168.0 * k2[i] + 160.0 * k3[i]) / 45.0 for i in 0..d]
+        let k4 = f(t + 4.0 * h / 5.0, y4)
+        let y5s: Vec<f64> = [y[i] + h * (19372.0 * k1[i] - 76080.0 * k2[i] + 64448.0 * k3[i] - 1908.0 * k4[i]) / 6561.0 for i in 0..d]
+        let k5 = f(t + 8.0 * h / 9.0, y5s)
+        let y6: Vec<f64> = [y[i] + h * (9017.0 * k1[i] / 3168.0 - 355.0 * k2[i] / 33.0 + 46732.0 * k3[i] / 5247.0 + 49.0 * k4[i] / 176.0 - 5103.0 * k5[i] / 18656.0) for i in 0..d]
+        let k6 = f(t + h, y6)
+        let y5: Vec<f64> = [y[i] + h * (35.0 * k1[i] / 384.0 + 500.0 * k3[i] / 1113.0 + 125.0 * k4[i] / 192.0 - 2187.0 * k5[i] / 6784.0 + 11.0 * k6[i] / 84.0) for i in 0..d]
+        let k7 = f(t + h, y5)
+        // Error estimate = y5 - y4.
+        let err_norm: f64 = 0.0
+        for i in 0..d {
+            let e = h * (71.0 * k1[i] / 57600.0 - 71.0 * k3[i] / 16695.0 + 71.0 * k4[i] / 1920.0 - 17253.0 * k5[i] / 339200.0 + 22.0 * k6[i] / 525.0 - k7[i] / 40.0)
+            let sc = atol + rtol * std.f64.max(y[i].abs(), y5[i].abs())
+            err_norm = std.f64.max(err_norm, (e / sc).abs())
+        }
+        if err_norm <= 1.0 {
+            t += h
+            y = move y5
+            ts.push(t)
+            ys.push(y.clone())
+        }
+        let factor = if err_norm == 0.0 { 4.0 } else { std.f64.clamp(0.9 * err_norm.pow(-0.2), 0.2, 4.0) }
+        h *= factor
+    }
+    (move ts, move ys)
+}

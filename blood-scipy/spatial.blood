@@ -1,0 +1,216 @@
+/// `scipy.spatial`: distance metrics, 2-D convex hull (Andrew's monotone chain) and k-d tree
+/// nearest-neighbor / radius queries.
+namespace sci
+
+// --- 1-D vector distance metrics (`scipy.spatial.distance`) ---
+
+pub fn euclidean(u: [f64], v: [f64]) -> f64 fails { Error } {
+    same_len(u.len(), v.len())?
+    let s: f64 = 0.0
+    for i in 0..u.len() { let d = u[i] - v[i]; s += d * d }
+    s.sqrt()
+}
+
+pub fn sqeuclidean(u: [f64], v: [f64]) -> f64 fails { Error } {
+    same_len(u.len(), v.len())?
+    let s: f64 = 0.0
+    for i in 0..u.len() { let d = u[i] - v[i]; s += d * d }
+    s
+}
+
+pub fn cityblock(u: [f64], v: [f64]) -> f64 fails { Error } {
+    same_len(u.len(), v.len())?
+    let s: f64 = 0.0
+    for i in 0..u.len() { s += (u[i] - v[i]).abs() }
+    s
+}
+
+pub fn chebyshev(u: [f64], v: [f64]) -> f64 fails { Error } {
+    same_len(u.len(), v.len())?
+    let m: f64 = 0.0
+    for i in 0..u.len() { m = std.f64.max(m, (u[i] - v[i]).abs()) }
+    m
+}
+
+pub fn minkowski(u: [f64], v: [f64], p: f64) -> f64 fails { Error } {
+    same_len(u.len(), v.len())?
+    need(p > 0.0, "p")?
+    let s: f64 = 0.0
+    for i in 0..u.len() { s += (u[i] - v[i]).abs().pow(p) }
+    s.pow(1.0 / p)
+}
+
+pub fn cosine_dist(u: [f64], v: [f64]) -> f64 fails { Error } {
+    same_len(u.len(), v.len())?
+    let uv: f64 = 0.0
+    let uu: f64 = 0.0
+    let vv: f64 = 0.0
+    for i in 0..u.len() { uv += u[i] * v[i]; uu += u[i] * u[i]; vv += v[i] * v[i] }
+    1.0 - uv / (uu * vv).sqrt()
+}
+
+pub fn hamming_dist(u: [f64], v: [f64]) -> f64 fails { Error } {
+    same_len(u.len(), v.len())?
+    need(!u.is_empty(), "u")?
+    let diff: f64 = 0.0
+    for i in 0..u.len() { if u[i] != v[i] { diff += 1.0 } }
+    diff / u.len().to_f64()
+}
+
+pub fn jaccard_dist(u: [bool], v: [bool]) -> f64 fails { Error } {
+    same_len(u.len(), v.len())?
+    let both: f64 = 0.0
+    let either: f64 = 0.0
+    for i in 0..u.len() {
+        if u[i] || v[i] { either += 1.0 }
+        if u[i] && v[i] { both += 1.0 }
+    }
+    if either == 0.0 { 0.0 } else { 1.0 - both / either }
+}
+
+/// Pairwise distance matrix for `(rows, cols)` point array (`scipy.spatial.distance.cdist`).
+pub fn cdist_euclidean(a: arr.Array<f64>, b: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let sa = a.shape()
+    let sb = b.shape()
+    if sa.len() != 2 || sb.len() != 2 || sa[1] != sb[1] { fail Error.BadArgument { name: "shape" } }
+    let m = sa[0]
+    let n = sb[0]
+    let d = sa[1]
+    let av = a.values()
+    let bv = b.values()
+    let out: Vec<f64> = Vec.with_capacity<f64>(m * n)
+    for i in 0..m {
+        for j in 0..n {
+            let s: f64 = 0.0
+            for c in 0..d { let diff = av[i * d + c] - bv[j * d + c]; s += diff * diff }
+            out.push(s.sqrt())
+        }
+    }
+    try { arr.from_vec<f64>(move out, [m, n])? } catch { _ => fail Error.BadArgument { name: "shape" } }
+}
+
+// --- 2-D Convex Hull (Andrew's monotone chain) ---
+
+priv fn cross2(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+}
+
+/// Returns the counterclockwise vertices of the 2-D convex hull of `points`.
+pub fn convex_hull_2d(points: [(f64, f64)]) -> Vec<(f64, f64)> {
+    if points.len() <= 2 { return points.to_vec() }
+    let pts = points.to_vec()
+    std.slice.sort_by(mut pts) { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    }
+    let lower: Vec<(f64, f64)> = []
+    for p in pts {
+        while lower.len() >= 2 && cross2(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.truncate(lower.len() - 1)
+        }
+        lower.push(p)
+    }
+    let upper: Vec<(f64, f64)> = []
+    let i = pts.len()
+    while i > 0 {
+        i -= 1
+        let p = pts[i]
+        while upper.len() >= 2 && cross2(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.truncate(upper.len() - 1)
+        }
+        upper.push(p)
+    }
+    if !lower.is_empty() { lower.truncate(lower.len() - 1) }
+    if !upper.is_empty() { upper.truncate(upper.len() - 1) }
+    for p in upper { lower.push(p) }
+    move lower
+}
+
+// --- KDTree ---
+
+@derive(Copy)
+priv struct KdNode { point_idx: u64, axis: u64, left: u64, right: u64 }
+
+priv const KD_NONE: u64 = u64.MAX
+
+/// Binary k-d tree supporting exact nearest-neighbor and radius queries.
+pub struct KDTree { priv data: Vec<f64>, priv n: u64, priv d: u64, priv nodes: Vec<KdNode>, priv root: u64 }
+
+pub fn KDTree.build(points: arr.Array<f64>) -> KDTree fails { Error } {
+    let s = points.shape()
+    if s.len() != 2 || s[0] == 0 || s[1] == 0 { fail Error.BadArgument { name: "points" } }
+    let n = s[0]
+    let d = s[1]
+    let data = points.values().to_vec()
+    let idxs: Vec<u64> = [i for i in 0..n]
+    let nodes: Vec<KdNode> = []
+    let root = build_kd(data, d, idxs, 0, mut nodes)
+    KDTree { data: move data, n, d, nodes: move nodes, root }
+}
+
+priv fn build_kd(data: [f64], d: u64, move idxs: Vec<u64>, depth: u64, mut nodes: Vec<KdNode>) -> u64 {
+    if idxs.is_empty() { return KD_NONE }
+    let axis = depth % d
+    std.slice.sort_by(mut idxs) { a, b =>
+        let va = data[a * d + axis]
+        let vb = data[b * d + axis]
+        if va < vb { .Less } else if va > vb { .Greater } else { a.cmp(b) }
+    }
+    let mid = idxs.len() / 2
+    let point_idx = idxs[mid]
+    let left_ids = idxs[0..mid].to_vec()
+    let right_ids = if mid + 1 < idxs.len() { idxs[mid + 1..idxs.len()].to_vec() } else { [] }
+    let id = nodes.len()
+    nodes.push(KdNode { point_idx, axis, left: KD_NONE, right: KD_NONE })
+    let l = build_kd(data, d, move left_ids, depth + 1, mut nodes)
+    let r = build_kd(data, d, move right_ids, depth + 1, mut nodes)
+    nodes[id] = KdNode { point_idx, axis, left: l, right: r }
+    id
+}
+
+/// Returns `(index, distance)` of the nearest point to `query`.
+pub fn KDTree.query(tree: KDTree, query: [f64]) -> (u64, f64) fails { Error } {
+    same_len(tree.d, query.len())?
+    let best_i: u64 = 0
+    let best_d2 = std.f64.INFINITY
+    search_kd(tree, tree.root, query, mut best_i, mut best_d2)
+    (best_i, best_d2.sqrt())
+}
+
+priv fn search_kd(tree: KDTree, node_id: u64, q: [f64], mut best_i: u64, mut best_d2: f64) {
+    if node_id == KD_NONE { return }
+    let n = tree.nodes[node_id]
+    let off = n.point_idx * tree.d
+    let d2: f64 = 0.0
+    for c in 0..tree.d { let diff = tree.data[off + c] - q[c]; d2 += diff * diff }
+    if d2 < best_d2 { best_d2 = d2; best_i = n.point_idx }
+    let delta = q[n.axis] - tree.data[off + n.axis]
+    let near = if delta <= 0.0 { n.left } else { n.right }
+    let far = if delta <= 0.0 { n.right } else { n.left }
+    search_kd(tree, near, q, mut best_i, mut best_d2)
+    if delta * delta < best_d2 { search_kd(tree, far, q, mut best_i, mut best_d2) }
+}
+
+/// Returns sorted indices of all points within Euclidean distance `radius` of `query`.
+pub fn KDTree.query_ball_point(tree: KDTree, query: [f64], radius: f64) -> Vec<u64> fails { Error } {
+    same_len(tree.d, query.len())?
+    need(radius >= 0.0, "radius")?
+    let out: Vec<u64> = []
+    ball_kd(tree, tree.root, query, radius * radius, mut out)
+    out.sort()
+    move out
+}
+
+priv fn ball_kd(tree: KDTree, node_id: u64, q: [f64], r2: f64, mut out: Vec<u64>) {
+    if node_id == KD_NONE { return }
+    let n = tree.nodes[node_id]
+    let off = n.point_idx * tree.d
+    let d2: f64 = 0.0
+    for c in 0..tree.d { let diff = tree.data[off + c] - q[c]; d2 += diff * diff }
+    if d2 <= r2 { out.push(n.point_idx) }
+    let delta = q[n.axis] - tree.data[off + n.axis]
+    let near = if delta <= 0.0 { n.left } else { n.right }
+    let far = if delta <= 0.0 { n.right } else { n.left }
+    ball_kd(tree, near, q, r2, mut out)
+    if delta * delta <= r2 { ball_kd(tree, far, q, r2, mut out) }
+}
