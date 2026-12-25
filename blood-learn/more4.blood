@@ -709,3 +709,87 @@ pub fn RandomTreesEmbedding.fit_transform(o: RandomTreesEmbedding, x: arr.Array<
     }
     grid(move out, rows, total)?
 }
+
+// --- Final 4 estimators: QuantileRegressor, Pipeline, ColumnTransformer, FeatureUnion ---
+
+/// `QuantileRegressor`: L1-regularized quantile (pinball) linear regression solved by iteratively
+/// reweighted least squares (IRLS).
+@derive(Copy)
+pub struct QuantileRegressor { pub quantile: f64 = 0.5, pub alpha: f64 = 0.0, pub fit_intercept: bool = true, pub max_iter: u64 = 200 }
+pub fn QuantileRegressor.fit(o: QuantileRegressor, x: arr.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    need(o.quantile > 0.0 && o.quantile < 1.0, "quantile")?
+    need(o.alpha >= 0.0, "alpha")?
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let m = cols + (if o.fit_intercept { 1u64 } else { 0u64 })
+    let v = x.values()
+    let w: Vec<f64> = [0.0 for _ in 0..m]
+    let eps: f64 = 1e-6
+    let ridge_pen = o.alpha * rows.to_f64() + 1e-8
+    for _ in 0..o.max_iter {
+        let a: Vec<f64> = [0.0 for _ in 0..m * m]
+        let b: Vec<f64> = [0.0 for _ in 0..m]
+        for j in 0..cols { a[j * m + j] = ridge_pen }
+        if o.fit_intercept { a[cols * m + cols] = 1e-8 }
+        for i in 0..rows {
+            let row = v[i * cols..i * cols + cols]
+            let pred = dot(row, w[0..cols]) + (if o.fit_intercept { w[cols] } else { 0.0 })
+            let r = y[i] - pred
+            let tau = if r >= 0.0 { o.quantile } else { 1.0 - o.quantile }
+            let wt = 2.0 * tau / std.f64.max(r.abs(), eps)
+            for j in 0..cols {
+                let xj = wt * row[j]
+                b[j] += xj * y[i]
+                for c in 0..cols { a[j * m + c] += xj * row[c] }
+                if o.fit_intercept { a[j * m + cols] += xj; a[cols * m + j] += xj }
+            }
+            if o.fit_intercept { b[cols] += wt * y[i]; a[cols * m + cols] += wt }
+        }
+        let next = solve_spd(move a, m, move b)?
+        let delta: f64 = 0.0
+        for j in 0..m { delta = std.f64.max(delta, (next[j] - w[j]).abs()) }
+        w = move next
+        if delta < 1e-6 { break }
+    }
+    let intercept = if o.fit_intercept { w[cols] } else { 0.0 }
+    w.truncate(cols)
+    LinearModel { coef: move w, intercept }
+}
+
+/// `Pipeline`: chains a feature transform step followed by a final estimator closure.
+pub fn pipeline<E>(
+    x: arr.Array<f64>,
+    transform: arr.Array<f64> -> arr.Array<f64> fails E,
+    predict: arr.Array<f64> -> Vec<f64> fails E,
+) -> Vec<f64> fails { E } {
+    predict(transform(x)?)?
+}
+
+/// `FeatureUnion`: horizontally concatenates feature matrices produced by multiple transforms.
+pub fn feature_union(parts: [arr.Array<f64>]) -> arr.Array<f64> fails { Error } {
+    if parts.is_empty() { fail Error.BadShape }
+    let (rows, _) = table(parts[0])?
+    let total_cols: u64 = 0
+    for p in parts { let (r, c) = table(p)?; same_len(rows, r)?; total_cols += c }
+    let out: Vec<f64> = Vec.with_capacity<f64>(rows * total_cols)
+    for i in 0..rows {
+        for p in parts {
+            let c = p.shape()[1]
+            for j in 0..c { out.push(p.values()[i * c + j]) }
+        }
+    }
+    grid(move out, rows, total_cols)?
+}
+
+/// `ColumnTransformer`: applies a transform to a subset of columns and concatenates all results.
+pub fn column_transform<E>(
+    x: arr.Array<f64>,
+    left_cols: [u64], right_cols: [u64],
+    left_fn: arr.Array<f64> -> arr.Array<f64> fails E,
+    right_fn: arr.Array<f64> -> arr.Array<f64> fails E,
+) -> arr.Array<f64> fails { Error, E } {
+    let a = left_fn(take_columns(x, left_cols)?)?
+    let b = right_fn(take_columns(x, right_cols)?)?
+    feature_union([a, b])?
+}

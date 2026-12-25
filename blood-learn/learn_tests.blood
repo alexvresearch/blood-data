@@ -485,4 +485,15 @@ test "histogram boosting, birch, bayesian gmm, lda, nca, elliptic envelope, dict
     assert rbm.transform(bin)?.shape() == [4, 3]
     let rte = RandomTreesEmbedding { n_estimators: 4, max_depth: 2, seed: 0 }.fit_transform(x)?
     assert rte.shape()[0] == 12 && rte.shape()[1] >= 4
+    // QuantileRegressor ignores upper outliers when estimating low quantile / median.
+    let xq = grid([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 8, 1)?
+    let yq: [f64] = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 100.0]
+    let qr = QuantileRegressor { quantile: 0.5, alpha: 0.0, max_iter: 100 }.fit(xq, yq)?
+    assert (qr.coef[0] - 2.0).abs() < 0.05
+    let fu = feature_union([xq.clone(), xq.clone()])?
+    assert fu.shape() == [8, 2]
+    let ct = column_transform<Error>(fu, [0], [1], { a => StandardScaler {}.fit(a)?.transform(a)? }, { b => b.clone() })?
+    assert ct.shape() == [8, 2]
+    let pipe_out = pipeline<Error>(xq, { a => StandardScaler {}.fit(a)?.transform(a)? }, { z => Ridge { alpha: 0.1 }.fit(z, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?.predict(z)? })?
+    assert pipe_out.len() == 8
 }
