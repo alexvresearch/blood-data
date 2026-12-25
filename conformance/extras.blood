@@ -73,6 +73,7 @@ fn extra(op: str, p: [str], n: [f64], a: [arr.Array<f64>]) -> Option<Vec<f64>> f
         "select_pct" => places(learn.select_percentile(x.values(), n[0])?),
         "select_model" => places(learn.select_from_model(x.values(), if n[0] < 0.0 { .None } else { .Some(n[0]) })),
         "nusvr" => learn.NuSVR { nu: n[0], c: n[1], kernel: .Some(.Rbf { gamma: n[2] }), tol: 1e-6 }.fit(x, a[1].values())?.predict(a[2])?,
+        "nusvc" => ints(learn.NuSVC { nu: n[0], kernel: .Some(.Rbf { gamma: n[1] }), tol: 1e-6 }.fit(x, labels(a[1]))?.predict(a[2])?),
         _ => return .None,
     })
 }

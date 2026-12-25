@@ -372,3 +372,117 @@ test "minibatch kmeans, mds, tsne, hdbscan, nusvr, sgd one-class and vectorizers
     let fh = FeatureHasher { n_features: 16, alternate_sign: true }.transform(recs)?
     assert fh.shape()[0] == 2 && fh.shape()[1] == 16
 }
+
+test "nusvc, chains, ecoc, stacking, self-training, target transform and rfecv" {
+    let x = grid([
+        -2.0, -2.0, -1.8, -1.5, -1.5, -1.9, -2.2, -1.7,
+        2.0, 2.0, 1.8, 1.5, 1.5, 1.9, 2.2, 1.7,
+    ], 8, 2)?
+    let y: [i64] = [0, 0, 0, 0, 1, 1, 1, 1]
+    let ns = NuSVC { nu: 0.5, kernel: .Some(.Rbf { gamma: 0.5 }), tol: 1e-5 }.fit(x, y)?
+    assert accuracy_score(y, ns.predict(x)?)? == 1.0
+    let ym_i = arr.from_vec<i64>([0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1], [8, 2])?
+    let cc = classifier_chain<Error>(x, ym_i, x) { a, b, c => RidgeClassifier { alpha: 0.1 }.fit(a, b)?.predict(c)? }?
+    assert cc.shape() == [8, 2]
+    let x3 = grid([-3.0, 0.0, -2.8, 0.2, -2.9, -0.2, 0.0, 3.0, 0.2, 2.8, -0.2, 2.9, 3.0, 0.0, 2.8, -0.2, 2.9, 0.2], 9, 2)?
+    let y3: [i64] = [0, 0, 0, 1, 1, 1, 2, 2, 2]
+    let ecoc = output_code_classify<Error>(x3, y3, x3, 2.0, 0) { a, b, c => RidgeClassifier { alpha: 0.5 }.fit(a, b)?.decision_function(c)?.values().to_vec() }?
+    assert accuracy_score(y3, ecoc)? == 1.0
+    let yr: [f64] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let xr = grid([1.0, 0.1, 2.0, -0.1, 3.0, 0.2, 4.0, -0.2, 5.0, 0.1, 6.0, -0.1, 7.0, 0.2, 8.0, -0.2], 8, 2)?
+    let r_p = Ridge { alpha: 0.1 }.fit(xr, yr)?.predict(xr)?
+    let l_p = LinearRegression {}.fit(xr, yr)?.predict(xr)?
+    let sr = stacking_regress<Error>([r_p.clone(), l_p.clone()], yr, [r_p, l_p]) { a, b, c => Ridge { alpha: 0.5 }.fit(a, b)?.predict(c)? }?
+    assert r2_score(yr, sr)? > 0.99
+    let lp = LogisticRegression { c: 2.0 }.fit(x, y)?.predict_proba(x)?
+    let gp = GaussianNB {}.fit(x, y)?.predict_proba(x)?
+    let sc = stacking_classify<Error>([lp.clone(), gp.clone()], y, [lp, gp]) { a, b, c => LogisticRegression { c: 1.0 }.fit(a, b)?.predict(c)? }?
+    assert accuracy_score(y, sc)? == 1.0
+    let semi_y: [i64] = [0, 0, -1, 0, 1, 1, -1, 1]
+    let (sp, updated) = self_training_classify<Error>(x, semi_y, x, 0.7, 5,
+        { a, b, c => LogisticRegression { c: 5.0 }.fit(a, b)?.predict_proba(c)? },
+        { a, b, c => LogisticRegression { c: 5.0 }.fit(a, b)?.predict(c)? },
+    )?
+    assert accuracy_score(y, sp)? == 1.0 && updated[2] == 0 && updated[6] == 1
+    let ye: Vec<f64> = [(0.3 * i.to_f64()).exp() for i in 1u64..9]
+    let ttr = transformed_target_regress<Error>(xr, ye, xr, { v => v.ln() }, { v => v.exp() }) { a, b, c => Ridge { alpha: 0.01 }.fit(a, b)?.predict(c)? }?
+    assert r2_score(ye, ttr)? > 0.99
+    let folds = KFold { n_splits: 4 }.split(8)?
+    let (best_cols, scs) = rfecv<Error>(xr, yr, folds, { s, t => LinearRegression {}.fit(s, t)?.coef.clone() }) { a, b, c, d => r2_score(d, LinearRegression {}.fit(a, b)?.predict(c)?)? }?
+    assert scs.len() == 2 && !best_cols.is_empty()
+    let (best_i, rscs) = randomized_search_cv<f64, f64, Error>([0.01, 0.1, 1.0, 10.0], xr, yr, folds, 3, 2) { p, a, b, c, d => r2_score(d, Ridge { alpha: p }.fit(a, b)?.predict(c)?)? }?
+    assert rscs.len() == 3 && best_i < 4
+}
+
+test "hashing vectorizer, count sketch, neighbor transformers, feature agglomeration, patches and biclustering" {
+    let hv = HashingVectorizer { n_features: 16 }.transform(["red cat sits", "blue dog runs"])?
+    assert hv.shape()[0] == 2 && hv.shape()[1] == 16
+    let x = grid([1.0, 1.0, 0.0, 2.0, 2.0, 0.0, 10.0, 10.0, 1.0, 11.0, 11.0, 1.0, 1.0, 1.0, 5.0, 2.0, 2.0, 5.0], 6, 3)?
+    let pcs = PolynomialCountSketch { gamma: 0.5, degree: 2, coef0: 1.0, n_components: 16, seed: 3 }.fit(x)?
+    assert pcs.transform(x)?.shape()[1] == 16
+    let knt = KNeighborsTransformer { n_neighbors: 2 }.fit_transform(x)?
+    assert knt.shape()[0] == 6 && knt.shape()[1] == 6
+    let rnt = RadiusNeighborsTransformer { radius: 2.0 }.fit_transform(x)?
+    assert rnt.shape()[0] == 6 && rnt.values()[0] == 0.0
+    let fa = FeatureAgglomeration { n_clusters: 2 }.fit(x)?
+    assert fa.transform(x)?.shape()[1] == 2
+    let img = grid([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], 3, 3)?
+    let ps = PatchExtractor { patch_h: 2, patch_w: 2 }.transform(img)?
+    assert ps.shape()[0] == 4 && ps.shape()[1] == 4
+    let blk = grid([5.0, 5.0, 0.0, 0.0, 5.0, 5.0, 0.0, 0.0, 0.0, 0.0, 5.0, 5.0, 0.0, 0.0, 5.0, 5.0], 4, 4)?
+    let (rr, cc) = SpectralCoclustering { n_clusters: 2, seed: 0 }.fit(blk)?
+    assert rr[0] == rr[1] && rr[0] != rr[2] && cc[0] == cc[1] && cc[0] != cc[2]
+    let (br, bc) = SpectralBiclustering { n_row_clusters: 2, n_col_clusters: 2, seed: 0 }.fit(blk)?
+    assert br[0] == br[1] && br[0] != br[2] && bc[0] == bc[1] && bc[0] != bc[2]
+    let ft = function_transform(img) { v => v * 2.0 }?
+    assert ft.values()[0] == 2.0 && ft.values()[8] == 18.0
+    let fr = freeze(LinearRegression {})
+    assert fr.model.fit_intercept
+}
+
+test "histogram boosting, birch, bayesian gmm, lda, nca, elliptic envelope, dictionary, imputer, cca, rbm and random trees embedding" {
+    let x = grid([
+        0.0, 0.0, 0.2, 0.1, 0.1, 0.2, -0.1, 0.1, 0.0, 0.3, 0.1, -0.1,
+        10.0, 10.0, 10.2, 10.1, 10.1, 10.2, 9.9, 10.1, 10.0, 10.3, 10.1, 9.9,
+    ], 12, 2)?
+    let y: [i64] = [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+    let yr: [f64] = [1.0, 1.1, 1.2, 0.9, 1.0, 1.1, 9.0, 9.1, 9.2, 8.9, 9.0, 9.1]
+    let hbr = HistGradientBoostingRegressor { max_iter: 30, max_depth: 2, min_samples_leaf: 2 }.fit(x, yr)?
+    assert r2_score(yr, hbr.predict(x)?)? > 0.95
+    let hbc = HistGradientBoostingClassifier { max_iter: 20, max_depth: 2, min_samples_leaf: 2 }.fit(x, y)?
+    assert accuracy_score(y, hbc.predict(x)?)? == 1.0
+    let br = Birch { threshold: 1.0, n_clusters: .Some(2) }.fit(x)?
+    assert br.labels[0] != br.labels[6]
+    let bgm = BayesianGaussianMixture { n_components: 2, reg_covar: 1e-2, seed: 0 }.fit(x)?
+    assert bgm.weights.len() == 2
+    let cnt = grid([5.0, 5.0, 0.0, 0.0, 4.0, 6.0, 0.0, 0.0, 0.0, 0.0, 5.0, 5.0, 0.0, 0.0, 6.0, 4.0], 4, 4)?
+    let lda = LatentDirichletAllocation { n_components: 2, max_iter: 30, seed: 1 }.fit(cnt)?
+    assert lda.transform(cnt)?.shape() == [4, 2]
+    let nca = NeighborhoodComponentsAnalysis { n_components: .Some(2), max_iter: 20, lr: 0.05 }.fit(x, y)?
+    assert nca.transform(x)?.shape() == [12, 2]
+    let xo = grid([0.0, 0.0, 0.1, -0.1, -0.1, 0.2, 0.2, 0.1, 0.0, -0.2, 0.1, 0.0, -0.2, 0.1, 0.05, 0.05, 100.0, 100.0], 9, 2)?
+    let ee = EllipticEnvelope { contamination: 0.15, support_fraction: 0.8 }.fit(xo)?
+    assert ee.predict(xo)?[8] == -1 && ee.predict(xo)?[0] == 1
+    let dl = DictionaryLearning { n_components: 2, alpha: 0.1, max_iter: 5, seed: 0 }.fit(x)?
+    assert dl.transform(x)?.shape() == [12, 2]
+    let spca = SparsePCA { n_components: 2, alpha: 0.1, max_iter: 5, seed: 0 }.fit(x)?
+    assert spca.transform(x)?.shape() == [12, 2]
+    let mbdl = MiniBatchDictionaryLearning { n_components: 2, alpha: 0.1, max_iter: 5, seed: 0 }.fit(x)?
+    assert mbdl.transform(x)?.shape() == [12, 2]
+    let mbsp = MiniBatchSparsePCA { n_components: 2, alpha: 0.1, max_iter: 5, seed: 0 }.fit(x)?
+    assert mbsp.transform(x)?.shape() == [12, 2]
+    let (mw, mh) = MiniBatchNMF { n_components: 2, max_iter: 30, seed: 0 }.fit_transform(cnt)?
+    assert mw.shape() == [4, 2] && mh.shape() == [2, 4]
+    let holes = grid([1.0, 2.0, 2.0, 4.0, 3.0, std.f64.NAN, 4.0, 8.0, 5.0, 10.0], 5, 2)?
+    let imp = IterativeImputer { max_iter: 5 }.fit_transform(holes)?
+    assert (imp.values()[5] - 6.0).abs() < 0.5
+    let (cx, cy) = CCA { n_components: 2 }.fit_transform(cnt, cnt)?
+    assert cx.shape() == [4, 2] && cy.shape() == [4, 2]
+    let (px, py) = PLSCanonical { n_components: 2 }.fit_transform(cnt, cnt)?
+    assert px.shape() == [4, 2] && py.shape() == [4, 2]
+    let bin = grid([1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0], 4, 4)?
+    let rbm = BernoulliRBM { n_components: 3, n_iter: 10, seed: 0 }.fit(bin)?
+    assert rbm.transform(bin)?.shape() == [4, 3]
+    let rte = RandomTreesEmbedding { n_estimators: 4, max_depth: 2, seed: 0 }.fit_transform(x)?
+    assert rte.shape()[0] == 12 && rte.shape()[1] >= 4
+}

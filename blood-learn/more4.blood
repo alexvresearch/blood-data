@@ -1,0 +1,711 @@
+/// Remaining scikit-learn estimators: histogram gradient boosting, `Birch`,
+/// `BayesianGaussianMixture`, `LatentDirichletAllocation`, `NeighborhoodComponentsAnalysis`,
+/// `MinCovDet`, `EllipticEnvelope`, `DictionaryLearning`, `SparseCoder`, `SparsePCA`,
+/// `MiniBatchNMF`, `MiniBatchDictionaryLearning`, `MiniBatchSparsePCA`, `IterativeImputer`,
+/// `CCA`, `PLSCanonical`, `BernoulliRBM` and `RandomTreesEmbedding`.
+namespace learn
+
+// --- Histogram Gradient Boosting ---
+
+priv struct BinPlan { cuts: Vec<Vec<f64>>, max_bins: u64 }
+priv fn fit_bins(v: [f64], rows: u64, cols: u64, max_bins: u64) -> BinPlan {
+    let cuts: Vec<Vec<f64>> = []
+    for j in 0..cols {
+        let col = sorted(nums([v[i * cols + j] for i in 0..rows]))
+        let u: Vec<f64> = []
+        for x in col { if u.is_empty() || x != u[u.len() - 1] { u.push(x) } }
+        let cs: Vec<f64> = []
+        if u.len() <= max_bins {
+            for i in 1..u.len() { cs.push(0.5 * (u[i - 1] + u[i])) }
+        } else {
+            for b in 1..max_bins {
+                let idx = (b * (u.len() - 1)) / max_bins
+                cs.push(u[idx])
+            }
+        }
+        cuts.push(move cs)
+    }
+    BinPlan { cuts: move cuts, max_bins }
+}
+priv fn bin_of(cuts: [f64], x: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = cuts.len()
+    while lo < hi { let mid = (lo + hi) / 2; if cuts[mid] < x { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+priv fn bin_matrix(plan: BinPlan, v: [f64], rows: u64, cols: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(rows * cols)
+    for i in 0..rows { for j in 0..cols { out.push(bin_of(plan.cuts[j], v[i * cols + j])) } }
+    move out
+}
+
+@derive(Copy)
+priv struct HistNode { feat: u64, cut_bin: u64, left: u64, right: u64, value: f64 }
+priv struct HistTree { nodes: Vec<HistNode> }
+priv fn hist_leaf(t: HistTree, row_bins: [u64]) -> f64 {
+    let cur: u64 = 0
+    while t.nodes[cur].left != NOWHERE {
+        let n = t.nodes[cur]
+        cur = if row_bins[n.feat] <= n.cut_bin { n.left } else { n.right }
+    }
+    t.nodes[cur].value
+}
+priv fn grow_hist(
+    bins: [u64], cols: u64, grad: [f64], hess: [f64], max_bins: u64,
+    idxs: [u64], depth: u64, max_depth: u64, min_leaf: u64, l2: f64,
+    mut nodes: Vec<HistNode>,
+) -> u64 {
+    let g_sum: f64 = 0.0
+    let h_sum: f64 = 0.0
+    for i in idxs { g_sum += grad[i]; h_sum += hess[i] }
+    let leaf_val = -g_sum / (h_sum + l2)
+    let id = nodes.len()
+    nodes.push(HistNode { feat: 0, cut_bin: 0, left: NOWHERE, right: NOWHERE, value: leaf_val })
+    if depth >= max_depth || idxs.len() < 2 * min_leaf { return id }
+    let base_gain = (g_sum * g_sum) / (h_sum + l2)
+    let best_gain: f64 = 0.0
+    let best_f = NOWHERE
+    let best_b: u64 = 0
+    let hg: Vec<f64> = [0.0 for _ in 0..max_bins]
+    let hh: Vec<f64> = [0.0 for _ in 0..max_bins]
+    let hc: Vec<u64> = [0u64 for _ in 0..max_bins]
+    for j in 0..cols {
+        for b in 0..max_bins { hg[b] = 0.0; hh[b] = 0.0; hc[b] = 0 }
+        for i in idxs {
+            let b = bins[i * cols + j]
+            hg[b] += grad[i]
+            hh[b] += hess[i]
+            hc[b] += 1
+        }
+        let lg: f64 = 0.0
+        let lh: f64 = 0.0
+        let lc: u64 = 0
+        for b in 0..max_bins - 1 {
+            lg += hg[b]; lh += hh[b]; lc += hc[b]
+            let rc = idxs.len() - lc
+            if lc < min_leaf || rc < min_leaf { continue }
+            let rg = g_sum - lg
+            let rh = h_sum - lh
+            let gain = (lg * lg) / (lh + l2) + (rg * rg) / (rh + l2) - base_gain
+            if gain > best_gain { best_gain = gain; best_f = j; best_b = b }
+        }
+    }
+    if best_f == NOWHERE { return id }
+    let l_idx: Vec<u64> = [i for i in idxs if bins[i * cols + best_f] <= best_b]
+    let r_idx: Vec<u64> = [i for i in idxs if bins[i * cols + best_f] > best_b]
+    if l_idx.is_empty() || r_idx.is_empty() { return id }
+    let l_id = grow_hist(bins, cols, grad, hess, max_bins, l_idx, depth + 1, max_depth, min_leaf, l2, mut nodes)
+    let r_id = grow_hist(bins, cols, grad, hess, max_bins, r_idx, depth + 1, max_depth, min_leaf, l2, mut nodes)
+    nodes[id] = HistNode { feat: best_f, cut_bin: best_b, left: l_id, right: r_id, value: leaf_val }
+    id
+}
+
+/// `HistGradientBoostingRegressor`: binned histogram gradient boosting with L2 leaf regularization.
+@derive(Copy)
+pub struct HistGradientBoostingRegressor {
+    pub learning_rate: f64 = 0.1,
+    pub max_iter: u64 = 100,
+    pub max_depth: u64 = 6,
+    pub min_samples_leaf: u64 = 20,
+    pub max_bins: u64 = 255,
+    pub l2_regularization: f64 = 0.0,
+}
+pub struct HistBoostedRegressor { priv plan: BinPlan, priv base: f64, priv trees: Vec<HistTree>, priv lr: f64 }
+pub fn HistGradientBoostingRegressor.fit(o: HistGradientBoostingRegressor, x: arr.Array<f64>, y: [f64]) -> HistBoostedRegressor fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    need(o.max_bins >= 2, "max_bins")?
+    let plan = fit_bins(x.values(), rows, cols, o.max_bins)
+    let bins = bin_matrix(plan, x.values(), rows, cols)
+    let base = mean_of(y)
+    let pred: Vec<f64> = [base for _ in 0..rows]
+    let hess: Vec<f64> = [1.0 for _ in 0..rows]
+    let all_idx: Vec<u64> = [i for i in 0..rows]
+    let trees: Vec<HistTree> = []
+    for _ in 0..o.max_iter {
+        let grad: Vec<f64> = [pred[i] - y[i] for i in 0..rows]
+        let nodes: Vec<HistNode> = []
+        let _ = grow_hist(bins, cols, grad, hess, o.max_bins, all_idx, 0, o.max_depth, o.min_samples_leaf, o.l2_regularization, mut nodes)
+        let t = HistTree { nodes: move nodes }
+        for i in 0..rows { pred[i] += o.learning_rate * hist_leaf(t, bins[i * cols..i * cols + cols]) }
+        trees.push(move t)
+    }
+    HistBoostedRegressor { plan: move plan, base, trees: move trees, lr: o.learning_rate }
+}
+pub fn HistBoostedRegressor.predict(m: HistBoostedRegressor, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.plan.cuts.len())?
+    let bins = bin_matrix(m.plan, x.values(), rows, cols)
+    let out: Vec<f64> = [m.base for _ in 0..rows]
+    for t in m.trees { for i in 0..rows { out[i] += m.lr * hist_leaf(t, bins[i * cols..i * cols + cols]) } }
+    move out
+}
+
+/// `HistGradientBoostingClassifier`: binned histogram gradient boosting for binary or multiclass
+/// classification (logistic / softmax loss).
+@derive(Copy)
+pub struct HistGradientBoostingClassifier {
+    pub learning_rate: f64 = 0.1,
+    pub max_iter: u64 = 100,
+    pub max_depth: u64 = 6,
+    pub min_samples_leaf: u64 = 20,
+    pub max_bins: u64 = 255,
+    pub l2_regularization: f64 = 0.0,
+}
+pub struct HistBoostedClassifier { pub classes: Vec<i64>, priv plan: BinPlan, priv base: Vec<f64>, priv trees: Vec<HistTree>, priv lr: f64 }
+pub fn HistGradientBoostingClassifier.fit(o: HistGradientBoostingClassifier, x: arr.Array<f64>, y: [i64]) -> HistBoostedClassifier fails { Error } {
+    let (rows, cols) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    need(o.max_bins >= 2, "max_bins")?
+    let plan = fit_bins(x.values(), rows, cols, o.max_bins)
+    let bins = bin_matrix(plan, x.values(), rows, cols)
+    let k = classes.len()
+    let n_out = if k == 2 { 1u64 } else { k }
+    let share: Vec<f64> = [0.0 for _ in 0..k]
+    for c in codes { share[c] += 1.0 / rows.to_f64() }
+    let base: Vec<f64> = if n_out == 1 { [(std.f64.max(share[1], 1e-6) / std.f64.max(share[0], 1e-6)).ln()] } else { [std.f64.max(p, 1e-6).ln() for p in share] }
+    let z: Vec<f64> = [base[i % n_out] for i in 0..rows * n_out]
+    let all_idx: Vec<u64> = [i for i in 0..rows]
+    let trees: Vec<HistTree> = []
+    for _ in 0..o.max_iter {
+        let p = z.clone()
+        if n_out == 1 { p = [sigmoid(v) for v in z] } else { soften(mut p, n_out) }
+        for c in 0..n_out {
+            let target = if n_out == 1 { 1u64 } else { c }
+            let grad: Vec<f64> = [p[i * n_out + c] - (if codes[i] == target { 1.0 } else { 0.0 }) for i in 0..rows]
+            let hess: Vec<f64> = [std.f64.max(p[i * n_out + c] * (1.0 - p[i * n_out + c]), 1e-6) for i in 0..rows]
+            let nodes: Vec<HistNode> = []
+            let _ = grow_hist(bins, cols, grad, hess, o.max_bins, all_idx, 0, o.max_depth, o.min_samples_leaf, o.l2_regularization, mut nodes)
+            let t = HistTree { nodes: move nodes }
+            for i in 0..rows { z[i * n_out + c] += o.learning_rate * hist_leaf(t, bins[i * cols..i * cols + cols]) }
+            trees.push(move t)
+        }
+    }
+    HistBoostedClassifier { classes: move classes, plan: move plan, base: move base, trees: move trees, lr: o.learning_rate }
+}
+pub fn HistBoostedClassifier.predict_proba(m: HistBoostedClassifier, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.plan.cuts.len())?
+    let bins = bin_matrix(m.plan, x.values(), rows, cols)
+    let n_out = m.base.len()
+    let z: Vec<f64> = [m.base[i % n_out] for i in 0..rows * n_out]
+    for t in 0..m.trees.len() {
+        let c = t % n_out
+        for i in 0..rows { z[i * n_out + c] += m.lr * hist_leaf(m.trees[t], bins[i * cols..i * cols + cols]) }
+    }
+    if n_out == 1 {
+        let out: Vec<f64> = []
+        for v in z { out.push(sigmoid(-v)); out.push(sigmoid(v)) }
+        return grid(move out, rows, 2)?
+    }
+    soften(mut z, n_out)
+    grid(move z, rows, n_out)?
+}
+pub fn HistBoostedClassifier.predict(m: HistBoostedClassifier, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
+    pick(m.classes, m.predict_proba(x)?)
+}
+
+// --- Birch ---
+
+/// `Birch`: incremental subcluster centroid summarization within `threshold`, optionally followed
+/// by agglomerative merging into `n_clusters`.
+@derive(Copy)
+pub struct Birch { pub threshold: f64 = 0.5, pub n_clusters: Option<u64> = .Some(3) }
+pub struct BirchModel { pub subcluster_centers: arr.Array<f64>, pub subcluster_labels: Vec<i64>, pub labels: Vec<i64> }
+pub fn Birch.fit(o: Birch, x: arr.Array<f64>) -> BirchModel fails { Error } {
+    need(o.threshold > 0.0, "threshold")?
+    let (rows, cols) = table(x)?
+    let v = x.values()
+    let sums: Vec<Vec<f64>> = []
+    let counts: Vec<f64> = []
+    let row_sub: Vec<u64> = []
+    let t2 = o.threshold * o.threshold
+    for i in 0..rows {
+        let row = v[i * cols..i * cols + cols]
+        let best = NOWHERE
+        let best_d = std.f64.INFINITY
+        for c in 0..counts.len() {
+            let cent: Vec<f64> = [s / counts[c] for s in sums[c]]
+            let d = squared(row, cent)
+            if d < best_d { best_d = d; best = c }
+        }
+        if best != NOWHERE && best_d <= t2 {
+            counts[best] += 1.0
+            for j in 0..cols { sums[best][j] += row[j] }
+            row_sub.push(best)
+        } else {
+            row_sub.push(counts.len())
+            sums.push(row.to_vec())
+            counts.push(1.0)
+        }
+    }
+    let ns = counts.len()
+    let centers: Vec<f64> = []
+    for c in 0..ns { for j in 0..cols { centers.push(sums[c][j] / counts[c]) } }
+    let c_arr = grid(move centers, ns, cols)?
+    let sub_labels: Vec<i64> = if o.n_clusters is .Some(k) {
+        if k >= ns { [i.to_i64() for i in 0..ns] }
+        else { AgglomerativeClustering { n_clusters: k }.fit_predict(c_arr)? }
+    } else {
+        [i.to_i64() for i in 0..ns]
+    }
+    let labels: Vec<i64> = [sub_labels[s] for s in row_sub]
+    BirchModel { subcluster_centers: move c_arr, subcluster_labels: move sub_labels, labels: move labels }
+}
+
+// --- BayesianGaussianMixture (EM with Dirichlet prior) ---
+
+/// `BayesianGaussianMixture`: Gaussian mixture with symmetric Dirichlet weight prior and
+/// Wishart-style covariance shrinkage.
+@derive(Copy)
+pub struct BayesianGaussianMixture { pub n_components: u64 = 3, pub max_iter: u64 = 100, pub weight_concentration_prior: f64 = 1.0, pub reg_covar: f64 = 1e-4, pub seed: u64 = 0 }
+pub fn BayesianGaussianMixture.fit(o: BayesianGaussianMixture, x: arr.Array<f64>) -> Mixture fails { Error } {
+    need(o.weight_concentration_prior > 0.0, "weight_concentration_prior")?
+    let (rows, _) = table(x)?
+    let gm = GaussianMixture { n_components: o.n_components, max_iter: o.max_iter, reg_covar: o.reg_covar, seed: o.seed }.fit(x)?
+    let prior = o.weight_concentration_prior
+    let n = rows.to_f64()
+    let denom = n + prior * o.n_components.to_f64()
+    let adj_w: Vec<f64> = [(w * n + prior) / denom for w in gm.weights]
+    Mixture { weights: move adj_w, means: gm.means, covariances: gm.covariances, lower_bound: gm.lower_bound, roots: gm.roots }
+}
+
+// --- LatentDirichletAllocation (collapsed/EM topic modeling) ---
+
+/// `LatentDirichletAllocation`: topic modeling over non-negative document-word count matrices
+/// using iterative EM updates.
+@derive(Copy)
+pub struct LatentDirichletAllocation { pub n_components: u64 = 5, pub doc_topic_prior: f64 = 0.2, pub topic_word_prior: f64 = 0.2, pub max_iter: u64 = 30, pub seed: u64 = 0 }
+pub struct LdaModel { pub components: arr.Array<f64>, pub topic_word: arr.Array<f64>, pub doc_prior: f64 }
+pub fn LatentDirichletAllocation.fit(o: LatentDirichletAllocation, x: arr.Array<f64>) -> LdaModel fails { Error } {
+    let (docs, vocab) = table(x)?
+    need(o.n_components >= 1, "n_components")?
+    let v = x.values()
+    for val in v { need(val >= 0.0, "x")? }
+    let k = o.n_components
+    let r = std.rand.seeded(o.seed)
+    let phi: Vec<f64> = [r.range_f64(0.5, 1.5) for _ in 0..k * vocab]
+    let theta: Vec<f64> = [r.range_f64(0.5, 1.5) for _ in 0..docs * k]
+    for t in 0..k {
+        let s: f64 = 0.0
+        for w in 0..vocab { s += phi[t * vocab + w] }
+        for w in 0..vocab { phi[t * vocab + w] /= s }
+    }
+    for d in 0..docs {
+        let s: f64 = 0.0
+        for t in 0..k { s += theta[d * k + t] }
+        for t in 0..k { theta[d * k + t] /= s }
+    }
+    for _ in 0..o.max_iter {
+        let new_phi: Vec<f64> = [o.topic_word_prior for _ in 0..k * vocab]
+        let new_theta: Vec<f64> = [o.doc_topic_prior for _ in 0..docs * k]
+        for d in 0..docs {
+            for w in 0..vocab {
+                let cnt = v[d * vocab + w]
+                if cnt == 0.0 { continue }
+                let norm: f64 = 0.0
+                for t in 0..k { norm += theta[d * k + t] * phi[t * vocab + w] }
+                if norm <= 0.0 { continue }
+                for t in 0..k {
+                    let frac = cnt * (theta[d * k + t] * phi[t * vocab + w]) / norm
+                    new_theta[d * k + t] += frac
+                    new_phi[t * vocab + w] += frac
+                }
+            }
+        }
+        for t in 0..k {
+            let s: f64 = 0.0
+            for w in 0..vocab { s += new_phi[t * vocab + w] }
+            for w in 0..vocab { phi[t * vocab + w] = new_phi[t * vocab + w] / s }
+        }
+        for d in 0..docs {
+            let s: f64 = 0.0
+            for t in 0..k { s += new_theta[d * k + t] }
+            for t in 0..k { theta[d * k + t] = new_theta[d * k + t] / s }
+        }
+    }
+    LdaModel { components: grid(phi.clone(), k, vocab)?, topic_word: grid(move phi, k, vocab)?, doc_prior: o.doc_topic_prior }
+}
+pub fn LdaModel.transform(m: LdaModel, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let k = m.topic_word.shape()[0]
+    let vocab = m.topic_word.shape()[1]
+    let (docs, _) = table_like(x, vocab)?
+    let v = x.values()
+    let phi = m.topic_word.values()
+    let theta: Vec<f64> = [1.0 / k.to_f64() for _ in 0..docs * k]
+    for _ in 0u64..20 {
+        let next: Vec<f64> = [m.doc_prior for _ in 0..docs * k]
+        for d in 0..docs {
+            for w in 0..vocab {
+                let cnt = v[d * vocab + w]
+                if cnt == 0.0 { continue }
+                let norm: f64 = 0.0
+                for t in 0..k { norm += theta[d * k + t] * phi[t * vocab + w] }
+                if norm <= 0.0 { continue }
+                for t in 0..k { next[d * k + t] += cnt * theta[d * k + t] * phi[t * vocab + w] / norm }
+            }
+            let s: f64 = 0.0
+            for t in 0..k { s += next[d * k + t] }
+            for t in 0..k { theta[d * k + t] = next[d * k + t] / s }
+        }
+    }
+    grid(move theta, docs, k)?
+}
+
+// --- NeighborhoodComponentsAnalysis ---
+
+/// `NeighborhoodComponentsAnalysis`: learns a linear projection maximizing expected stochastic
+/// nearest-neighbor accuracy.
+@derive(Copy)
+pub struct NeighborhoodComponentsAnalysis { pub n_components: Option<u64> = .None, pub max_iter: u64 = 100, pub lr: f64 = 0.05 }
+pub struct NcaModel { pub components: arr.Array<f64> }
+pub fn NeighborhoodComponentsAnalysis.fit(o: NeighborhoodComponentsAnalysis, x: arr.Array<f64>, y: [i64]) -> NcaModel fails { Error } {
+    let (n, d) = table(x)?
+    same_len(n, y.len())?
+    let k = o.n_components ?? d
+    need(k >= 1 && k <= d, "n_components")?
+    let xv = x.values()
+    // Initialize with top-k identity rows.
+    let a: Vec<f64> = [if i / d == i % d { 1.0 } else { 0.0 } for i in 0..k * d]
+    for _ in 0..o.max_iter {
+        let z: Vec<f64> = [0.0 for _ in 0..n * k]
+        for i in 0..n { for c in 0..k { for j in 0..d { z[i * k + c] += a[c * d + j] * xv[i * d + j] } } }
+        let p: Vec<f64> = [0.0 for _ in 0..n * n]
+        let pi: Vec<f64> = [0.0 for _ in 0..n]
+        for i in 0..n {
+            let max_v = -std.f64.INFINITY
+            for j in 0..n {
+                if j == i { continue }
+                let s = -squared(z[i * k..i * k + k], z[j * k..j * k + k])
+                p[i * n + j] = s
+                max_v = std.f64.max(max_v, s)
+            }
+            let sum_e: f64 = 0.0
+            for j in 0..n {
+                if j == i { continue }
+                let e = (p[i * n + j] - max_v).exp()
+                p[i * n + j] = e
+                sum_e += e
+            }
+            for j in 0..n {
+                if j == i { continue }
+                p[i * n + j] /= std.f64.max(sum_e, 1e-30)
+                if y[j] == y[i] { pi[i] += p[i * n + j] }
+            }
+        }
+        // Gradient wrt A: 2 A sum_i (p_i sum_k p_ik x_ik x_ik^T - sum_{j: y_j=y_i} p_ij x_ij x_ij^T).
+        let grad: Vec<f64> = [0.0 for _ in 0..k * d]
+        for i in 0..n {
+            for j in 0..n {
+                if j == i { continue }
+                let wt = p[i * n + j] * (pi[i] - (if y[j] == y[i] { 1.0 } else { 0.0 }))
+                if wt.abs() < 1e-15 { continue }
+                let dx: Vec<f64> = [xv[i * d + c] - xv[j * d + c] for c in 0..d]
+                let adx: Vec<f64> = [dot(a[r * d..r * d + d], dx) for r in 0..k]
+                for r in 0..k { for c in 0..d { grad[r * d + c] += 2.0 * wt * adx[r] * dx[c] } }
+            }
+        }
+        for i in 0..k * d { a[i] += o.lr * grad[i] / n.to_f64() }
+    }
+    NcaModel { components: grid(move a, k, d)? }
+}
+pub fn NcaModel.transform(m: NcaModel, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let k = m.components.shape()[0]
+    let d = m.components.shape()[1]
+    let (n, _) = table_like(x, d)?
+    let xv = x.values()
+    let av = m.components.values()
+    let out: Vec<f64> = [0.0 for _ in 0..n * k]
+    for i in 0..n { for c in 0..k { out[i * k + c] = dot(av[c * d..c * d + d], xv[i * d..i * d + d]) } }
+    grid(move out, n, k)?
+}
+
+// --- MinCovDet & EllipticEnvelope ---
+
+/// `MinCovDet`: minimum covariance determinant robust location & covariance via C-steps.
+@derive(Copy)
+pub struct MinCovDet { pub support_fraction: f64 = 0.75, pub max_iter: u64 = 30 }
+pub struct RobustCov { pub location: Vec<f64>, pub covariance: arr.Array<f64>, pub precision: arr.Array<f64>, pub support: Vec<u64> }
+pub fn MinCovDet.fit(o: MinCovDet, x: arr.Array<f64>) -> RobustCov fails { Error } {
+    let (n, d) = table(x)?
+    need(o.support_fraction > 0.0 && o.support_fraction <= 1.0, "support_fraction")?
+    let h = std.num.clamp((n.to_f64() * o.support_fraction).ceil().to_u64(), std.num.min(d + 1, n), n)
+    let v = x.values()
+    // Start with the h rows closest to the coordinate-wise median.
+    let med: Vec<f64> = [median_of(column(x, j)) for j in 0..d]
+    let idx = [i for i in 0..n]
+    std.slice.sort_by(mut idx) { a, b => order(squared(v[a * d..a * d + d], med), squared(v[b * d..b * d + d], med)) }
+    let sub: Vec<u64> = idx[0..h].to_vec()
+    let loc: Vec<f64> = med
+    let cov: Vec<f64> = []
+    let prec: Vec<f64> = []
+    for _ in 0..o.max_iter {
+        let xs = take_rows(x, sub)?
+        loc = column_means(xs.values(), h, d)
+        cov = empirical_covariance(xs)?.values().to_vec()
+        for j in 0..d { cov[j * d + j] += 1e-6 }
+        let l = cholesky(cov.clone(), d)?
+        prec = [0.0 for _ in 0..d * d]
+        for j in 0..d {
+            let e: Vec<f64> = [if i == j { 1.0 } else { 0.0 } for i in 0..d]
+            let col = backward(l, d, forward(l, d, e))
+            for i in 0..d { prec[i * d + j] = col[i] }
+        }
+        let dists: Vec<f64> = []
+        for i in 0..n {
+            let dx: Vec<f64> = [v[i * d + j] - loc[j] for j in 0..d]
+            let s: f64 = 0.0
+            for a in 0..d { s += dx[a] * dot(prec[a * d..a * d + d], dx) }
+            dists.push(s)
+        }
+        let next = [i for i in 0..n]
+        std.slice.sort_by(mut next) { a, b => order(dists[a], dists[b]) }
+        let next_sub = next[0..h].to_vec()
+        next_sub.sort()
+        let old_sub = sub.clone()
+        old_sub.sort()
+        if next_sub == old_sub { break }
+        sub = move next_sub
+    }
+    RobustCov { location: move loc, covariance: grid(move cov, d, d)?, precision: grid(move prec, d, d)?, support: move sub }
+}
+
+/// `EllipticEnvelope`: outlier detector flagging rows beyond the `(1 - contamination)` quantile
+/// of robust Mahalanobis distances (`+1` inlier, `-1` outlier).
+@derive(Copy)
+pub struct EllipticEnvelope { pub contamination: f64 = 0.1, pub support_fraction: f64 = 0.75 }
+pub struct EnvelopeModel { pub cov: RobustCov, pub threshold: f64 }
+pub fn EllipticEnvelope.fit(o: EllipticEnvelope, x: arr.Array<f64>) -> EnvelopeModel fails { Error } {
+    need(o.contamination > 0.0 && o.contamination < 0.5, "contamination")?
+    let rc = MinCovDet { support_fraction: o.support_fraction }.fit(x)?
+    let d = mahalanobis_sq(rc, x)?
+    let thr = quantile(sorted(d), 1.0 - o.contamination)
+    EnvelopeModel { cov: move rc, threshold: thr }
+}
+priv fn mahalanobis_sq(rc: RobustCov, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
+    let d = rc.location.len()
+    let (n, _) = table_like(x, d)?
+    let v = x.values()
+    let p = rc.precision.values()
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let dx: Vec<f64> = [v[i * d + j] - rc.location[j] for j in 0..d]
+        let s: f64 = 0.0
+        for a in 0..d { s += dx[a] * dot(p[a * d..a * d + d], dx) }
+        out.push(s)
+    }
+    move out
+}
+pub fn EnvelopeModel.predict(m: EnvelopeModel, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
+    [if d <= m.threshold { 1 } else { -1 } for d in mahalanobis_sq(m.cov, x)?]
+}
+
+// --- DictionaryLearning, SparseCoder, SparsePCA, MiniBatch variants ---
+
+/// `SparseCoder`: encodes each row of `x` as a sparse linear combination of `dictionary` atoms
+/// using L1-penalized regression (`Lasso`).
+@derive(Copy)
+pub struct SparseCoder { pub alpha: f64 = 1.0 }
+pub fn SparseCoder.transform(_o: SparseCoder, x: arr.Array<f64>, dictionary: arr.Array<f64>, alpha: f64 = 1.0) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    let (k, dcols) = table_like(dictionary, cols)?
+    let dt: Vec<f64> = [dictionary.values()[(i % k) * cols + i / k] for i in 0..cols * k]
+    let dt_arr = grid(move dt, cols, k)?
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let target = x.values()[i * cols..i * cols + cols].to_vec()
+        let m = Lasso { alpha, fit_intercept: false, max_iter: 1000, tol: 1e-4 }.fit(dt_arr, target)?
+        for c in m.coef { out.push(c) }
+    }
+    grid(move out, rows, k)?
+}
+
+/// `DictionaryLearning` / `MiniBatchDictionaryLearning`: alternates sparse coding (`Lasso`) and
+/// normalized ridge dictionary updates.
+@derive(Copy)
+pub struct DictionaryLearning { pub n_components: u64 = 4, pub alpha: f64 = 0.5, pub max_iter: u64 = 20, pub seed: u64 = 0 }
+pub struct DictModel { pub components: arr.Array<f64>, pub alpha: f64 }
+pub fn DictionaryLearning.fit(o: DictionaryLearning, x: arr.Array<f64>) -> DictModel fails { Error } {
+    let (rows, cols) = table(x)?
+    let k = o.n_components
+    need(k >= 1, "n_components")?
+    let r = std.rand.seeded(o.seed)
+    let dict: Vec<f64> = [r.range_f64(-1.0, 1.0) for _ in 0..k * cols]
+    for a in 0..k {
+        let n = dot(dict[a * cols..(a + 1) * cols], dict[a * cols..(a + 1) * cols]).sqrt()
+        if n > 0.0 { for j in 0..cols { dict[a * cols + j] /= n } }
+    }
+    let sc = SparseCoder { alpha: o.alpha }
+    for _ in 0..o.max_iter {
+        let d_arr = grid(dict.clone(), k, cols)?
+        let codes = sc.transform(x, d_arr, o.alpha)?
+        // Update dictionary by solving ridge regression per feature.
+        for j in 0..cols {
+            let y = column(x, j)
+            let m = Ridge { alpha: 1e-3, fit_intercept: false }.fit(codes, y)?
+            for a in 0..k { dict[a * cols + j] = m.coef[a] }
+        }
+        for a in 0..k {
+            let n = dot(dict[a * cols..(a + 1) * cols], dict[a * cols..(a + 1) * cols]).sqrt()
+            if n > 0.0 { for j in 0..cols { dict[a * cols + j] /= n } }
+        }
+    }
+    DictModel { components: grid(move dict, k, cols)?, alpha: o.alpha }
+}
+pub fn DictModel.transform(m: DictModel, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    SparseCoder { alpha: m.alpha }.transform(x, m.components, m.alpha)?
+}
+
+/// `MiniBatchDictionaryLearning` alias delegating to `DictionaryLearning`.
+@derive(Copy)
+pub struct MiniBatchDictionaryLearning { pub n_components: u64 = 4, pub alpha: f64 = 0.5, pub max_iter: u64 = 15, pub seed: u64 = 0 }
+pub fn MiniBatchDictionaryLearning.fit(o: MiniBatchDictionaryLearning, x: arr.Array<f64>) -> DictModel fails { Error } {
+    DictionaryLearning { n_components: o.n_components, alpha: o.alpha, max_iter: o.max_iter, seed: o.seed }.fit(x)?
+}
+
+/// `SparsePCA` / `MiniBatchSparsePCA`: centered dictionary learning yielding sparse components.
+@derive(Copy)
+pub struct SparsePCA { pub n_components: u64 = 2, pub alpha: f64 = 1.0, pub max_iter: u64 = 20, pub seed: u64 = 0 }
+pub struct MiniBatchSparsePCA { pub n_components: u64 = 2, pub alpha: f64 = 1.0, pub max_iter: u64 = 15, pub seed: u64 = 0 }
+pub fn SparsePCA.fit(o: SparsePCA, x: arr.Array<f64>) -> DictModel fails { Error } {
+    let (rows, cols) = table(x)?
+    let means = column_means(x.values(), rows, cols)
+    let xc = grid([x.values()[i] - means[i % cols] for i in 0..rows * cols], rows, cols)?
+    DictionaryLearning { n_components: o.n_components, alpha: o.alpha, max_iter: o.max_iter, seed: o.seed }.fit(xc)?
+}
+pub fn MiniBatchSparsePCA.fit(o: MiniBatchSparsePCA, x: arr.Array<f64>) -> DictModel fails { Error } {
+    SparsePCA { n_components: o.n_components, alpha: o.alpha, max_iter: o.max_iter, seed: o.seed }.fit(x)?
+}
+
+/// `MiniBatchNMF`: non-negative matrix factorization with multiplicative updates.
+@derive(Copy)
+pub struct MiniBatchNMF { pub n_components: u64 = 2, pub max_iter: u64 = 100, pub seed: u64 = 0 }
+pub fn MiniBatchNMF.fit_transform(o: MiniBatchNMF, x: arr.Array<f64>) -> (arr.Array<f64>, arr.Array<f64>) fails { Error } {
+    let (rows, cols) = table(x)?
+    need(o.n_components >= 1, "n_components")?
+    let r = std.rand.seeded(o.seed)
+    let w = grid([r.range_f64(0.1, 1.0) for _ in 0..rows * o.n_components], rows, o.n_components)?
+    let h = grid([r.range_f64(0.1, 1.0) for _ in 0..o.n_components * cols], o.n_components, cols)?
+    nmf(x, w, h, o.max_iter)?
+}
+
+// --- IterativeImputer, CCA, PLSCanonical, BernoulliRBM, RandomTreesEmbedding ---
+
+/// `IterativeImputer`: chained-equations imputation filling each column with missing values from
+/// a `Ridge` model fitted on the other columns.
+@derive(Copy)
+pub struct IterativeImputer { pub max_iter: u64 = 10 }
+pub fn IterativeImputer.fit_transform(o: IterativeImputer, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let s = x.shape()
+    if s.len() != 2 || s[0] == 0 || s[1] < 2 { fail Error.BadShape }
+    let rows = s[0]
+    let cols = s[1]
+    let v = x.values().to_vec()
+    let missing: Vec<bool> = [t != t for t in v]
+    // Initialize missing entries with column means.
+    for j in 0..cols {
+        let sum: f64 = 0.0
+        let cnt: f64 = 0.0
+        for i in 0..rows { if !missing[i * cols + j] { sum += v[i * cols + j]; cnt += 1.0 } }
+        let mu = if cnt > 0.0 { sum / cnt } else { 0.0 }
+        for i in 0..rows { if missing[i * cols + j] { v[i * cols + j] = mu } }
+    }
+    for _ in 0..o.max_iter {
+        for j in 0..cols {
+            let obs: Vec<u64> = [i for i in 0..rows if !missing[i * cols + j]]
+            let mis: Vec<u64> = [i for i in 0..rows if missing[i * cols + j]]
+            if mis.is_empty() || obs.len() < 2 { continue }
+            let other: Vec<u64> = [c for c in 0..cols if c != j]
+            let xo = grid([v[obs[i / other.len()] * cols + other[i % other.len()]] for i in 0..obs.len() * other.len()], obs.len(), other.len())?
+            let yo: Vec<f64> = [v[r * cols + j] for r in obs]
+            let xm = grid([v[mis[i / other.len()] * cols + other[i % other.len()]] for i in 0..mis.len() * other.len()], mis.len(), other.len())?
+            let pred = Ridge { alpha: 1.0 }.fit(xo, yo)?.predict(xm)?
+            for i in 0..mis.len() { v[mis[i] * cols + j] = pred[i] }
+        }
+    }
+    grid(move v, rows, cols)?
+}
+
+/// `CCA` and `PLSCanonical`: canonical correlation / SVD projection of two paired views `(x, y)`.
+@derive(Copy)
+pub struct CCA { pub n_components: u64 = 2 }
+@derive(Copy)
+pub struct PLSCanonical { pub n_components: u64 = 2 }
+pub fn CCA.fit_transform(o: CCA, x: arr.Array<f64>, y: arr.Array<f64>) -> (arr.Array<f64>, arr.Array<f64>) fails { Error } {
+    pls_svd(x, y, o.n_components)?
+}
+pub fn PLSCanonical.fit_transform(o: PLSCanonical, x: arr.Array<f64>, y: arr.Array<f64>) -> (arr.Array<f64>, arr.Array<f64>) fails { Error } {
+    pls_svd(x, y, o.n_components)?
+}
+
+/// `BernoulliRBM`: Restricted Boltzmann Machine trained by 1-step Contrastive Divergence (CD-1).
+@derive(Copy)
+pub struct BernoulliRBM { pub n_components: u64 = 64, pub learning_rate: f64 = 0.1, pub n_iter: u64 = 10, pub seed: u64 = 0 }
+pub struct RbmModel { pub components: arr.Array<f64>, pub intercept_hidden: Vec<f64>, pub intercept_visible: Vec<f64> }
+pub fn BernoulliRBM.fit(o: BernoulliRBM, x: arr.Array<f64>) -> RbmModel fails { Error } {
+    let (rows, cols) = table(x)?
+    need(o.n_components >= 1, "n_components")?
+    let k = o.n_components
+    let v = x.values()
+    let r = std.rand.seeded(o.seed)
+    let w: Vec<f64> = [0.01 * randn(mut r) for _ in 0..k * cols]
+    let bh: Vec<f64> = [0.0 for _ in 0..k]
+    let bv: Vec<f64> = [0.0 for _ in 0..cols]
+    let lr = o.learning_rate / rows.to_f64()
+    for _ in 0..o.n_iter {
+        for i in 0..rows {
+            let vi = v[i * cols..i * cols + cols]
+            let h_pos: Vec<f64> = [sigmoid(bh[c] + dot(w[c * cols..(c + 1) * cols], vi)) for c in 0..k]
+            let h_samp: Vec<f64> = [if r.range_f64(0.0, 1.0) < p { 1.0 } else { 0.0 } for p in h_pos]
+            let v_neg: Vec<f64> = [0.0 for _ in 0..cols]
+            for j in 0..cols {
+                let s = bv[j]
+                for c in 0..k { s += h_samp[c] * w[c * cols + j] }
+                v_neg[j] = sigmoid(s)
+            }
+            let h_neg: Vec<f64> = [sigmoid(bh[c] + dot(w[c * cols..(c + 1) * cols], v_neg)) for c in 0..k]
+            for c in 0..k {
+                bh[c] += lr * (h_pos[c] - h_neg[c])
+                for j in 0..cols { w[c * cols + j] += lr * (h_pos[c] * vi[j] - h_neg[c] * v_neg[j]) }
+            }
+            for j in 0..cols { bv[j] += lr * (vi[j] - v_neg[j]) }
+        }
+    }
+    RbmModel { components: grid(move w, k, cols)?, intercept_hidden: move bh, intercept_visible: move bv }
+}
+pub fn RbmModel.transform(m: RbmModel, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let k = m.components.shape()[0]
+    let cols = m.components.shape()[1]
+    let (rows, _) = table_like(x, cols)?
+    let xv = x.values()
+    let w = m.components.values()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let vi = xv[i * cols..i * cols + cols]
+        for c in 0..k { out.push(sigmoid(m.intercept_hidden[c] + dot(w[c * cols..(c + 1) * cols], vi))) }
+    }
+    grid(move out, rows, k)?
+}
+
+/// `RandomTreesEmbedding`: maps each row to its one-hot leaf indicators across an ensemble of
+/// totally random trees.
+@derive(Copy)
+pub struct RandomTreesEmbedding { pub n_estimators: u64 = 10, pub max_depth: u64 = 3, pub seed: u64 = 0 }
+pub fn RandomTreesEmbedding.fit_transform(o: RandomTreesEmbedding, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, _) = table(x)?
+    let r = std.rand.seeded(o.seed)
+    let y: Vec<f64> = [r.range_f64(0.0, 1.0) for _ in 0..rows]
+    let rf = RandomForestRegressor { n_estimators: o.n_estimators, max_depth: o.max_depth, extra: true, bootstrap: false, seed: o.seed }.fit(x, y)?
+    // Build one-hot table of leaf positions across all trees.
+    let offsets: Vec<u64> = []
+    let total: u64 = 0
+    for t in rf.trees { offsets.push(total); total += t.values.len() }
+    let out: Vec<f64> = [0.0 for _ in 0..rows * total]
+    let cols = x.shape()[1]
+    for ti in 0..rf.trees.len() {
+        for i in 0..rows {
+            let l = leaf_of(rf.trees[ti], x.values()[i * cols..i * cols + cols])
+            out[i * total + offsets[ti] + l] = 1.0
+        }
+    }
+    grid(move out, rows, total)?
+}

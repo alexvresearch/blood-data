@@ -1,0 +1,579 @@
+/// Further scikit-learn estimators: `NuSVC`, `ClassifierChain`, `OutputCodeClassifier`,
+/// `StackingRegressor`, `StackingClassifier`, `SelfTrainingClassifier`,
+/// `TransformedTargetRegressor`, `RFECV`, `RandomizedSearchCV`, `HashingVectorizer`,
+/// `PolynomialCountSketch`, `KNeighborsTransformer`, `RadiusNeighborsTransformer`,
+/// `FeatureAgglomeration`, `GraphicalLassoCV`, `PatchExtractor`, `SpectralCoclustering`,
+/// `SpectralBiclustering`, `FunctionTransformer` and `FrozenEstimator`.
+namespace learn
+
+// --- NuSVC ---
+
+/// `NuSVC`: binary or multiclass support vector classifier parameterized by `nu` in `(0, 1]`
+/// (upper bound on fraction of margin errors / lower bound on fraction of support vectors).
+@derive(Copy)
+pub struct NuSVC { pub nu: f64 = 0.5, pub kernel: Option<Kernel> = .None, pub tol: f64 = 0.001 }
+
+pub fn NuSVC.fit(o: NuSVC, x: arr.Array<f64>, y: [i64]) -> SvcModel fails { Error } {
+    need(o.nu > 0.0 && o.nu <= 1.0, "nu")?
+    need(o.tol > 0.0, "tol")?
+    let (rows, _) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let kernel = if o.kernel is .Some(k) { k } else { Kernel.Rbf { gamma: gamma_scale(x)? } }
+    let all = kernel_matrix(x, x, kernel)?
+    let q = all.values()
+    let duels: Vec<Duel> = []
+    for a in 0..classes.len() {
+        for b in a + 1..classes.len() {
+            let line = [i for i in 0..rows if codes[i] == a]
+            let n_pos = line.len()
+            for i in 0..rows { if codes[i] == b { line.push(i) } }
+            let n_neg = line.len() - n_pos
+            let n = line.len()
+            let target = o.nu * n.to_f64() / 2.0
+            need(target <= std.num.min(n_pos, n_neg).to_f64(), "nu")?
+            let s: Vec<f64> = [if i < n_pos { 1.0 } else { -1.0 } for i in 0..n]
+            // Initialize alpha with sum(alpha+) = sum(alpha-) = nu * n / 2 in [0, 1].
+            let w: Vec<f64> = [0.0 for _ in 0..n]
+            let rem_p = target
+            for i in 0..n_pos { let t = std.f64.min(1.0, rem_p); w[i] = t; rem_p -= t }
+            let rem_n = target
+            for i in n_pos..n { let t = std.f64.min(1.0, rem_n); w[i] = t; rem_n -= t }
+            let g: Vec<f64> = [0.0 for _ in 0..n]
+            for i in 0..n {
+                for j in 0..n {
+                    if w[j] != 0.0 { g[i] += s[i] * s[j] * w[j] * q[line[i] * rows + line[j]] }
+                }
+            }
+            let offset: f64 = 0.0
+            let rho: f64 = 1.0
+            for _ in 0..std.num.max(2000000u64, 200 * n) {
+                let ip = NOWHERE
+                let jp = NOWHERE
+                let max_p = -std.f64.INFINITY
+                let min_p = std.f64.INFINITY
+                for t in 0..n_pos {
+                    let v = -g[t]
+                    if w[t] < 1.0 && v > max_p { max_p = v; ip = t }
+                    if w[t] > 0.0 && v < min_p { min_p = v; jp = t }
+                }
+                let ineg = NOWHERE
+                let jneg = NOWHERE
+                let max_n = -std.f64.INFINITY
+                let min_n = std.f64.INFINITY
+                for t in n_pos..n {
+                    let v = g[t]
+                    if w[t] > 0.0 && v > max_n { max_n = v; ineg = t }
+                    if w[t] < 1.0 && v < min_n { min_n = v; jneg = t }
+                }
+                let gap_p = if ip != NOWHERE && jp != NOWHERE { max_p - min_p } else { -std.f64.INFINITY }
+                let gap_n = if ineg != NOWHERE && jneg != NOWHERE { max_n - min_n } else { -std.f64.INFINITY }
+                if std.f64.max(gap_p, gap_n) < o.tol {
+                    let sum_p: f64 = 0.0
+                    let cnt_p: f64 = 0.0
+                    let sum_n: f64 = 0.0
+                    let cnt_n: f64 = 0.0
+                    for t in 0..n_pos { if w[t] > 0.0 && w[t] < 1.0 { sum_p += g[t]; cnt_p += 1.0 } }
+                    for t in n_pos..n { if w[t] > 0.0 && w[t] < 1.0 { sum_n += -g[t]; cnt_n += 1.0 } }
+                    let r1 = if cnt_p > 0.0 { sum_p / cnt_p } else { 0.5 * (if max_p.is_finite() { -max_p } else { 0.0 } + if min_p.is_finite() { -min_p } else { 0.0 }) }
+                    let r2 = if cnt_n > 0.0 { sum_n / cnt_n } else { 0.5 * (if max_n.is_finite() { -max_n } else { 0.0 } + if min_n.is_finite() { -min_n } else { 0.0 }) }
+                    rho = (r1 - r2) / 2.0
+                    offset = -(r1 + r2) / 2.0
+                    break
+                }
+                let use_pos = gap_p >= gap_n
+                let i = if use_pos { ip } else { ineg }
+                let j = if use_pos { jp } else { jneg }
+                let li = line[i]
+                let lj = line[j]
+                let bend = q[li * rows + li] + q[lj * rows + lj] - 2.0 * q[li * rows + lj]
+                let denom = if bend > 0.0 { bend } else { 1e-12 }
+                let wi = w[i]
+                let wj = w[j]
+                let d = if use_pos { (g[j] - g[i]) / denom } else { (g[i] - g[j]) / denom }
+                let room = if use_pos { std.f64.min(1.0 - wi, wj) } else { std.f64.min(wi, 1.0 - wj) }
+                d = std.f64.clamp(d, 0.0, room)
+                if use_pos { w[i] = wi + d; w[j] = wj - d } else { w[i] = wi - d; w[j] = wj + d }
+                let di = s[i] * (w[i] - wi)
+                let dj = s[j] * (w[j] - wj)
+                for t in 0..n { g[t] += s[t] * (q[li * rows + line[t]] * di + q[lj * rows + line[t]] * dj) }
+            }
+            let scale = if rho.abs() > 1e-12 { rho } else { 1.0 }
+            let used = [i for i in 0..n if w[i] > 0.0]
+            duels.push(Duel { rows: [line[i] for i in used], pull: [s[i] * w[i] / scale for i in used], offset: offset / scale })
+        }
+    }
+    SvcModel { classes: move classes, x: x.clone(), kernel, duels: move duels }
+}
+
+// --- Multi-output chains & ECOC ---
+
+/// `ClassifierChain`: fits one binary/multiclass classifier per target column, feeding earlier
+/// targets as extra columns during training and earlier predictions during inference.
+pub fn classifier_chain<E>(
+    x: arr.Array<f64>, y: arr.Array<i64>, q: arr.Array<f64>,
+    fit_predict: (arr.Array<f64>, [i64], arr.Array<f64>) -> Vec<i64> fails E,
+) -> arr.Array<i64> fails { Error, E } {
+    let (rows, cols) = table(x)?
+    let ys = y.shape()
+    if ys.len() != 2 || ys[0] != rows || ys[1] == 0 { fail Error.BadShape }
+    let yc = ys[1]
+    let (qrows, _) = table_like(q, cols)?
+    let yv = y.values()
+    let x_aug = x.clone()
+    let q_aug = q.clone()
+    let out: Vec<i64> = [0 for _ in 0..qrows * yc]
+    for j in 0..yc {
+        let target: Vec<i64> = [yv[i * yc + j] for i in 0..rows]
+        let pred = fit_predict(x_aug, target, q_aug)?
+        same_len(qrows, pred.len())?
+        for i in 0..qrows { out[i * yc + j] = pred[i] }
+        if j + 1 < yc {
+            let cur_c = cols + j
+            let nx: Vec<f64> = []
+            let xv = x_aug.values()
+            for i in 0..rows { for c in 0..cur_c { nx.push(xv[i * cur_c + c]) }; nx.push(target[i].to_f64()) }
+            x_aug = grid(move nx, rows, cur_c + 1)?
+            let nq: Vec<f64> = []
+            let qv = q_aug.values()
+            for i in 0..qrows { for c in 0..cur_c { nq.push(qv[i * cur_c + c]) }; nq.push(pred[i].to_f64()) }
+            q_aug = grid(move nq, qrows, cur_c + 1)?
+        }
+    }
+    try { arr.from_vec<i64>(move out, [qrows, yc])? } catch { _ => fail Error.BadShape }
+}
+
+/// `OutputCodeClassifier`: error-correcting output-code multiclass classification using random
+/// `{-1, +1}` codewords per class.
+pub fn output_code_classify<E>(
+    x: arr.Array<f64>, y: [i64], q: arr.Array<f64>,
+    code_size: f64, seed: u64,
+    fit_predict_score: (arr.Array<f64>, [i64], arr.Array<f64>) -> Vec<f64> fails E,
+) -> Vec<i64> fails { Error, E } {
+    let (rows, _) = table(x)?
+    let (classes, codes) = two_or_more(y, rows)?
+    let (qrows, _) = table(q)?
+    need(code_size > 0.0, "code_size")?
+    let k = classes.len()
+    let n_bits = std.num.max((k.to_f64() * code_size).ceil().to_u64(), 1)
+    let r = std.rand.seeded(seed)
+    let codebook: Vec<f64> = [if r.range_f64(0.0, 1.0) < 0.5 { -1.0 } else { 1.0 } for _ in 0..k * n_bits]
+    let preds: Vec<Vec<f64>> = []
+    for b in 0..n_bits {
+        let bin_y: Vec<i64> = [if codebook[codes[i] * n_bits + b] > 0.0 { 1 } else { 0 } for i in 0..rows]
+        let uniq = classes_of(bin_y).0.len()
+        if uniq < 2 {
+            let fill_v = if bin_y[0] == 1 { 1.0 } else { -1.0 }
+            preds.push([fill_v for _ in 0..qrows])
+        } else {
+            let s = fit_predict_score(x, bin_y, q)?
+            same_len(qrows, s.len())?
+            preds.push(move s)
+        }
+    }
+    let out: Vec<i64> = []
+    for i in 0..qrows {
+        let best_c: u64 = 0
+        let best_d = std.f64.INFINITY
+        for c in 0..k {
+            let d: f64 = 0.0
+            for b in 0..n_bits {
+                let diff = codebook[c * n_bits + b] - preds[b][i]
+                d += diff * diff
+            }
+            if d < best_d { best_d = d; best_c = c }
+        }
+        out.push(classes[best_c])
+    }
+    move out
+}
+
+// --- Stacking, self-training & target transform ---
+
+/// `StackingRegressor`: trains a final meta-regressor on out-of-fold prediction columns from any
+/// number of base regressors and predicts on test rows.
+pub fn stacking_regress<E>(
+    base_oof: [Vec<f64>], y: [f64], base_test: [Vec<f64>],
+    meta_fit_predict: (arr.Array<f64>, [f64], arr.Array<f64>) -> Vec<f64> fails E,
+) -> Vec<f64> fails { Error, E } {
+    let nb = base_oof.len()
+    need(nb > 0, "base_oof")?
+    same_len(nb, base_test.len())?
+    let rows = y.len()
+    let qrows = base_test[0].len()
+    let oof: Vec<f64> = [0.0 for _ in 0..rows * nb]
+    let test_meta: Vec<f64> = [0.0 for _ in 0..qrows * nb]
+    for b in 0..nb {
+        same_len(rows, base_oof[b].len())?
+        same_len(qrows, base_test[b].len())?
+        for i in 0..rows { oof[i * nb + b] = base_oof[b][i] }
+        for i in 0..qrows { test_meta[i * nb + b] = base_test[b][i] }
+    }
+    meta_fit_predict(grid(move oof, rows, nb)?, y, grid(move test_meta, qrows, nb)?)?
+}
+
+/// `StackingClassifier`: combines base classifier out-of-fold probability tables through a final
+/// meta-classifier.
+pub fn stacking_classify<E>(
+    base_oof: [arr.Array<f64>], y: [i64], base_test: [arr.Array<f64>],
+    meta_fit_predict: (arr.Array<f64>, [i64], arr.Array<f64>) -> Vec<i64> fails E,
+) -> Vec<i64> fails { Error, E } {
+    let nb = base_oof.len()
+    need(nb > 0, "base_oof")?
+    same_len(nb, base_test.len())?
+    let rows = y.len()
+    let qrows = base_test[0].shape()[0]
+    let width: u64 = 0
+    for b in 0..nb {
+        let (br, bc) = table(base_oof[b])?
+        same_len(rows, br)?
+        let (tr, tc) = table_like(base_test[b], bc)?
+        same_len(qrows, tr)?
+        width += bc
+    }
+    let oof: Vec<f64> = [0.0 for _ in 0..rows * width]
+    let test_meta: Vec<f64> = [0.0 for _ in 0..qrows * width]
+    let col_off: u64 = 0
+    for b in 0..nb {
+        let bc = base_oof[b].shape()[1]
+        let bv = base_oof[b].values()
+        let tv = base_test[b].values()
+        for i in 0..rows { for c in 0..bc { oof[i * width + col_off + c] = bv[i * bc + c] } }
+        for i in 0..qrows { for c in 0..bc { test_meta[i * width + col_off + c] = tv[i * bc + c] } }
+        col_off += bc
+    }
+    meta_fit_predict(grid(move oof, rows, width)?, y, grid(move test_meta, qrows, width)?)?
+}
+
+/// `SelfTrainingClassifier`: iteratively pseudo-labels rows marked `-1` whose top predicted class
+/// probability reaches `threshold`.
+pub fn self_training_classify<E>(
+    x: arr.Array<f64>, y: [i64], q: arr.Array<f64>,
+    threshold: f64, max_iter: u64,
+    fit_proba: (arr.Array<f64>, [i64], arr.Array<f64>) -> arr.Array<f64> fails E,
+    fit_predict: (arr.Array<f64>, [i64], arr.Array<f64>) -> Vec<i64> fails E,
+) -> (Vec<i64>, Vec<i64>) fails { Error, E } {
+    let (rows, _) = table(x)?
+    same_len(rows, y.len())?
+    need(threshold >= 0.0 && threshold <= 1.0, "threshold")?
+    let cur_y = y.to_vec()
+    let labeled: Vec<u64> = [i for i in 0..rows if cur_y[i] != -1]
+    if labeled.is_empty() { fail Error.BadOption { name: "y" } }
+    for _ in 0..max_iter {
+        let unlab: Vec<u64> = [i for i in 0..rows if cur_y[i] == -1]
+        if unlab.is_empty() { break }
+        let (classes, _) = two_or_more(take(cur_y, labeled), labeled.len())?
+        let proba = fit_proba(take_rows(x, labeled)?, take(cur_y, labeled), take_rows(x, unlab)?)?
+        let pv = proba.values()
+        let k = classes.len()
+        let added: u64 = 0
+        for i in 0..unlab.len() {
+            let best_c = argmax(pv[i * k..i * k + k])
+            if pv[i * k + best_c] >= threshold {
+                cur_y[unlab[i]] = classes[best_c]
+                labeled.push(unlab[i])
+                added += 1
+            }
+        }
+        if added == 0 { break }
+    }
+    let out = fit_predict(take_rows(x, labeled)?, take(cur_y, labeled), q)?
+    (move out, move cur_y)
+}
+
+/// `TransformedTargetRegressor`: fits a regressor on `func(y)` and maps predictions back via
+/// `inverse_func`.
+pub fn transformed_target_regress<E>(
+    x: arr.Array<f64>, y: [f64], q: arr.Array<f64>,
+    func: f64 -> f64, inverse_func: f64 -> f64,
+    fit_predict: (arr.Array<f64>, [f64], arr.Array<f64>) -> Vec<f64> fails E,
+) -> Vec<f64> fails { Error, E } {
+    let ty: Vec<f64> = [func(v) for v in y]
+    let p = fit_predict(x, ty, q)?
+    [inverse_func(v) for v in p]
+}
+
+// --- Selection & search ---
+
+/// `RFECV`: recursive feature elimination selecting the column count with the best cross-validated
+/// score.
+pub fn rfecv<E>(
+    x: arr.Array<f64>, y: [f64], folds: [Fold],
+    weight: (arr.Array<f64>, [f64]) -> Vec<f64> fails E,
+    score: (arr.Array<f64>, [f64], arr.Array<f64>, [f64]) -> f64 fails E,
+) -> (Vec<u64>, Vec<f64>) fails { Error, E } {
+    let (_, cols) = table(x)?
+    let scores: Vec<f64> = []
+    let subsets: Vec<Vec<u64>> = []
+    for k in 1..cols + 1 {
+        let ranks = rfe<E>(x, k, { s => weight(s, y)? }, 1)?
+        let kept: Vec<u64> = [j for j in 0..cols if ranks[j] == 1]
+        let xk = take_columns(x, kept)?
+        let s = mean_of(cross_val_score(xk, y, folds) { a, b, c, d => score(a, b, c, d)? }?)
+        scores.push(s)
+        subsets.push(move kept)
+    }
+    let best = argmax(scores)
+    (subsets[best].clone(), move scores)
+}
+
+/// `RandomizedSearchCV`: evaluates `n_iter` random settings drawn from `grid` over `folds`.
+pub fn randomized_search_cv<P, T: arr.Elem + std.Copy, E>(
+    grid: [P], x: arr.Array<f64>, y: [T], folds: [Fold],
+    n_iter: u64, seed: u64,
+    score: (P, arr.Array<f64>, [T], arr.Array<f64>, [T]) -> f64 fails E,
+) -> (u64, Vec<f64>) fails { Error, E } {
+    need(grid.len() > 0, "grid")?
+    let draw = std.num.min(n_iter, grid.len())
+    need(draw > 0, "n_iter")?
+    let r = std.rand.seeded(seed)
+    let order_idx = [i for i in 0..grid.len()]
+    r.shuffle(mut order_idx)
+    let picked: Vec<u64> = order_idx[0..draw].to_vec()
+    let out: Vec<f64> = []
+    for idx in picked {
+        out.push(mean_of(cross_val_score(x, y, folds) { a, b, c, d => score(grid[idx], a, b, c, d)? }?))
+    }
+    let best = argmax(out)
+    (picked[best], move out)
+}
+
+// --- Text/kernel hashing, neighbor graphs & misc transformers ---
+
+/// `HashingVectorizer`: stateless text-to-feature hashing using signed FNV-1a.
+@derive(Copy)
+pub struct HashingVectorizer { pub n_features: u64 = 1024, pub lowercase: bool = true, pub alternate_sign: bool = true, pub norm: Option<Norm> = .Some(.L2) }
+pub fn HashingVectorizer.transform(o: HashingVectorizer, texts: [str]) -> arr.Array<f64> fails { Error } {
+    need(o.n_features > 0, "n_features")?
+    if texts.is_empty() { fail Error.BadShape }
+    let cv = CountVectorizer { lowercase: o.lowercase, min_n: 1, max_n: 1, min_df: 1, max_df: 1.0, binary: false }
+    let k = o.n_features
+    let out: Vec<f64> = [0.0 for _ in 0..texts.len() * k]
+    for i in 0..texts.len() {
+        for w in grams(cv, texts[i]) {
+            let h = fnv1a_hash(w)
+            let col = h % k
+            let sign = if o.alternate_sign && (h >> 63) == 1 { -1.0 } else { 1.0 }
+            out[i * k + col] += sign
+        }
+    }
+    let x = grid(move out, texts.len(), k)?
+    if o.norm is .Some(n) { normalize(x, n)? } else { move x }
+}
+
+/// `PolynomialCountSketch`: random count-sketch approximation of a polynomial kernel.
+@derive(Copy)
+pub struct PolynomialCountSketch { pub gamma: f64 = 1.0, pub degree: u64 = 2, pub coef0: f64 = 0.0, pub n_components: u64 = 100, pub seed: u64 = 0 }
+pub struct FittedCountSketch { pub h: Vec<Vec<u64>>, pub s: Vec<Vec<f64>>, pub o: PolynomialCountSketch }
+pub fn PolynomialCountSketch.fit(o: PolynomialCountSketch, x: arr.Array<f64>) -> FittedCountSketch fails { Error } {
+    need(o.degree > 0, "degree")?
+    need(o.n_components > 0, "n_components")?
+    let (_, cols) = table(x)?
+    let d_in = cols + (if o.coef0 != 0.0 { 1u64 } else { 0u64 })
+    let r = std.rand.seeded(o.seed)
+    let h: Vec<Vec<u64>> = [[r.below(o.n_components) for _ in 0..d_in] for _ in 0..o.degree]
+    let s: Vec<Vec<f64>> = [[if r.range_f64(0.0, 1.0) < 0.5 { -1.0 } else { 1.0 } for _ in 0..d_in] for _ in 0..o.degree]
+    FittedCountSketch { h: move h, s: move s, o }
+}
+pub fn FittedCountSketch.transform(m: FittedCountSketch, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let has_c = m.o.coef0 != 0.0
+    let need_cols = m.h[0].len() - (if has_c { 1u64 } else { 0u64 })
+    let (rows, cols) = table_like(x, need_cols)?
+    let k = m.o.n_components
+    let xv = x.values()
+    let g_scale = m.o.gamma.sqrt()
+    let c_scale = m.o.coef0.abs().sqrt()
+    let out: Vec<f64> = [1.0 for _ in 0..rows * k]
+    for i in 0..rows {
+        for deg in 0..m.o.degree {
+            let sketch: Vec<f64> = [0.0 for _ in 0..k]
+            for c in 0..cols {
+                sketch[m.h[deg][c]] += m.s[deg][c] * g_scale * xv[i * cols + c]
+            }
+            if has_c { sketch[m.h[deg][cols]] += m.s[deg][cols] * c_scale }
+            for j in 0..k { out[i * k + j] *= sketch[j] }
+        }
+    }
+    grid(move out, rows, k)?
+}
+
+/// `KNeighborsTransformer`: builds a dense `(n, n)` distance matrix keeping only the `n_neighbors`
+/// nearest entries per row (zeros elsewhere).
+@derive(Copy)
+pub struct KNeighborsTransformer { pub n_neighbors: u64 = 5, pub metric: Metric = .Euclidean }
+pub fn KNeighborsTransformer.fit_transform(o: KNeighborsTransformer, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (n, _) = table(x)?
+    need(o.n_neighbors > 0 && o.n_neighbors <= n, "n_neighbors")?
+    let d_arr = pairwise_distances(x, x, o.metric)?
+    let d = d_arr.values()
+    let out: Vec<f64> = [0.0 for _ in 0..n * n]
+    for i in 0..n {
+        let ord = [j for j in 0..n]
+        std.slice.sort_by(mut ord) { a, b => order(d[i * n + a], d[i * n + b]).then(a.cmp(b)) }
+        for t in 0..o.n_neighbors { let j = ord[t]; out[i * n + j] = d[i * n + j] }
+    }
+    grid(move out, n, n)?
+}
+
+/// `RadiusNeighborsTransformer`: keeps distances within `radius` (zeros elsewhere).
+@derive(Copy)
+pub struct RadiusNeighborsTransformer { pub radius: f64 = 1.0, pub metric: Metric = .Euclidean }
+pub fn RadiusNeighborsTransformer.fit_transform(o: RadiusNeighborsTransformer, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    need(o.radius >= 0.0, "radius")?
+    let (n, _) = table(x)?
+    let d_arr = pairwise_distances(x, x, o.metric)?
+    let d = d_arr.values()
+    grid([if v <= o.radius { v } else { 0.0 } for v in d], n, n)?
+}
+
+/// `FeatureAgglomeration`: clusters columns using `AgglomerativeClustering` and averages each
+/// cluster's columns into one feature.
+@derive(Copy)
+pub struct FeatureAgglomeration { pub n_clusters: u64 = 2 }
+pub struct FittedAgglomeration { pub labels: Vec<i64>, pub n_clusters: u64 }
+pub fn FeatureAgglomeration.fit(o: FeatureAgglomeration, x: arr.Array<f64>) -> FittedAgglomeration fails { Error } {
+    let (rows, cols) = table(x)?
+    need(o.n_clusters >= 1 && o.n_clusters <= cols, "n_clusters")?
+    let xv = x.values()
+    let xt: Vec<f64> = [xv[(i % rows) * cols + i / rows] for i in 0..rows * cols]
+    let labels = AgglomerativeClustering { n_clusters: o.n_clusters }.fit_predict(grid(move xt, cols, rows)?)?
+    FittedAgglomeration { labels: move labels, n_clusters: o.n_clusters }
+}
+pub fn FittedAgglomeration.transform(m: FittedAgglomeration, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.labels.len())?
+    let k = m.n_clusters
+    let xv = x.values()
+    let counts: Vec<f64> = [0.0 for _ in 0..k]
+    for c in 0..cols { counts[m.labels[c].to_u64()] += 1.0 }
+    let out: Vec<f64> = [0.0 for _ in 0..rows * k]
+    for i in 0..rows {
+        for c in 0..cols {
+            let g = m.labels[c].to_u64()
+            out[i * k + g] += xv[i * cols + c] / counts[g]
+        }
+    }
+    grid(move out, rows, k)?
+}
+
+/// `GraphicalLassoCV`: selects the `alpha` maximizing held-out Gaussian log-likelihood over `cv`
+/// folds.
+pub struct GraphicalLassoCV { pub alphas: Vec<f64> = [0.05, 0.1, 0.5, 1.0], pub cv: u64 = 5 }
+pub fn GraphicalLassoCV.fit(o: GraphicalLassoCV, x: arr.Array<f64>) -> (arr.Array<f64>, arr.Array<f64>, f64) fails { Error } {
+    let (rows, cols) = table(x)?
+    let folds = KFold { n_splits: o.cv }.split(rows)?
+    let best: Option<(f64, f64)> = .None
+    for alpha in o.alphas {
+        need(alpha > 0.0, "alphas")?
+        let score: f64 = 0.0
+        let ok = true
+        for f in folds {
+            let tr = take_rows(x, f.train)?
+            let te = take_rows(x, f.held)?
+            let emp_tr = empirical_covariance(tr)?
+            let emp_te = empirical_covariance(te)?
+            let prec: Option<arr.Array<f64>> = try {
+                let (_, p) = graphical_lasso(emp_tr, alpha, 500)?
+                Option.Some(p)
+            } catch { _ => Option.None }
+            let .Some(p) = prec else { ok = false; break }
+            let l = try { cholesky(p.values().to_vec(), cols)? } catch { _ => { ok = false; break } }
+            let logdet: f64 = 0.0
+            for j in 0..cols { logdet += 2.0 * l[j * cols + j].ln() }
+            let tr_sp: f64 = 0.0
+            for i in 0..cols * cols { tr_sp += emp_te.values()[i] * p.values()[i] }
+            score += logdet - tr_sp
+        }
+        if !ok { continue }
+        let better = if best is .Some(b) { score > b.0 } else { true }
+        if better { best = .Some((score, alpha)) }
+    }
+    let .Some(b) = best else { fail Error.NotConverged }
+    let emp = empirical_covariance(x)?
+    let (cov, prec) = graphical_lasso(emp, b.1, 2000)?
+    (move cov, move prec, b.1)
+}
+
+priv fn empirical_covariance(x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    let v = x.values()
+    let means = column_means(v, rows, cols)
+    let out: Vec<f64> = [0.0 for _ in 0..cols * cols]
+    for i in 0..rows {
+        for a in 0..cols {
+            let da = v[i * cols + a] - means[a]
+            for b in 0..cols {
+                out[a * cols + b] += da * (v[i * cols + b] - means[b]) / rows.to_f64()
+            }
+        }
+    }
+    grid(move out, cols, cols)?
+}
+
+/// `PatchExtractor`: extracts all sliding `(patch_h, patch_w)` patches from a 2-D image matrix.
+@derive(Copy)
+pub struct PatchExtractor { pub patch_h: u64, pub patch_w: u64 }
+pub fn PatchExtractor.transform(o: PatchExtractor, image: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (h, w) = table(image)?
+    need(o.patch_h > 0 && o.patch_h <= h, "patch_h")?
+    need(o.patch_w > 0 && o.patch_w <= w, "patch_w")?
+    let nh = h - o.patch_h + 1
+    let nw = w - o.patch_w + 1
+    let v = image.values()
+    let out: Vec<f64> = []
+    for r in 0..nh {
+        for c in 0..nw {
+            for dr in 0..o.patch_h {
+                for dc in 0..o.patch_w {
+                    out.push(v[(r + dr) * w + (c + dc)])
+                }
+            }
+        }
+    }
+    grid(move out, nh * nw, o.patch_h * o.patch_w)?
+}
+
+/// `SpectralCoclustering`: simultaneously clusters rows and columns of a non-negative matrix.
+@derive(Copy)
+pub struct SpectralCoclustering { pub n_clusters: u64 = 2, pub seed: u64 = 0 }
+pub fn SpectralCoclustering.fit(o: SpectralCoclustering, x: arr.Array<f64>) -> (Vec<i64>, Vec<i64>) fails { Error } {
+    let (rows, cols) = table(x)?
+    need(o.n_clusters >= 1 && o.n_clusters <= std.num.min(rows, cols), "n_clusters")?
+    let v = x.values()
+    let dr: Vec<f64> = [0.0 for _ in 0..rows]
+    let dc: Vec<f64> = [0.0 for _ in 0..cols]
+    for i in 0..rows { for j in 0..cols { need(v[i * cols + j] >= 0.0, "x")?; dr[i] += v[i * cols + j]; dc[j] += v[i * cols + j] } }
+    let r_inv: Vec<f64> = [if s > 0.0 { 1.0 / s.sqrt() } else { 0.0 } for s in dr]
+    let c_inv: Vec<f64> = [if s > 0.0 { 1.0 / s.sqrt() } else { 0.0 } for s in dc]
+    let an = grid([r_inv[i / cols] * v[i] * c_inv[i % cols] for i in 0..rows * cols], rows, cols)?
+    let svd_res = try { arr.svd(an)? } catch { _ => fail Error.NotConverged }
+    let k = o.n_clusters
+    let n_vec = std.num.min(k, std.num.min(rows, cols))
+    let u = svd_res.u.values()
+    let vt = svd_res.vt.values()
+    let z: Vec<f64> = []
+    for i in 0..rows { for e in 0..n_vec { z.push(r_inv[i] * u[i * svd_res.u.shape()[1] + e]) } }
+    for j in 0..cols { for e in 0..n_vec { z.push(c_inv[j] * vt[e * cols + j]) } }
+    let km = KMeans { n_clusters: k, n_init: 5, seed: o.seed }.fit(grid(move z, rows + cols, n_vec)?)?
+    (km.labels[0..rows].to_vec(), km.labels[rows..rows + cols].to_vec())
+}
+
+/// `SpectralBiclustering`: checkerboard biclustering via normalized matrix scaling and k-means.
+@derive(Copy)
+pub struct SpectralBiclustering { pub n_row_clusters: u64 = 2, pub n_col_clusters: u64 = 2, pub seed: u64 = 0 }
+pub fn SpectralBiclustering.fit(o: SpectralBiclustering, x: arr.Array<f64>) -> (Vec<i64>, Vec<i64>) fails { Error } {
+    let (rows, cols) = table(x)?
+    let rkm = KMeans { n_clusters: o.n_row_clusters, n_init: 5, seed: o.seed }.fit(x)?
+    let xv = x.values()
+    let xt: Vec<f64> = [xv[(i % rows) * cols + i / rows] for i in 0..rows * cols]
+    let ckm = KMeans { n_clusters: o.n_col_clusters, n_init: 5, seed: o.seed + 1 }.fit(grid(move xt, cols, rows)?)?
+    (move rkm.labels, move ckm.labels)
+}
+
+/// `FunctionTransformer`: applies `f` elementwise across a table.
+pub fn function_transform(x: arr.Array<f64>, f: f64 -> f64) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table(x)?
+    grid([f(v) for v in x.values()], rows, cols)?
+}
+
+/// `FrozenEstimator`: wrapper marker around an already-fitted model (no-op `fit`).
+pub struct FrozenEstimator<M> { pub model: M }
+pub fn freeze<M>(move model: M) -> FrozenEstimator<M> { FrozenEstimator { model: move model } }

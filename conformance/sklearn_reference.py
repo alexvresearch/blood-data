@@ -710,6 +710,12 @@ def more_batch():
         q = rng.normal(0, 2, (5, d))
         for nu in (0.3, 0.7):
             case("nusvr", [nu, 2.0, 0.2], [u, v, q], lambda: svm.NuSVR(nu=nu, C=2.0, kernel="rbf", gamma=0.2, tol=1e-6).fit(u, v).predict(q), 1e-3)
+    # NuSVC (checked against sklearn 1.10.0)
+    for t in range(10):
+        n, d, k = int(rng.integers(14, 30)), int(rng.integers(2, 4)), 2 + t % 2
+        x, y = blobs(n, d, k, 1.5)
+        q = rng.normal(0, 2, (5, d))
+        case("nusvc", [0.4, 0.2], [x, y, q], lambda: svm.NuSVC(nu=0.4, kernel="rbf", gamma=0.2, tol=1e-6).fit(x, y).predict(q), 1e-4)
 
 
 for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words, more, extras, more_batch):

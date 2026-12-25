@@ -63,7 +63,7 @@ There is no row index. Time zones, categories, nested columns and multi-level co
 ## `learn` against scikit-learn
 
 `conformance/sklearn_reference.py` records answers from scikit-learn 1.10.0, and `conform` replays
-them: all 8,938 cases match, over fitted coefficients, probabilities, labels, scores and refused
+them: all 8,948 cases match, over fitted coefficients, probabilities, labels, scores and refused
 input. Each line holds its tolerance: about 1e-9 for direct formulas, 1e-5 to 1e-7 for most
 solvers, 1e-4 for `SVC`, and 1e-3 for `SVR` and Huber regression.
 
