@@ -8,7 +8,7 @@ recorded from the original.
 |---|---|---:|
 | [`arr`](blood-array) | NumPy 2.5.5, core only | 15,810 of 15,810 |
 | [`df`](blood-frame) | pandas 3.1.2 | 51,474 of 51,474 |
-| [`learn`](blood-learn) | scikit-learn 1.10.0 | 8,918 of 8,918 |
+| [`learn`](blood-learn) | scikit-learn 1.10.0 | 8,938 of 8,938 |
 | [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,889 of 4,889, in single and in double precision |
 
 The ports are unofficial and unfinished; [how much is there](#how-much-is-there) counts what is
@@ -152,7 +152,7 @@ that is not there yet. A name that counts can still lack some of its options.
 | pandas `Series` | 152 of 203 |
 | pandas `Series.str` | 57 of 57 |
 | pandas `Series.dt` | 32 of 42 |
-| scikit-learn estimators | 156 of 207 |
+| scikit-learn estimators | 164 of 207 |
 | `sklearn.metrics` | 79 of 79 |
 | `torch.nn` layers | 101 of 118 |
 | `torch.nn.functional` | 86 of 101 |

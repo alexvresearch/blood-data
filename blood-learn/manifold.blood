@@ -1,0 +1,614 @@
+/// Manifold embeddings, density-hierarchical and streaming clustering, `NuSVR`, `SGDOneClassSVM`,
+/// `DictVectorizer` and `FeatureHasher`.
+namespace learn
+
+// --- MiniBatchKMeans ---
+
+/// `MiniBatchKMeans`: streaming k-means that updates each centroid with a running per-cluster count.
+@derive(Copy)
+pub struct MiniBatchKMeans {
+    pub n_clusters: u64 = 8,
+    pub batch_size: u64 = 64,
+    pub max_iter: u64 = 100,
+    pub seed: u64 = 0,
+}
+
+pub fn MiniBatchKMeans.fit(o: MiniBatchKMeans, x: arr.Array<f64>) -> KMeansModel fails { Error } {
+    let (rows, cols) = table(x)?
+    need(o.n_clusters >= 1 && o.n_clusters <= rows, "n_clusters")?
+    need(o.batch_size >= 1, "batch_size")?
+    let v = x.values()
+    let k = o.n_clusters
+    let r = std.rand.seeded(o.seed)
+    let centers = scatter(v, rows, cols, k, mut r)
+    let counts: Vec<f64> = [0.0 for _ in 0..k]
+    let batch = std.num.min(o.batch_size, rows)
+    let iters: u64 = 0
+    for _ in 0..o.max_iter {
+        iters += 1
+        let idx: Vec<u64> = [r.below(rows) for _ in 0..batch]
+        let nearest: Vec<u64> = []
+        for i in idx {
+            let row = v[i * cols..i * cols + cols]
+            let best_c: u64 = 0
+            let best_d = squared(row, centers[0..cols])
+            for c in 1..k {
+                let d = squared(row, centers[c * cols..c * cols + cols])
+                if d < best_d { best_d = d; best_c = c }
+            }
+            nearest.push(best_c)
+        }
+        for p in 0..idx.len() {
+            let i = idx[p]
+            let c = nearest[p]
+            counts[c] += 1.0
+            let eta = 1.0 / counts[c]
+            for j in 0..cols {
+                centers[c * cols + j] = (1.0 - eta) * centers[c * cols + j] + eta * v[i * cols + j]
+            }
+        }
+    }
+    let labels: Vec<i64> = []
+    let inertia: f64 = 0.0
+    for i in 0..rows {
+        let row = v[i * cols..i * cols + cols]
+        let best_c: u64 = 0
+        let best_d = squared(row, centers[0..cols])
+        for c in 1..k {
+            let d = squared(row, centers[c * cols..c * cols + cols])
+            if d < best_d { best_d = d; best_c = c }
+        }
+        labels.push(best_c.to_i64())
+        inertia += best_d
+    }
+    KMeansModel { centers: grid(move centers, k, cols)?, labels: move labels, inertia, n_iter: iters }
+}
+
+// --- MDS (SMACOF) ---
+
+/// `MDS`: metric multidimensional scaling by SMACOF stress minimization (Guttman transform).
+@derive(Copy)
+pub struct MDS {
+    pub n_components: u64 = 2,
+    pub max_iter: u64 = 300,
+    pub eps: f64 = 0.001,
+    pub precomputed: bool = false,
+    pub seed: u64 = 0,
+}
+
+pub struct MdsResult { pub embedding: arr.Array<f64>, pub stress: f64 }
+
+pub fn MDS.fit_transform(o: MDS, x: arr.Array<f64>) -> MdsResult fails { Error } {
+    let (n, _) = table(x)?
+    need(o.n_components >= 1, "n_components")?
+    need(o.max_iter >= 1, "max_iter")?
+    let d_arr = if o.precomputed {
+        let (_, _) = table_like(x, n)?
+        x.clone()
+    } else {
+        pairwise_distances(x, x, .Euclidean)?
+    }
+    let want = d_arr.values()
+    let m = o.n_components
+    let r = std.rand.seeded(o.seed)
+    let z: Vec<f64> = [randn(mut r) for _ in 0..n * m]
+    let stress = std.f64.INFINITY
+    for _ in 0..o.max_iter {
+        let cur: Vec<f64> = [0.0 for _ in 0..n * n]
+        let s: f64 = 0.0
+        for i in 0..n {
+            for j in i + 1..n {
+                let d = squared(z[i * m..i * m + m], z[j * m..j * m + m]).sqrt()
+                cur[i * n + j] = d
+                cur[j * n + i] = d
+                let diff = d - want[i * n + j]
+                s += diff * diff
+            }
+        }
+        // Guttman transform: Z_new = (1 / n) * B(Z) * Z.
+        let next: Vec<f64> = [0.0 for _ in 0..n * m]
+        for i in 0..n {
+            let diag: f64 = 0.0
+            for j in 0..n {
+                if j == i { continue }
+                let ratio = if cur[i * n + j] > 1e-12 { want[i * n + j] / cur[i * n + j] } else { 0.0 }
+                diag += ratio
+                for c in 0..m { next[i * m + c] -= ratio * z[j * m + c] }
+            }
+            for c in 0..m { next[i * m + c] = (next[i * m + c] + diag * z[i * m + c]) / n.to_f64() }
+        }
+        // Center embedding at the origin.
+        for c in 0..m {
+            let mu: f64 = 0.0
+            for i in 0..n { mu += next[i * m + c] }
+            mu /= n.to_f64()
+            for i in 0..n { next[i * m + c] -= mu }
+        }
+        z = move next
+        if stress < std.f64.INFINITY && (stress - s).abs() <= o.eps * std.f64.max(1.0, stress) {
+            stress = s
+            break
+        }
+        stress = s
+    }
+    MdsResult { embedding: grid(move z, n, m)?, stress }
+}
+
+// --- TSNE ---
+
+/// `TSNE`: exact Student-t stochastic neighbor embedding with perplexity binary search, early
+/// exaggeration and momentum gradient descent.
+@derive(Copy)
+pub struct TSNE {
+    pub n_components: u64 = 2,
+    pub perplexity: f64 = 30.0,
+    pub learning_rate: f64 = 200.0,
+    pub max_iter: u64 = 500,
+    pub early_exaggeration: f64 = 12.0,
+    pub seed: u64 = 0,
+}
+
+pub fn TSNE.fit_transform(o: TSNE, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (n, _) = table(x)?
+    need(n >= 2, "x")?
+    need(o.n_components >= 1, "n_components")?
+    need(o.perplexity > 0.0 && o.perplexity < n.to_f64(), "perplexity")?
+    need(o.learning_rate > 0.0, "learning_rate")?
+    let dist_arr = pairwise_distances(x, x, .Euclidean)?
+    let d = dist_arr.values()
+    let d2: Vec<f64> = [v * v for v in d]
+    // Find Gaussian precision beta_i for each row matching target entropy log(perplexity).
+    let target_h = o.perplexity.ln()
+    let p_cond: Vec<f64> = [0.0 for _ in 0..n * n]
+    for i in 0..n {
+        let beta: f64 = 1.0
+        let beta_min = -std.f64.INFINITY
+        let beta_max = std.f64.INFINITY
+        for _ in 0u64..50 {
+            let sum_p: f64 = 0.0
+            let sum_dp: f64 = 0.0
+            for j in 0..n {
+                if j == i { continue }
+                let e = (-beta * d2[i * n + j]).exp()
+                p_cond[i * n + j] = e
+                sum_p += e
+                sum_dp += d2[i * n + j] * e
+            }
+            if sum_p <= 1e-30 { beta /= 2.0; continue }
+            let h = sum_p.ln() + beta * sum_dp / sum_p
+            let diff = h - target_h
+            if diff.abs() < 1e-5 { break }
+            if diff > 0.0 {
+                beta_min = beta
+                beta = if beta_max == std.f64.INFINITY { beta * 2.0 } else { 0.5 * (beta + beta_max) }
+            } else {
+                beta_max = beta
+                beta = if beta_min == -std.f64.INFINITY { beta / 2.0 } else { 0.5 * (beta + beta_min) }
+            }
+        }
+        let s: f64 = 0.0
+        for j in 0..n { if j != i { s += p_cond[i * n + j] } }
+        let norm = std.f64.max(s, 1e-30)
+        for j in 0..n { p_cond[i * n + j] = if j == i { 0.0 } else { p_cond[i * n + j] / norm } }
+    }
+    // Symmetrize joint probabilities P.
+    let p_sym: Vec<f64> = [0.0 for _ in 0..n * n]
+    let p_sum: f64 = 0.0
+    for i in 0..n {
+        for j in i + 1..n {
+            let v = (p_cond[i * n + j] + p_cond[j * n + i]) / (2.0 * n.to_f64())
+            p_sym[i * n + j] = v
+            p_sym[j * n + i] = v
+            p_sum += 2.0 * v
+        }
+    }
+    let p_norm = std.f64.max(p_sum, 1e-30)
+    for i in 0..n * n { p_sym[i] = std.f64.max(p_sym[i] / p_norm, 1e-12) }
+    let m = o.n_components
+    let r = std.rand.seeded(o.seed)
+    let y: Vec<f64> = [1e-4 * randn(mut r) for _ in 0..n * m]
+    let dy: Vec<f64> = [0.0 for _ in 0..n * m]
+    let ex_end = std.num.min(o.max_iter / 4, 250)
+    for step in 0..o.max_iter {
+        let ex = if step < ex_end { o.early_exaggeration } else { 1.0 }
+        let mom = if step < ex_end { 0.5 } else { 0.8 }
+        let num: Vec<f64> = [0.0 for _ in 0..n * n]
+        let q_sum: f64 = 0.0
+        for i in 0..n {
+            for j in i + 1..n {
+                let dist2 = squared(y[i * m..i * m + m], y[j * m..j * m + m])
+                let q = 1.0 / (1.0 + dist2)
+                num[i * n + j] = q
+                num[j * n + i] = q
+                q_sum += 2.0 * q
+            }
+        }
+        let q_den = std.f64.max(q_sum, 1e-30)
+        let grad: Vec<f64> = [0.0 for _ in 0..n * m]
+        for i in 0..n {
+            for j in 0..n {
+                if j == i { continue }
+                let qij = std.f64.max(num[i * n + j] / q_den, 1e-12)
+                let mult = 4.0 * (ex * p_sym[i * n + j] - qij) * num[i * n + j]
+                for c in 0..m { grad[i * m + c] += mult * (y[i * m + c] - y[j * m + c]) }
+            }
+        }
+        for i in 0..n * m {
+            dy[i] = mom * dy[i] - o.learning_rate * grad[i]
+            y[i] += dy[i]
+        }
+        // Recenter.
+        for c in 0..m {
+            let mu: f64 = 0.0
+            for i in 0..n { mu += y[i * m + c] }
+            mu /= n.to_f64()
+            for i in 0..n { y[i * m + c] -= mu }
+        }
+    }
+    grid(move y, n, m)?
+}
+
+// --- HDBSCAN ---
+
+/// `HDBSCAN`: density-based hierarchical clustering using core distances, Prim's MST over mutual
+/// reachability distances, single-linkage extraction, and flat cluster labeling by stability cut.
+@derive(Copy)
+pub struct HDBSCAN { pub min_cluster_size: u64 = 5, pub min_samples: Option<u64> = .None }
+
+priv struct LinkEdge { u: u64, v: u64, w: f64 }
+
+priv fn lam_of(w: f64) -> f64 { if w <= 1e-12 { 1e12 } else { 1.0 / w } }
+
+pub fn HDBSCAN.fit_predict(o: HDBSCAN, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
+    let (n, _) = table(x)?
+    need(o.min_cluster_size >= 2, "min_cluster_size")?
+    let ms = o.min_samples ?? o.min_cluster_size
+    need(ms >= 1, "min_samples")?
+    if n < o.min_cluster_size { return [-1 for _ in 0..n] }
+    let d_arr = pairwise_distances(x, x, .Euclidean)?
+    let d = d_arr.values()
+    // Core distance: distance to the ms-th nearest neighbor (including self at 0).
+    let k_idx = std.num.min(ms, n - 1)
+    let core: Vec<f64> = []
+    for i in 0..n {
+        let row = sorted(d[i * n..i * n + n])
+        core.push(row[k_idx])
+    }
+    // Prim's MST on mutual reachability distance max(core[i], core[j], d[i, j]).
+    let in_mst: Vec<bool> = [false for _ in 0..n]
+    let best_d: Vec<f64> = [std.f64.INFINITY for _ in 0..n]
+    let parent: Vec<u64> = [0u64 for _ in 0..n]
+    best_d[0] = 0.0
+    let edges: Vec<LinkEdge> = []
+    for _ in 0..n {
+        let u = NOWHERE
+        let low = std.f64.INFINITY
+        for i in 0..n {
+            if !in_mst[i] && best_d[i] < low { low = best_d[i]; u = i }
+        }
+        if u == NOWHERE { break }
+        in_mst[u] = true
+        if u != 0 { edges.push(LinkEdge { u: parent[u], v: u, w: low }) }
+        for v in 0..n {
+            if in_mst[v] { continue }
+            let mrd = std.f64.max(d[u * n + v], std.f64.max(core[u], core[v]))
+            if mrd < best_d[v] { best_d[v] = mrd; parent[v] = u }
+        }
+    }
+    // Sort MST edges by weight ascending (single-linkage tree).
+    std.slice.sort_by(mut edges) { a, b => order(a.w, b.w) }
+    // Union-Find tracking condensed cluster splits & stability (excess of mass).
+    let total_nodes = 2 * n
+    let uf_parent: Vec<u64> = [i for i in 0..total_nodes]
+    let size: Vec<u64> = [if i < n { 1u64 } else { 0u64 } for i in 0..total_nodes]
+    let left_child: Vec<u64> = [NOWHERE for _ in 0..total_nodes]
+    let right_child: Vec<u64> = [NOWHERE for _ in 0..total_nodes]
+    let birth_w: Vec<f64> = [0.0 for _ in 0..total_nodes]
+    let next_id = n
+    let root_id: u64 = 0
+    for e in edges {
+        let a = e.u
+        while uf_parent[a] != a { a = uf_parent[a] }
+        let b = e.v
+        while uf_parent[b] != b { b = uf_parent[b] }
+        if a == b { continue }
+        uf_parent[a] = next_id
+        uf_parent[b] = next_id
+        size[next_id] = size[a] + size[b]
+        left_child[next_id] = a
+        right_child[next_id] = b
+        birth_w[next_id] = e.w
+        root_id = next_id
+        next_id += 1
+    }
+    // Build condensed tree excess-of-mass scores top-down and extract clusters.
+    let labels: Vec<i64> = [-1 for _ in 0..n]
+    let stack: Vec<u64> = [root_id]
+    let cluster_nodes: Vec<(u64, f64, u64)> = [] // (node_id, birth_lambda, parent_idx_or_NOWHERE)
+    let node_to_c: Vec<u64> = [NOWHERE for _ in 0..total_nodes]
+    let child_list: Vec<Vec<u64>> = []
+    let birth_lam: Vec<f64> = []
+    let stability: Vec<f64> = []
+    cluster_nodes.push((root_id, 0.0, NOWHERE))
+    node_to_c[root_id] = 0
+    child_list.push([])
+    birth_lam.push(0.0)
+    stability.push(0.0)
+    while !stack.is_empty() {
+        let u = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let lc = left_child[u]
+        let rc = right_child[u]
+        if lc == NOWHERE || rc == NOWHERE { continue }
+        let cid = node_to_c[u]
+        let lam = lam_of(birth_w[u])
+        let l_big = size[lc] >= o.min_cluster_size
+        let r_big = size[rc] >= o.min_cluster_size
+        if l_big && r_big {
+            // Real split: spawn two new condensed clusters.
+            let id_l = child_list.len()
+            child_list.push([])
+            birth_lam.push(lam)
+            stability.push(0.0)
+            node_to_c[lc] = id_l
+            child_list[cid].push(id_l)
+            cluster_nodes.push((lc, lam, cid))
+            let id_r = child_list.len()
+            child_list.push([])
+            birth_lam.push(lam)
+            stability.push(0.0)
+            node_to_c[rc] = id_r
+            child_list[cid].push(id_r)
+            cluster_nodes.push((rc, lam, cid))
+            stack.push(lc)
+            stack.push(rc)
+        } else if l_big {
+            // Right branch falls out as noise.
+            stability[cid] += size[rc].to_f64() * std.f64.max(lam - birth_lam[cid], 0.0)
+            node_to_c[lc] = cid
+            stack.push(lc)
+        } else if r_big {
+            stability[cid] += size[lc].to_f64() * std.f64.max(lam - birth_lam[cid], 0.0)
+            node_to_c[rc] = cid
+            stack.push(rc)
+        } else {
+            stability[cid] += (size[lc] + size[rc]).to_f64() * std.f64.max(lam - birth_lam[cid], 0.0)
+        }
+    }
+    let nc = child_list.len()
+    let selected: Vec<bool> = [child_list[c].is_empty() for c in 0..nc]
+    let total_stab: Vec<f64> = stability.clone()
+    let idx = nc
+    while idx > 1 {
+        idx -= 1
+        let sum_sub: f64 = 0.0
+        for ch in child_list[idx] { sum_sub += total_stab[ch] }
+        if !child_list[idx].is_empty() {
+            if sum_sub > total_stab[idx] {
+                total_stab[idx] = sum_sub
+                selected[idx] = false
+            } else {
+                selected[idx] = true
+                // Deselect all descendants.
+                let ds: Vec<u64> = child_list[idx].clone()
+                while !ds.is_empty() {
+                    let cur = ds[ds.len() - 1]
+                    ds.truncate(ds.len() - 1)
+                    selected[cur] = false
+                    for ch in child_list[cur] { ds.push(ch) }
+                }
+            }
+        }
+    }
+    // Never select the root unless it is the only cluster.
+    if nc > 1 { selected[0] = false }
+    let next_label: i64 = 0
+    for c in 0..nc {
+        if !selected[c] { continue }
+        let start_node = cluster_nodes[c].0
+        let ds: Vec<u64> = [start_node]
+        while !ds.is_empty() {
+            let cur = ds[ds.len() - 1]
+            ds.truncate(ds.len() - 1)
+            if cur < n { labels[cur] = next_label }
+            else {
+                if left_child[cur] != NOWHERE { ds.push(left_child[cur]) }
+                if right_child[cur] != NOWHERE { ds.push(right_child[cur]) }
+            }
+        }
+        next_label += 1
+    }
+    move labels
+}
+
+// --- SGDOneClassSVM & NuSVR ---
+
+/// `SGDOneClassSVM`: online linear one-class SVM minimizing `nu * ||w||^2 / 2 - rho + max(0, rho - w.x) / n`.
+@derive(Copy)
+pub struct SGDOneClassSVM { pub nu: f64 = 0.5, pub eta0: f64 = 0.01, pub max_iter: u64 = 1000, pub seed: u64 = 0 }
+pub struct SgdOneClassModel { pub coef: Vec<f64>, pub offset: f64 }
+pub fn SGDOneClassSVM.fit(o: SGDOneClassSVM, x: arr.Array<f64>) -> SgdOneClassModel fails { Error } {
+    need(o.nu > 0.0 && o.nu <= 1.0, "nu")?
+    need(o.eta0 > 0.0, "eta0")?
+    let (rows, cols) = table(x)?
+    let v = x.values()
+    let w: Vec<f64> = [0.0 for _ in 0..cols]
+    let rho: f64 = 1.0
+    let r = std.rand.seeded(o.seed)
+    let order_idx = [i for i in 0..rows]
+    let t: f64 = 1.0
+    for _ in 0..o.max_iter {
+        r.shuffle(mut order_idx)
+        for i in order_idx {
+            let row = v[i * cols..i * cols + cols]
+            let eta = o.eta0 / t.sqrt()
+            let score = dot(row, w)
+            let decay = 1.0 - eta * o.nu
+            if score < rho {
+                for j in 0..cols { w[j] = decay * w[j] + eta * row[j] }
+                rho += eta * (1.0 - o.nu)
+            } else {
+                for j in 0..cols { w[j] *= decay }
+                rho -= eta * o.nu
+            }
+            t += 1.0
+        }
+    }
+    SgdOneClassModel { coef: move w, offset: -rho }
+}
+pub fn SgdOneClassModel.decision_function(m: SgdOneClassModel, x: arr.Array<f64>) -> Vec<f64> fails { Error } {
+    scores(x, m.coef, m.offset)?
+}
+pub fn SgdOneClassModel.predict(m: SgdOneClassModel, x: arr.Array<f64>) -> Vec<i64> fails { Error } {
+    [if s >= 0.0 { 1 } else { -1 } for s in m.decision_function(x)?]
+}
+
+/// `NuSVR`: support vector regression parameterized by `nu` (upper bound on fraction of margin
+/// errors / lower bound on fraction of support vectors).
+@derive(Copy)
+pub struct NuSVR { pub nu: f64 = 0.5, pub c: f64 = 1.0, pub kernel: Option<Kernel> = .None, pub tol: f64 = 0.001 }
+pub fn NuSVR.fit(o: NuSVR, x: arr.Array<f64>, y: [f64]) -> KernelModel fails { Error } {
+    need(o.nu > 0.0 && o.nu <= 1.0, "nu")?
+    need(o.c > 0.0, "c")?
+    need(o.tol > 0.0, "tol")?
+    let (n, _) = table(x)?
+    same_len(n, y.len())?
+    all_finite(y)?
+    let kernel = if o.kernel is .Some(k) { k } else { Kernel.Rbf { gamma: gamma_scale(x)? } }
+    let all = kernel_matrix(x, x, kernel)?
+    let q = all.values()
+    // Dual: min 0.5 (a - a*)^T Q (a - a*) - y^T (a - a*)
+    // s.t. sum(a - a*) = 0, sum(a + a*) = C * n * nu, 0 <= a_i, a*_i <= C.
+    let m = 2 * n
+    let s: Vec<f64> = [if i < n { 1.0 } else { -1.0 } for i in 0..m]
+    let p: Vec<f64> = [if i < n { -y[i] } else { y[i - n] } for i in 0..m]
+    let target = o.c * n.to_f64() * o.nu / 2.0
+    let a: Vec<f64> = [0.0 for _ in 0..m]
+    let rem_pos = target
+    let rem_neg = target
+    for i in 0..n {
+        let take_p = std.f64.min(o.c, rem_pos)
+        a[i] = take_p
+        rem_pos -= take_p
+        let take_n = std.f64.min(o.c, rem_neg)
+        a[i + n] = take_n
+        rem_neg -= take_n
+    }
+    let g = p.clone()
+    for i in 0..m {
+        for j in 0..m {
+            if a[j] != 0.0 { g[i] += s[i] * s[j] * a[j] * q[(i % n) * n + (j % n)] }
+        }
+    }
+    for _ in 0..std.num.max(2000000u64, 200 * m) {
+        // Choose violating pair with same sign s[i] == s[j] to preserve both sum(a) and sum(a*).
+        let best_ip = NOWHERE
+        let best_jp = NOWHERE
+        let gap_p = -std.f64.INFINITY
+        let max_gp = -std.f64.INFINITY
+        let min_gp = std.f64.INFINITY
+        let ip = NOWHERE
+        let jp = NOWHERE
+        for t in 0..n {
+            let v = -g[t]
+            if a[t] < o.c && v > max_gp { max_gp = v; ip = t }
+            if a[t] > 0.0 && v < min_gp { min_gp = v; jp = t }
+        }
+        if ip != NOWHERE && jp != NOWHERE { gap_p = max_gp - min_gp; best_ip = ip; best_jp = jp }
+        let max_gn = -std.f64.INFINITY
+        let min_gn = std.f64.INFINITY
+        let ineg = NOWHERE
+        let jneg = NOWHERE
+        for t in n..m {
+            let v = g[t]
+            if a[t] > 0.0 && v > max_gn { max_gn = v; ineg = t }
+            if a[t] < o.c && v < min_gn { min_gn = v; jneg = t }
+        }
+        let gap_n = if ineg != NOWHERE && jneg != NOWHERE { max_gn - min_gn } else { -std.f64.INFINITY }
+        if std.f64.max(gap_p, gap_n) < o.tol {
+            // Compute b = (r1 - r2) / 2 from free support vectors of each sign.
+            let sum_p: f64 = 0.0
+            let cnt_p: f64 = 0.0
+            let sum_n: f64 = 0.0
+            let cnt_n: f64 = 0.0
+            for t in 0..n { if a[t] > 0.0 && a[t] < o.c { sum_p += g[t]; cnt_p += 1.0 } }
+            for t in n..m { if a[t] > 0.0 && a[t] < o.c { sum_n += -g[t]; cnt_n += 1.0 } }
+            let r1 = if cnt_p > 0.0 { sum_p / cnt_p } else { 0.0 }
+            let r2 = if cnt_n > 0.0 { sum_n / cnt_n } else { 0.0 }
+            return KernelModel { x: x.clone(), kernel, dual: [a[i] - a[i + n] for i in 0..n], intercept: -(r1 + r2) / 2.0 }
+        }
+        let use_pos = gap_p >= gap_n
+        let i = if use_pos { best_ip } else { ineg }
+        let j = if use_pos { best_jp } else { jneg }
+        let qi = i % n
+        let qj = j % n
+        let bend = q[qi * n + qi] + q[qj * n + qj] - 2.0 * q[qi * n + qj]
+        let denom = if bend > 0.0 { bend } else { 1e-12 }
+        let ai = a[i]
+        let aj = a[j]
+        let d = if use_pos { (g[j] - g[i]) / denom } else { (g[i] - g[j]) / denom }
+        let room = if use_pos { std.f64.min(o.c - ai, aj) } else { std.f64.min(ai, o.c - aj) }
+        d = std.f64.clamp(d, 0.0, room)
+        if use_pos { a[i] = ai + d; a[j] = aj - d } else { a[i] = ai - d; a[j] = aj + d }
+        let di = s[i] * (a[i] - ai)
+        let dj = s[j] * (a[j] - aj)
+        for t in 0..m { g[t] += s[t] * (q[qi * n + (t % n)] * di + q[qj * n + (t % n)] * dj) }
+    }
+    fail Error.NotConverged
+}
+
+// --- DictVectorizer & FeatureHasher ---
+
+/// `DictVectorizer`: turns records of `(feature_name, value)` pairs into a dense array with sorted
+/// feature columns.
+pub struct DictVectorizer {}
+pub struct FittedDictVectorizer { pub feature_names: Vec<str> }
+pub fn DictVectorizer.fit(_o: DictVectorizer, records: [Vec<(str, f64)>]) -> FittedDictVectorizer fails { Error } {
+    if records.is_empty() { fail Error.BadShape }
+    let names: Vec<str> = []
+    for rec in records { for (k, _) in rec { names.push(k.clone()) } }
+    names.sort()
+    names.dedup()
+    if names.is_empty() { fail Error.BadShape }
+    FittedDictVectorizer { feature_names: move names }
+}
+pub fn FittedDictVectorizer.transform(m: FittedDictVectorizer, records: [Vec<(str, f64)>]) -> arr.Array<f64> fails { Error } {
+    let at: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..m.feature_names.len() { at.insert(m.feature_names[i].clone(), i) }
+    let cols = m.feature_names.len()
+    let out: Vec<f64> = [0.0 for _ in 0..records.len() * cols]
+    for i in 0..records.len() {
+        for (k, v) in records[i] {
+            if at.lookup(k) is .Some(j) { out[i * cols + j] += v }
+        }
+    }
+    grid(move out, records.len(), cols)?
+}
+
+/// `FeatureHasher`: applies signed FNV-1a hashing to project `(feature_name, value)` records into
+/// a fixed `n_features`-column matrix.
+@derive(Copy)
+pub struct FeatureHasher { pub n_features: u64 = 1024, pub alternate_sign: bool = true }
+@overflow(wrap)
+priv fn fnv1a_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in std.bytes.of_str(s) {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+pub fn FeatureHasher.transform(o: FeatureHasher, records: [Vec<(str, f64)>]) -> arr.Array<f64> fails { Error } {
+    need(o.n_features > 0, "n_features")?
+    if records.is_empty() { fail Error.BadShape }
+    let k = o.n_features
+    let out: Vec<f64> = [0.0 for _ in 0..records.len() * k]
+    for i in 0..records.len() {
+        for (name, v) in records[i] {
+            let h = fnv1a_hash(name)
+            let col = h % k
+            let sign = if o.alternate_sign && (h >> 63) == 1 { -1.0 } else { 1.0 }
+            out[i * k + col] += sign * v
+        }
+    }
+    grid(move out, records.len(), k)?
+}

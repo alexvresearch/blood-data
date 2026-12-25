@@ -703,6 +703,13 @@ def more_batch():
         imp = rng.normal(0, 2, d + 3)
         case("select_model", [-1.0], [imp], lambda: np.flatnonzero(np.abs(imp) >= np.mean(np.abs(imp))))
         case("select_model", [1.0], [imp], lambda: np.flatnonzero(np.abs(imp) >= 1.0))
+    # NuSVR (checked against sklearn 1.10.0)
+    for t in range(10):
+        n, d = int(rng.integers(12, 30)), int(rng.integers(2, 5))
+        u, v = line(n, d)
+        q = rng.normal(0, 2, (5, d))
+        for nu in (0.3, 0.7):
+            case("nusvr", [nu, 2.0, 0.2], [u, v, q], lambda: svm.NuSVR(nu=nu, C=2.0, kernel="rbf", gamma=0.2, tol=1e-6).fit(u, v).predict(q), 1e-3)
 
 
 for part in (preprocessing, linear, metrics, selection, neighbours, trees, kernels, clusters, words, more, extras, more_batch):
