@@ -301,3 +301,36 @@ test "str encode/decode and table helpers" {
     let tex = rest.to_latex()
     assert tex.contains("\\begin{tabular}{l}") && tex.contains("2 \\\\")
 }
+
+test "dt helpers and frame info, ewm, records, stack, align, combine, asof" {
+    let ts = Column.Time([DAY + 5 * SECOND + 123456, NAT])
+    assert ts.dt_unit()? == "us"
+    assert ts.dt_date()? == Column.Time([DAY, NAT])
+    assert ts.dt_nanosecond()? == Column.I64([0, 0])
+    assert ts.dt_as_unit("ms")? == Column.Time([DAY + 5 * SECOND + 123000, NAT])
+    assert ts.dt_as_unit("s")? == Column.Time([DAY + 5 * SECOND, NAT])
+    assert try { let _ = ts.dt_as_unit("ns")?; false } catch { Error.BadArgument { .. } => true, _ => false }
+    let f = Frame.new().with("a", .F64([1.0, std.f64.NAN, 3.0]))?.with("b", .F64([2.0, 4.0, 6.0]))?
+    assert f.keys() == ["a", "b"]
+    assert f.info().contains("3 rows, 2 columns")
+    assert f.column("a")?.nbytes() == 24
+    assert Column.I64([42]).item()? == "42"
+    assert f.asof(1)? == [.Some("1.0"), .Some("4.0")]
+    assert f.set_axis(["x", "y"])?.names() == ["x", "y"]
+    let em = f.ewm_mean(.Alpha(0.5))?
+    assert em.column("b")?.len() == 3
+    let ev = f.ewm_var(.Alpha(0.5))?
+    assert ev.rows() == 3
+    let es = f.ewm_std(.Alpha(0.5))?
+    assert es.rows() == 3
+    let recs: Vec<Vec<Option<str>>> = [[.Some("1"), .None], [.Some("2"), .Some("hi")]]
+    let rf = from_records(["k", "v"], recs)?
+    assert rf.to_records() == recs
+    let st = f.stack(true)?
+    assert st.rows() == 5 && st.names() == ["row", "column", "value"]
+    let g = Frame.new().with("b", .F64([10.0, 20.0, 30.0]))?.with("c", .F64([7.0, 8.0, 9.0]))?
+    let (fa, ga) = f.align(g)?
+    assert fa.names() == ["a", "b", "c"] && ga.names() == ["a", "b", "c"]
+    let comb = f.combine<Error>(g) { c1, c2 => c1.combine_first(c2)? }?
+    assert comb.names() == ["a", "b", "c"]
+}

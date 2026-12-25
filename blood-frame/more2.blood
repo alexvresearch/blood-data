@@ -1,0 +1,180 @@
+/// Further `DataFrame`, `Series` and `.dt` helpers.
+namespace df
+
+// --- Date/time helpers ---
+
+/// Midnight of the same day (`Series.dt.date`).
+pub fn Column.dt_date(c: Column) -> Column fails { Error } { c.dt_normalize()? }
+
+/// Storage resolution of timestamp columns (`Series.dt.unit`).
+pub fn Column.dt_unit(c: Column) -> str fails { Error } {
+    let _ = times_of(c)?
+    "us"
+}
+
+/// Nanosecond component; always 0 for microsecond timestamps (`Series.dt.nanosecond`).
+pub fn Column.dt_nanosecond(c: Column) -> Column fails { Error } {
+    let v = times_of(c)?
+    Column.I64([if t == NAT { 0 } else { 0 } for t in v])
+}
+
+/// Rounds timestamps down to the requested unit (`"s"`, `"ms"` or `"us"`) (`Series.dt.as_unit`).
+pub fn Column.dt_as_unit(c: Column, unit: str) -> Column fails { Error } {
+    match unit {
+        "us" => { let _ = times_of(c)?; c.clone() }
+        "ms" => c.dt_floor(1000)?,
+        "s" => c.dt_floor(SECOND)?,
+        _ => fail Error.BadArgument { name: "unit" },
+    }
+}
+
+// --- Column / Series helpers ---
+
+/// Estimated in-memory byte size of a single column (`Series.nbytes`).
+pub fn Column.nbytes(c: Column) -> u64 {
+    match c {
+        .F64(v) => v.len() * 8,
+        .I64(v) => v.len() * 8,
+        .Time(v) => v.len() * 8,
+        .Bool(v) => v.len(),
+        .Str(v) => {
+            let s: u64 = 0
+            for x in v { if x is .Some(w) { s += w.len() } }
+            s
+        }
+    }
+}
+
+/// Returns the single element of a length-1 column as text (`Series.item`).
+pub fn Column.item(c: Column) -> str fails { Error } {
+    if c.len() != 1 { fail Error.BadLength { expected: 1, actual: c.len() } }
+    if missing_at(c, 0) { "" } else { text_at(c, 0) }
+}
+
+/// Last non-missing value at or before row `at` (`Series.asof`).
+pub fn Column.asof(c: Column, at: u64) -> Option<str> fails { Error } {
+    if at >= c.len() { fail Error.RowOutOfBounds { row: at, rows: c.len() } }
+    let i = at + 1
+    while i > 0 {
+        i -= 1
+        if !missing_at(c, i) { return .Some(text_at(c, i)) }
+    }
+    .None
+}
+
+// --- Frame / DataFrame helpers ---
+
+/// Column names (alias of `names`, matching `DataFrame.keys`).
+pub fn Frame.keys(f: Frame) -> [str] { f.names.view_of() }
+
+/// Summary of shape, column types, non-null counts and byte size (`DataFrame.info`).
+pub fn Frame.info(f: Frame) -> str {
+    let lines: Vec<str> = ["Frame: ${f.rows} rows, ${f.cols.len()} columns"]
+    let total: u64 = 0
+    for i in 0..f.cols.len() {
+        let b = f.cols[i].nbytes()
+        total += b
+        lines.push("  $i  ${f.names[i]}  ${f.cols[i].count()} non-null  ${f.cols[i].dtype()}  ${b}B")
+    }
+    lines.push("memory usage: ${total} bytes")
+    std.text.join(lines, "\n")
+}
+
+/// Replaces all column names (`DataFrame.set_axis`).
+pub fn Frame.set_axis(f: Frame, names: [str]) -> Frame fails { Error } {
+    if names.len() != f.cols.len() { fail Error.BadLength { expected: f.cols.len(), actual: names.len() } }
+    let out = Frame.new()
+    for i in 0..names.len() { append(mut out, names[i], f.cols[i].clone())? }
+    out.rows = f.rows
+    move out
+}
+
+/// Exponentially weighted mean across all numeric columns (`DataFrame.ewm`).
+pub fn Frame.ewm_mean(f: Frame, decay: Decay, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 0) -> Frame fails { Error } {
+    let out = Frame.new()
+    for name in numeric_names(f) { append(mut out, name, f.column(name)?.ewm_mean(decay, adjust, ignore_na, min_periods)?)? }
+    out.rows = f.rows
+    move out
+}
+
+/// Exponentially weighted variance across all numeric columns (`DataFrame.ewm`).
+pub fn Frame.ewm_var(f: Frame, decay: Decay, adjust: bool = true, ignore_na: bool = false, bias: bool = false, min_periods: u64 = 0) -> Frame fails { Error } {
+    let out = Frame.new()
+    for name in numeric_names(f) { append(mut out, name, f.column(name)?.ewm_var(decay, adjust, ignore_na, bias, min_periods)?)? }
+    out.rows = f.rows
+    move out
+}
+
+/// Exponentially weighted standard deviation across all numeric columns (`DataFrame.ewm`).
+pub fn Frame.ewm_std(f: Frame, decay: Decay, adjust: bool = true, ignore_na: bool = false, bias: bool = false, min_periods: u64 = 0) -> Frame fails { Error } {
+    let out = Frame.new()
+    for name in numeric_names(f) { append(mut out, name, f.column(name)?.ewm_std(decay, adjust, ignore_na, bias, min_periods)?)? }
+    out.rows = f.rows
+    move out
+}
+
+/// Builds a text-typed table from row-major records (`DataFrame.from_records`).
+pub fn from_records(names: [str], records: [Vec<Option<str>>]) -> Frame fails { Error } {
+    let k = names.len()
+    let cols: Vec<Vec<Option<str>>> = [[] for _ in 0..k]
+    for rec in records {
+        if rec.len() != k { fail Error.BadLength { expected: k, actual: rec.len() } }
+        for j in 0..k { cols[j].push(rec[j].clone()) }
+    }
+    let out = Frame.new()
+    for j in 0..k { append(mut out, names[j], Column.Str(cols[j].clone()))? }
+    out.rows = records.len()
+    move out
+}
+
+/// Exports the table as row-major text records (`DataFrame.to_records`).
+pub fn Frame.to_records(f: Frame) -> Vec<Vec<Option<str>>> {
+    let out: Vec<Vec<Option<str>>> = []
+    for r in 0..f.rows {
+        let row: Vec<Option<str>> = [if missing_at(f.cols[k], r) { Option.None } else { Option.Some(text_at(f.cols[k], r)) } for k in 0..f.cols.len()]
+        out.push(move row)
+    }
+    move out
+}
+
+/// Stacks numeric columns into long form `(row, column, value)` (`DataFrame.stack`).
+pub fn Frame.stack(f: Frame, dropna: bool = true) -> Frame fails { Error } {
+    let num_cols = numeric_names(f)
+    let row_ids: Vec<i64> = []
+    let col_names: Vec<Option<str>> = []
+    let vals: Vec<f64> = []
+    for r in 0..f.rows {
+        for name in num_cols {
+            let v = numbers_of(f.column(name)?)?[r]
+            if dropna && v != v { continue }
+            row_ids.push(r.to_i64())
+            col_names.push(.Some(name.clone()))
+            vals.push(v)
+        }
+    }
+    let n = vals.len()
+    Frame { names: ["row", "column", "value"], cols: [Column.I64(move row_ids), Column.Str(move col_names), Column.F64(move vals)], rows: n }
+}
+
+/// Reindexes both tables onto the union of their column names (`DataFrame.align`).
+pub fn Frame.align(f: Frame, other: Frame) -> (Frame, Frame) fails { Error } {
+    let union_names: Vec<str> = f.names.clone()
+    for n in other.names { if !has(union_names, n) { union_names.push(n.clone()) } }
+    (f.reindex(union_names)?, other.reindex(union_names)?)
+}
+
+/// Combines two tables column by column using `func` on matching columns (`DataFrame.combine`).
+pub fn Frame.combine<E>(f: Frame, other: Frame, func: (Column, Column) -> Column fails E) -> Frame fails { Error, E } {
+    if f.rows != other.rows { fail Error.BadLength { expected: f.rows, actual: other.rows } }
+    let (a, b) = f.align(other)?
+    let out = Frame.new()
+    for i in 0..a.names.len() { append(mut out, a.names[i], func(a.cols[i], b.cols[i])?)? }
+    out.rows = f.rows
+    move out
+}
+
+/// Last non-missing row up to `at` across all columns (`DataFrame.asof`).
+pub fn Frame.asof(f: Frame, at: u64) -> Vec<Option<str>> fails { Error } {
+    if at >= f.rows { fail Error.RowOutOfBounds { row: at, rows: f.rows } }
+    [c.asof(at)? for c in f.cols]
+}
