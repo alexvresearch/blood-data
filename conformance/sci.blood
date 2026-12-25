@@ -1,0 +1,80 @@
+namespace conform
+
+fn parse_nums(s: str) -> Vec<f64> fails { std.Malformed } {
+    if s.is_empty() { return [] }
+    [real(x)? for x in std.text.split(s, " ")]
+}
+
+fn check_scipy(line: str) -> Verdict fails { std.Malformed, sci.Error } {
+    let part = std.text.split(line, "\t")
+    let op = part[0]
+    let p = std.text.split(part[1], "|")
+    let arrs: Vec<Vec<f64>> = [parse_nums(s)? for s in std.text.split(part[2], ";")]
+    let want = parse_nums(part[3])?
+    let tol = real(part[4])?
+    let a = arrs[0]
+    let got: Vec<f64> = match op {
+        "gamma" => [sci.gamma(a[0])],
+        "lgamma" => [sci.lgamma(a[0])],
+        "digamma" => [sci.digamma(a[0])],
+        "beta" => [sci.beta(a[0], a[1])],
+        "betainc" => [sci.betainc(a[0], a[1], a[2])],
+        "gammainc" => [sci.gammainc(a[0], a[1])],
+        "gammaincc" => [sci.gammaincc(a[0], a[1])],
+        "erf" => [sci.erf(a[0])],
+        "erfc" => [sci.erfc(a[0])],
+        "erfinv" => [sci.erfinv(a[0])],
+        "i0" => [sci.i0(a[0])],
+        "i1" => [sci.i1(a[0])],
+        "j0" => [sci.j0(a[0])],
+        "j1" => [sci.j1(a[0])],
+        "expit" => [sci.expit(a[0])],
+        "logit" => [sci.logit(a[0])],
+        "sinc" => [sci.sinc(a[0])],
+        "logsumexp" => [sci.logsumexp(a)?],
+        "softmax" => sci.softmax(a)?,
+        "log_softmax" => sci.log_softmax(a)?,
+        "norm_pdf" => [sci.norm_pdf(a[0])],
+        "norm_cdf" => [sci.norm_cdf(a[0])],
+        "norm_ppf" => [sci.norm_ppf(a[0])],
+        "t_cdf" => [sci.t_cdf(a[0], a[1])],
+        "chi2_cdf" => [sci.chi2_cdf(a[0], a[1])],
+        "gamma_cdf" => [sci.gamma_cdf(a[0], a[1])],
+        "ttest_1samp" => { let (t, pv) = sci.ttest_1samp(a, real(p[0])?)?; [t, pv] }
+        "ttest_ind" => { let (t, pv) = sci.ttest_ind(a, arrs[1], p[0] == "1")?; [t, pv] }
+        "pearsonr" => { let (r, pv) = sci.pearsonr(a, arrs[1])?; [r, pv] }
+        "spearmanr" => { let (r, pv) = sci.spearmanr(a, arrs[1])?; [r, pv] }
+        "skew" => [sci.skew(a)?],
+        "kurtosis" => [sci.kurtosis(a)?],
+        "iqr" => [sci.iqr(a)?],
+        "gmean" => [sci.gmean(a)?],
+        "hmean" => [sci.hmean(a)?],
+        "entropy" => [sci.entropy(a)?],
+        "zscore" => sci.zscore(a)?,
+        "chisquare" => { let (st, pv) = sci.chisquare(a, arrs[1])?; [st, pv] }
+        "mannwhitneyu" => { let (u, pv) = sci.mannwhitneyu(a, arrs[1])?; [u, pv] }
+        "euclidean" => [sci.euclidean(a, arrs[1])?],
+        "sqeuclidean" => [sci.sqeuclidean(a, arrs[1])?],
+        "cityblock" => [sci.cityblock(a, arrs[1])?],
+        "chebyshev" => [sci.chebyshev(a, arrs[1])?],
+        "cosine_dist" => [sci.cosine_dist(a, arrs[1])?],
+        "minkowski" => [sci.minkowski(a, arrs[1], real(p[0])?)?],
+        "cubic_spline" => { let cs = sci.CubicSpline.fit(a, arrs[1])?; [cs.eval(q) for q in arrs[2]] }
+        "pchip" => { let pc = sci.Pchip.fit(a, arrs[1])?; [pc.eval(q) for q in arrs[2]] }
+        "trapezoid" => [sci.trapezoid(a, arrs[1])?],
+        "rfft" => {
+            let out: Vec<f64> = []
+            for c in sci.rfft(a) { out.push(c.re); out.push(c.im) }
+            move out
+        }
+        "convolve" => sci.convolve(a, arrs[1], match p[0] { "same" => .Same, "valid" => .Valid, _ => .Full })?,
+        "correlate" => sci.correlate(a, arrs[1], match p[0] { "same" => .Same, "valid" => .Valid, _ => .Full })?,
+        "hann" => sci.hann(real(p[0])?.to_u64()),
+        "hamming" => sci.hamming(real(p[0])?.to_u64()),
+        "blackman" => sci.blackman(real(p[0])?.to_u64()),
+        "bartlett" => sci.bartlett(real(p[0])?.to_u64()),
+        "kaiser" => sci.kaiser(real(p[0])?.to_u64(), real(p[1])?),
+        _ => return .Unknown,
+    }
+    if same_numbers(want, got, tol) { .Same } else { .Different }
+}

@@ -49,27 +49,18 @@ pub fn digamma(x: f64) -> f64 {
         z = 1.0 - z
         return digamma(z) + r
     }
-    while z < 8.0 { r -= 1.0 / z; z += 1.0 }
+    while z < 10.0 { r -= 1.0 / z; z += 1.0 }
     let inv = 1.0 / z
     let inv2 = inv * inv
-    r + z.ln() - 0.5 * inv - inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 / 252.0))
+    r + z.ln() - 0.5 * inv - inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 * (1.0 / 252.0 - inv2 / 240.0)))
 }
 
 pub fn betaln(a: f64, b: f64) -> f64 { lgamma(a) + lgamma(b) - lgamma(a + b) }
 pub fn beta(a: f64, b: f64) -> f64 { betaln(a, b).exp() }
 
-/// Regularized lower incomplete gamma function `P(a, x)`.
-pub fn gammainc(a: f64, x: f64) -> f64 {
-    if a <= 0.0 || x < 0.0 { return std.f64.NAN }
-    if x == 0.0 { return 0.0 }
+/// Continued fraction for upper regularized incomplete gamma `Q(a, x)` (converges fast for `x >= a + 1`).
+priv fn gammainc_cf(a: f64, x: f64) -> f64 {
     let front = (a * x.ln() - x - lgamma(a)).exp()
-    if x < a + 1.0 {
-        let t = 1.0 / a
-        let s = t
-        let k = a
-        for _ in 0u64..1000 { k += 1.0; t *= x / k; s += t; if t < s * 1e-16 { break } }
-        return s * front
-    }
     let b = x + 1.0 - a
     let c: f64 = 1e300
     let d = 1.0 / b
@@ -82,11 +73,31 @@ pub fn gammainc(a: f64, x: f64) -> f64 {
         h *= d * c
         if (d * c - 1.0).abs() < 1e-15 { break }
     }
-    1.0 - front * h
+    front * h
 }
 
-/// Regularized upper incomplete gamma function `Q(a, x) = 1 - P(a, x)`.
-pub fn gammaincc(a: f64, x: f64) -> f64 { 1.0 - gammainc(a, x) }
+/// Regularized lower incomplete gamma function `P(a, x)`.
+pub fn gammainc(a: f64, x: f64) -> f64 {
+    if a <= 0.0 || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return 0.0 }
+    if x < a + 1.0 {
+        let front = (a * x.ln() - x - lgamma(a)).exp()
+        let t = 1.0 / a
+        let s = t
+        let k = a
+        for _ in 0u64..1000 { k += 1.0; t *= x / k; s += t; if t < s * 1e-16 { break } }
+        return s * front
+    }
+    1.0 - gammainc_cf(a, x)
+}
+
+/// Regularized upper incomplete gamma function `Q(a, x) = 1 - P(a, x)` without cancellation in the tail.
+pub fn gammaincc(a: f64, x: f64) -> f64 {
+    if a <= 0.0 || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return 1.0 }
+    if x >= a + 1.0 { return gammainc_cf(a, x) }
+    1.0 - gammainc(a, x)
+}
 
 /// Regularized incomplete beta function `I_x(a, b)`.
 pub fn betainc(a: f64, b: f64, x: f64) -> f64 {
@@ -121,7 +132,9 @@ pub fn betainc(a: f64, b: f64, x: f64) -> f64 {
 // --- Error functions ---
 
 pub fn erf(x: f64) -> f64 { x.erf() }
-pub fn erfc(x: f64) -> f64 { 1.0 - x.erf() }
+pub fn erfc(x: f64) -> f64 {
+    if x < 0.0 { 2.0 - gammaincc(0.5, x * x) } else if x < 0.5 { 1.0 - x.erf() } else { gammaincc(0.5, x * x) }
+}
 
 /// Inverse error function via Winitzki approximation + 3 Halley refinements.
 pub fn erfinv(x: f64) -> f64 {

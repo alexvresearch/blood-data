@@ -106,3 +106,15 @@ test "wrong tensors are noticed" {
     assert check_tensor64("${ask}!\t1e-09\t0.0002")? == Verdict.Different
     assert check_tensor64("nothing\t\t:0.5\t!\t1e-09\t0.0002")? == Verdict.Unknown
 }
+
+test "every recorded SciPy result is reproduced" {
+    provide { std.sys.Host } {
+        let same: u64 = 0
+        for line in std.text.split(std.sys.Fs.read_text("conformance/scipy_cases.txt")?, "\n") {
+            if line.is_empty() { continue }
+            if check_scipy(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
+            same = same + 1
+        }
+        assert same == 1122
+    }
+}
