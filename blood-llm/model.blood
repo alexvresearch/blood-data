@@ -13,6 +13,7 @@ pub struct LlmConfig {
     pub max_seq: u64,
     pub eps: f64 = 1e-6,
     pub rope_base: f64 = 10000.0,
+    pub tie_weights: bool = false,
 }
 
 pub struct GroupedQueryAttention {
@@ -117,7 +118,7 @@ pub struct LlmModel {
     pub embed: torch.Embedding,
     pub blocks: Vec<DecoderBlock>,
     pub final_norm: torch.Tensor,
-    pub lm_head: torch.Linear,
+    pub lm_head: Option<torch.Linear>,
     pub rope: RopeTable,
 }
 pub fn LlmModel.new(mut g: torch.Graph, cfg: LlmConfig) -> LlmModel fails { torch.Error } {
@@ -125,9 +126,24 @@ pub fn LlmModel.new(mut g: torch.Graph, cfg: LlmConfig) -> LlmModel fails { torc
     let blocks: Vec<DecoderBlock> = []
     for i in 0..cfg.n_layers { blocks.push(DecoderBlock.new(mut g, "layers.$i", cfg)?) }
     let final_norm = g.parameter("norm", [1.0f32 for _ in 0..cfg.d_model], [cfg.d_model])?
-    let lm_head = torch.Linear.new(mut g, "lm_head", cfg.d_model, cfg.vocab_size, false)?
+    let lm_head: Option<torch.Linear> = if cfg.tie_weights {
+        .None
+    } else {
+        .Some(torch.Linear.new(mut g, "lm_head", cfg.d_model, cfg.vocab_size, false)?)
+    }
     let rope = RopeTable.new(cfg.d_model / cfg.n_heads, cfg.max_seq, cfg.rope_base)?
     LlmModel { cfg, embed: move embed, blocks: move blocks, final_norm, lm_head: move lm_head, rope: move rope }
+}
+
+/// Projects normalized hidden states `[batch, seq, d_model]` to vocab logits.
+pub fn LlmModel.project_logits(m: LlmModel, mut g: torch.Graph, h: torch.Tensor) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    match m.lm_head {
+        .Some(head) => head.forward(mut g, h)?,
+        .None => {
+            let wt = g.transpose(m.embed.weight, 0, 1)?
+            g.matmul(h, wt)?
+        }
+    }
 }
 
 /// Forward pass returning logits of shape `[batch, seq, vocab_size]`.
@@ -136,7 +152,7 @@ pub fn LlmModel.forward(m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u
     let x = m.embed.forward(mut g, tokens, [batch, seq])?
     for b in m.blocks { x = b.forward(mut g, x, m.rope)? }
     let h = g.rms_norm(x, 1, .Some(m.final_norm), m.cfg.eps)?
-    m.lm_head.forward(mut g, h)?
+    m.project_logits(mut g, h)?
 }
 
 /// Mean next-token cross-entropy loss across a flattened batch of `(tokens, targets)`.

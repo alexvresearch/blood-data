@@ -104,3 +104,56 @@ pub fn generate(
     g.grad_enabled = saved
     move seq
 }
+
+priv fn log_softmax(logits: [f64]) -> Vec<f64> {
+    let m = logits[0]
+    for v in logits { m = std.f64.max(m, v) }
+    let sum: f64 = 0.0
+    for v in logits { sum += (v - m).exp() }
+    let lse = m + sum.ln()
+    [v - lse for v in logits]
+}
+
+/// Beam search returning up to `num_beams` `(tokens, log_prob)` sequences sorted best-first
+/// by length-normalized score `log_prob / generated_len^length_penalty`.
+pub fn beam_search(
+    mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
+    num_beams: u64 = 4, length_penalty: f64 = 0.0,
+) -> Vec<(Vec<u64>, f64)> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if num_beams == 0 { fail torch.Error.BadArgument { name: "num_beams" } }
+    let saved = g.grad_enabled
+    g.grad_enabled = false
+    let beams: Vec<(Vec<u64>, f64)> = [(prompt.to_vec(), 0.0)]
+    let v = model.cfg.vocab_size
+    for _ in 0..max_new {
+        let cands: Vec<(Vec<u64>, f64)> = []
+        for b in beams {
+            let start = if b.0.len() > model.cfg.max_seq { b.0.len() - model.cfg.max_seq } else { 0 }
+            let ctx = b.0[start..b.0.len()].to_vec()
+            let clen = ctx.len()
+            let logits = model.forward(mut g, ctx, 1, clen)?
+            let all = g.values(logits)?
+            let last: Vec<f64> = [all[(clen - 1) * v + j].to_f64() for j in 0..v]
+            let lp = log_softmax(last)
+            let ord = [j for j in 0..v]
+            std.slice.sort_by(mut ord) { a, c => if lp[c] < lp[a] { .Less } else if lp[c] > lp[a] { .Greater } else { a.cmp(c) } }
+            let take = std.num.min(num_beams, v)
+            for k in 0..take {
+                let tok = ord[k]
+                let seq = b.0.clone()
+                seq.push(tok)
+                cands.push((move seq, b.1 + lp[tok]))
+            }
+        }
+        std.slice.sort_by(mut cands) { a, c =>
+            let sa = a.1 / std.f64.max(a.0.len().to_f64(), 1.0).pow(length_penalty)
+            let sc = c.1 / std.f64.max(c.0.len().to_f64(), 1.0).pow(length_penalty)
+            if sc < sa { .Less } else if sc > sa { .Greater } else { .Equal }
+        }
+        beams = []
+        let keep = std.num.min(num_beams, cands.len())
+        for i in 0..keep { beams.push(cands[i].clone()) }
+    }
+    g.grad_enabled = saved
+    move beams
+}

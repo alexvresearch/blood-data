@@ -1,0 +1,167 @@
+/// Key-Value cache for incremental autoregressive decoding (inference only).
+namespace llm
+
+pub struct LayerKvCache {
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub seq_len: u64,
+}
+
+pub struct KvCache {
+    pub layers: Vec<LayerKvCache>,
+    pub batch: u64,
+    pub n_kv_heads: u64,
+    pub head_dim: u64,
+    pub max_seq: u64,
+}
+
+pub fn KvCache.new(cfg: LlmConfig, batch: u64 = 1) -> KvCache {
+    let layers: Vec<LayerKvCache> = []
+    for _ in 0..cfg.n_layers {
+        layers.push(LayerKvCache { k: [], v: [], seq_len: 0 })
+    }
+    KvCache {
+        layers: move layers,
+        batch,
+        n_kv_heads: cfg.n_kv_heads,
+        head_dim: cfg.d_model / cfg.n_heads,
+        max_seq: cfg.max_seq,
+    }
+}
+
+pub fn KvCache.len(c: KvCache) -> u64 {
+    if c.layers.len() == 0 { 0 } else { c.layers[0].seq_len }
+}
+
+pub fn KvCache.clear(mut c: KvCache) {
+    for i in 0..c.layers.len() {
+        c.layers[i].k = []
+        c.layers[i].v = []
+        c.layers[i].seq_len = 0
+    }
+}
+
+/// Concatenates old `[bh, old_len, hd]` and new `[bh, new_len, hd]` buffers along the sequence axis.
+priv fn concat_seq(old: [f32], added: [f32], bh: u64, old_len: u64, new_len: u64, hd: u64) -> Vec<f32> {
+    let total = old_len + new_len
+    let out: Vec<f32> = Vec.with_capacity<f32>(bh * total * hd)
+    for row in 0..bh {
+        let o0 = row * old_len * hd
+        for j in 0..old_len * hd { out.push(old[o0 + j]) }
+        let n0 = row * new_len * hd
+        for j in 0..new_len * hd { out.push(added[n0 + j]) }
+    }
+    move out
+}
+
+/// Builds a causal mask of shape `[q_len, total_len]` for queries at positions `old_len..total_len`.
+priv fn causal_mask_offset(mut g: torch.Graph, q_len: u64, old_len: u64, total_len: u64) -> torch.Tensor fails { torch.Error } {
+    let v: Vec<f32> = Vec.with_capacity<f32>(q_len * total_len)
+    for i in 0..q_len {
+        let qpos = old_len + i
+        for j in 0..total_len {
+            v.push(if j > qpos { -std.f32.INFINITY } else { 0.0f32 })
+        }
+    }
+    g.tensor(v, [q_len, total_len])?
+}
+
+/// Runs GQA for `x` of shape `[batch, seq, d_model]` using and updating `cache` at `layer_idx`.
+pub fn GroupedQueryAttention.forward_cached(
+    a: GroupedQueryAttention, mut g: torch.Graph, x: torch.Tensor, rope: RopeTable,
+    mut cache: KvCache, layer_idx: u64,
+) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    let dims = g.shape(x)?.to_vec()
+    if dims.len() != 3 { fail torch.Error.BadArgument { name: "x" } }
+    let batch = dims[0]
+    let seq = dims[1]
+    let hd = a.head_dim
+    let old_len = cache.layers[layer_idx].seq_len
+    let total_len = old_len + seq
+    if batch != cache.batch || total_len > cache.max_seq {
+        fail torch.Error.BadArgument { name: "cache" }
+    }
+    let q = g.reshape(a.wq.forward(mut g, x)?, [batch.to_i64(), seq.to_i64(), a.n_heads.to_i64(), hd.to_i64()])?
+    let k = g.reshape(a.wk.forward(mut g, x)?, [batch.to_i64(), seq.to_i64(), a.n_kv_heads.to_i64(), hd.to_i64()])?
+    let v = g.reshape(a.wv.forward(mut g, x)?, [batch.to_i64(), seq.to_i64(), a.n_kv_heads.to_i64(), hd.to_i64()])?
+    q = g.transpose(q, 1, 2)?
+    k = g.transpose(k, 1, 2)?
+    v = g.transpose(v, 1, 2)?
+    q = apply_rope(mut g, rope, q, old_len)?
+    k = apply_rope(mut g, rope, k, old_len)?
+    let bh = batch * a.n_kv_heads
+    let k_new = g.values(k)?
+    let v_new = g.values(v)?
+    let k_cat = concat_seq(cache.layers[layer_idx].k, k_new, bh, old_len, seq, hd)
+    let v_cat = concat_seq(cache.layers[layer_idx].v, v_new, bh, old_len, seq, hd)
+    let k_full = g.tensor(k_cat.clone(), [batch, a.n_kv_heads, total_len, hd])?
+    let v_full = g.tensor(v_cat.clone(), [batch, a.n_kv_heads, total_len, hd])?
+    cache.layers[layer_idx].k = move k_cat
+    cache.layers[layer_idx].v = move v_cat
+    cache.layers[layer_idx].seq_len = total_len
+    let groups = a.n_heads / a.n_kv_heads
+    if groups > 1 {
+        k_full = g.repeat_interleave(k_full, groups, 1)?
+        v_full = g.repeat_interleave(v_full, groups, 1)?
+    }
+    let scale = 1.0 / hd.to_f64().sqrt()
+    let kt = g.transpose(k_full, 2, 3)?
+    let scores = g.mul_scalar(g.matmul(q, kt)?, scale)?
+    let mask = causal_mask_offset(mut g, seq, old_len, total_len)?
+    let masked = g.add(scores, mask)?
+    let probs = g.softmax(masked, -1)?
+    let ctx = g.matmul(probs, v_full)?
+    let merged = g.transpose(ctx, 1, 2)?
+    let flat = g.reshape(merged, [batch.to_i64(), seq.to_i64(), (a.n_heads * hd).to_i64()])?
+    a.wo.forward(mut g, flat)?
+}
+
+/// Incremental inference forward pass using `cache`. Detaches K/V values across steps.
+pub fn LlmModel.forward_cached(
+    m: LlmModel, mut g: torch.Graph, tokens: [u64], batch: u64, seq: u64, mut cache: KvCache,
+) -> torch.Tensor needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if cache.len() + seq > m.cfg.max_seq { fail torch.Error.BadArgument { name: "seq" } }
+    let x = m.embed.forward(mut g, tokens, [batch, seq])?
+    for i in 0..m.blocks.len() {
+        let h = g.rms_norm(x, 1, .Some(m.blocks[i].norm1), m.blocks[i].eps)?
+        let a = m.blocks[i].attn.forward_cached(mut g, h, m.rope, mut cache, i)?
+        let y = g.add(x, a)?
+        let h2 = g.rms_norm(y, 1, .Some(m.blocks[i].norm2), m.blocks[i].eps)?
+        let f = m.blocks[i].ffn.forward(mut g, h2)?
+        x = g.add(y, f)?
+    }
+    let h = g.rms_norm(x, 1, .Some(m.final_norm), m.cfg.eps)?
+    m.project_logits(mut g, h)?
+}
+
+/// Prefills `prompt` into a fresh KV cache and generates `max_new` tokens one step at a time.
+pub fn generate_cached(
+    mut g: torch.Graph, model: LlmModel, prompt: [u64], max_new: u64,
+    strategy: Sampling, seed: u64 = 0,
+) -> Vec<u64> needs { blas.Blas } fails { torch.Error, blas.Error } {
+    if prompt.len() == 0 { fail torch.Error.BadArgument { name: "prompt" } }
+    if prompt.len() + max_new > model.cfg.max_seq { fail torch.Error.BadArgument { name: "max_new" } }
+    let seq = prompt.to_vec()
+    let r = std.rand.seeded(seed)
+    let saved = g.grad_enabled
+    g.grad_enabled = false
+    let cache = KvCache.new(model.cfg, 1)
+    let v = model.cfg.vocab_size
+    let plen = seq.len()
+    let logits = model.forward_cached(mut g, seq, 1, plen, mut cache)?
+    let all = g.values(logits)?
+    let last: Vec<f64> = [all[(plen - 1) * v + j].to_f64() for j in 0..v]
+    if max_new > 0 {
+        let next = sample(last, strategy, mut r)
+        seq.push(next)
+        for _ in 1..max_new {
+            let cur = [seq[seq.len() - 1]]
+            let step_logits = model.forward_cached(mut g, cur, 1, 1, mut cache)?
+            let vals = g.values(step_logits)?
+            let row: Vec<f64> = [vals[j].to_f64() for j in 0..v]
+            seq.push(sample(row, strategy, mut r))
+        }
+    }
+    g.grad_enabled = saved
+    move seq
+}

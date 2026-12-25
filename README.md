@@ -11,7 +11,7 @@ recorded from the original.
 | [`learn`](blood-learn) | scikit-learn 1.10.0 | 8,948 of 8,948 |
 | [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,906 of 4,906, in single and in double precision |
 | [`sci`](blood-scipy) | SciPy 1.18.1 (special, optimize, integrate, interpolate, fft/signal, stats, spatial, sparse) | 1,122 of 1,122 |
-| [`llm`](blood-llm) | Decoder-only LLM primitives (byte-level BPE, RoPE, GQA, SwiGLU, sampling) | 4 tests |
+| [`llm`](blood-llm) | Decoder-only LLM primitives (BPE, RoPE, GQA, SwiGLU, KV cache, beam search, sampling) | 6 tests |
 
 The ports are unofficial and unfinished; [how much is there](#how-much-is-there) counts what is
 missing. Blood itself is pre-alpha.
