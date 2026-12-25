@@ -1,0 +1,160 @@
+/// `scipy.fft` and `scipy.signal`: Cooley-Tukey FFT/IFFT, convolution, correlation, window
+/// functions and peak finding.
+namespace sci
+
+/// Complex pair `(re, im)`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Complex { pub re: f64, pub im: f64 }
+
+priv fn c_mul(a: Complex, b: Complex) -> Complex { Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
+
+/// Fast Fourier Transform (uses Cooley-Tukey radix-2 for powers of 2, exact DFT otherwise).
+pub fn fft(input: [Complex]) -> Vec<Complex> {
+    let n = input.len()
+    if n <= 1 { return input.to_vec() }
+    if (n & (n - 1)) != 0 { return dft_raw(input, false) }
+    fft_radix2(input, false)
+}
+
+/// Inverse Fast Fourier Transform.
+pub fn ifft(input: [Complex]) -> Vec<Complex> {
+    let n = input.len()
+    if n <= 1 { return input.to_vec() }
+    let raw = if (n & (n - 1)) == 0 { fft_radix2(input, true) } else { dft_raw(input, true) }
+    let inv = 1.0 / n.to_f64()
+    [Complex { re: c.re * inv, im: c.im * inv } for c in raw]
+}
+
+/// Real-input FFT returning all `n` frequency bins.
+pub fn rfft(input: [f64]) -> Vec<Complex> {
+    let cs: Vec<Complex> = [Complex { re: x, im: 0.0 } for x in input]
+    fft(cs)
+}
+
+priv fn dft_raw(input: [Complex], inverse: bool) -> Vec<Complex> {
+    let n = input.len()
+    let sign = if inverse { 1.0 } else { -1.0 }
+    let out: Vec<Complex> = []
+    for k in 0..n {
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for j in 0..n {
+            let angle = sign * 2.0 * std.f64.PI * (k * j).to_f64() / n.to_f64()
+            let w = Complex { re: angle.cos(), im: angle.sin() }
+            let p = c_mul(input[j], w)
+            re += p.re; im += p.im
+        }
+        out.push(Complex { re, im })
+    }
+    move out
+}
+
+priv fn fft_radix2(input: [Complex], inverse: bool) -> Vec<Complex> {
+    let n = input.len()
+    let a = input.to_vec()
+    // Bit-reversal permutation.
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while (j & bit) != 0 { j ^= bit; bit >>= 1 }
+        j ^= bit
+        if i < j { let t = a[i]; a[i] = a[j]; a[j] = t }
+    }
+    let sign = if inverse { 1.0 } else { -1.0 }
+    let len: u64 = 2
+    while len <= n {
+        let angle = sign * 2.0 * std.f64.PI / len.to_f64()
+        let wlen = Complex { re: angle.cos(), im: angle.sin() }
+        let start: u64 = 0
+        while start < n {
+            let w = Complex { re: 1.0, im: 0.0 }
+            for k in 0..len / 2 {
+                let u = a[start + k]
+                let v = c_mul(a[start + k + len / 2], w)
+                a[start + k] = Complex { re: u.re + v.re, im: u.im + v.im }
+                a[start + k + len / 2] = Complex { re: u.re - v.re, im: u.im - v.im }
+                w = c_mul(w, wlen)
+            }
+            start += len
+        }
+        len <<= 1
+    }
+    move a
+}
+
+@derive(Copy, std.Eq)
+pub enum ConvMode { Full, Same, Valid }
+
+/// 1-D discrete convolution (`scipy.signal.convolve`).
+pub fn convolve(a: [f64], b: [f64], mode: ConvMode = .Full) -> Vec<f64> fails { Error } {
+    need(!a.is_empty() && !b.is_empty(), "a")?
+    let full_n = a.len() + b.len() - 1
+    let full: Vec<f64> = [0.0 for _ in 0..full_n]
+    for i in 0..a.len() { for j in 0..b.len() { full[i + j] += a[i] * b[j] } }
+    match mode {
+        .Full => move full,
+        .Same => {
+            let n = std.num.max(a.len(), b.len())
+            let start = (full_n - n) / 2
+            full[start..start + n].to_vec()
+        }
+        .Valid => {
+            let big = std.num.max(a.len(), b.len())
+            let small = std.num.min(a.len(), b.len())
+            let start = small - 1
+            full[start..start + (big - small + 1)].to_vec()
+        }
+    }
+}
+
+/// 1-D cross-correlation (`scipy.signal.correlate`).
+pub fn correlate(a: [f64], b: [f64], mode: ConvMode = .Full) -> Vec<f64> fails { Error } {
+    let rev = b.to_vec()
+    rev.reverse()
+    convolve(a, rev, mode)?
+}
+
+// --- Window functions ---
+
+pub fn hann(m: u64) -> Vec<f64> {
+    if m <= 1 { return [1.0 for _ in 0..m] }
+    [0.5 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / (m - 1).to_f64()).cos() for i in 0..m]
+}
+pub fn hamming(m: u64) -> Vec<f64> {
+    if m <= 1 { return [1.0 for _ in 0..m] }
+    [0.54 - 0.46 * (2.0 * std.f64.PI * i.to_f64() / (m - 1).to_f64()).cos() for i in 0..m]
+}
+pub fn blackman(m: u64) -> Vec<f64> {
+    if m <= 1 { return [1.0 for _ in 0..m] }
+    [0.42 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / (m - 1).to_f64()).cos() + 0.08 * (4.0 * std.f64.PI * i.to_f64() / (m - 1).to_f64()).cos() for i in 0..m]
+}
+pub fn bartlett(m: u64) -> Vec<f64> {
+    if m <= 1 { return [1.0 for _ in 0..m] }
+    let half = 0.5 * (m - 1).to_f64()
+    [1.0 - ((i.to_f64() - half) / half).abs() for i in 0..m]
+}
+pub fn kaiser(m: u64, beta_param: f64) -> Vec<f64> {
+    if m <= 1 { return [1.0 for _ in 0..m] }
+    let denom = i0(beta_param)
+    let half = 0.5 * (m - 1).to_f64()
+    [i0(beta_param * std.f64.max(1.0 - ((i.to_f64() - half) / half).pow(2.0), 0.0).sqrt()) / denom for i in 0..m]
+}
+
+/// Finds local maxima strictly above `height` separated by at least `distance` samples.
+pub fn find_peaks(x: [f64], height: f64 = -1e308, distance: u64 = 1) -> Vec<u64> {
+    if x.len() < 3 { return [] }
+    let cands: Vec<u64> = [i for i in 1..x.len() - 1 if x[i] > x[i - 1] && x[i] >= x[i + 1] && x[i] >= height]
+    if distance <= 1 { return move cands }
+    std.slice.sort_by(mut cands) { a, b => if x[b] < x[a] { .Less } else if x[b] > x[a] { .Greater } else { a.cmp(b) } }
+    let kept: Vec<u64> = []
+    for c in cands {
+        let ok = true
+        for k in kept {
+            let gap = if c >= k { c - k } else { k - c }
+            if gap < distance { ok = false; break }
+        }
+        if ok { kept.push(c) }
+    }
+    kept.sort()
+    move kept
+}

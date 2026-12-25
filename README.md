@@ -10,6 +10,7 @@ recorded from the original.
 | [`df`](blood-frame) | pandas 3.1.2 | 51,474 of 51,474 |
 | [`learn`](blood-learn) | scikit-learn 1.10.0 | 8,948 of 8,948 |
 | [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,906 of 4,906, in single and in double precision |
+| [`sci`](blood-scipy) | SciPy 1.18.1 (optimize, integrate, interpolate, fft/signal, stats, special) | tested against SciPy 1.18.1 |
 
 The ports are unofficial and unfinished; [how much is there](#how-much-is-there) counts what is
 missing. Blood itself is pre-alpha.
@@ -21,6 +22,7 @@ blood pkg add github:alexvresearch/blood-data --branch main --path blood-array -
 blood pkg add github:alexvresearch/blood-data --branch main --path blood-frame --name df
 blood pkg add github:alexvresearch/blood-data --branch main --path blood-learn --name learn
 blood pkg add github:alexvresearch/blood-data --branch main --path blood-torch --name torch
+blood pkg add github:alexvresearch/blood-data --branch main --path blood-scipy --name sci
 ```
 
 `df` and `torch` use `arr`, and `learn` uses `arr` and `df`. `torch` works in 32-bit floats;

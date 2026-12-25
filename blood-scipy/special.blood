@@ -1,0 +1,242 @@
+/// Shared errors and `scipy.special` functions.
+namespace sci
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    BadArgument { name: str },
+    BadLength { expected: u64, actual: u64 },
+    NoBracket,
+    NotConverged,
+    Singular,
+}
+
+priv fn need(ok: bool, name: str) fails { Error } {
+    if !ok { fail Error.BadArgument { name: name.clone() } }
+}
+priv fn same_len(a: u64, b: u64) fails { Error } {
+    if a != b { fail Error.BadLength { expected: a, actual: b } }
+}
+
+// --- Gamma, Beta & Incomplete Gamma/Beta ---
+
+priv const LANCZOS: [f64; 9] = [
+    0.99999999999980993, 676.5203681218851, -1259.1392167224028,
+    771.32342877765313, -176.61502916214059, 12.507343278686905,
+    -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7,
+]
+
+pub fn lgamma(x: f64) -> f64 {
+    if x < 0.5 { return (std.f64.PI / (std.f64.PI * x).sin()).abs().ln() - lgamma(1.0 - x) }
+    let y = x - 1.0
+    let s = LANCZOS[0]
+    for i in 1u64..9 { s += LANCZOS[i] / (y + i.to_f64()) }
+    let t = y + 7.5
+    0.5 * (2.0 * std.f64.PI).ln() + (y + 0.5) * t.ln() - t + s.ln()
+}
+
+pub fn gamma(x: f64) -> f64 {
+    if x <= 0.0 && x == x.floor() { return std.f64.NAN }
+    if x < 0.5 { return std.f64.PI / ((std.f64.PI * x).sin() * gamma(1.0 - x)) }
+    lgamma(x).exp()
+}
+
+pub fn digamma(x: f64) -> f64 {
+    let z = x
+    let r: f64 = 0.0
+    while z <= 0.0 {
+        if z == z.floor() { return std.f64.NAN }
+        r -= std.f64.PI / (std.f64.PI * z).tan()
+        z = 1.0 - z
+        return digamma(z) + r
+    }
+    while z < 8.0 { r -= 1.0 / z; z += 1.0 }
+    let inv = 1.0 / z
+    let inv2 = inv * inv
+    r + z.ln() - 0.5 * inv - inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 / 252.0))
+}
+
+pub fn betaln(a: f64, b: f64) -> f64 { lgamma(a) + lgamma(b) - lgamma(a + b) }
+pub fn beta(a: f64, b: f64) -> f64 { betaln(a, b).exp() }
+
+/// Regularized lower incomplete gamma function `P(a, x)`.
+pub fn gammainc(a: f64, x: f64) -> f64 {
+    if a <= 0.0 || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return 0.0 }
+    let front = (a * x.ln() - x - lgamma(a)).exp()
+    if x < a + 1.0 {
+        let t = 1.0 / a
+        let s = t
+        let k = a
+        for _ in 0u64..1000 { k += 1.0; t *= x / k; s += t; if t < s * 1e-16 { break } }
+        return s * front
+    }
+    let b = x + 1.0 - a
+    let c: f64 = 1e300
+    let d = 1.0 / b
+    let h = d
+    for i in 1u64..1000 {
+        let n = -(i.to_f64()) * (i.to_f64() - a)
+        b += 2.0
+        d = 1.0 / (n * d + b)
+        c = b + n / c
+        h *= d * c
+        if (d * c - 1.0).abs() < 1e-15 { break }
+    }
+    1.0 - front * h
+}
+
+/// Regularized upper incomplete gamma function `Q(a, x) = 1 - P(a, x)`.
+pub fn gammaincc(a: f64, x: f64) -> f64 { 1.0 - gammainc(a, x) }
+
+/// Regularized incomplete beta function `I_x(a, b)`.
+pub fn betainc(a: f64, b: f64, x: f64) -> f64 {
+    if x < 0.0 || x > 1.0 || a <= 0.0 || b <= 0.0 { return std.f64.NAN }
+    if x == 0.0 { return 0.0 }
+    if x == 1.0 { return 1.0 }
+    if x > (a + 1.0) / (a + b + 2.0) { return 1.0 - betainc(b, a, 1.0 - x) }
+    let front = (a * x.ln() + b * (1.0 - x).ln() - betaln(a, b)).exp() / a
+    let c: f64 = 1.0
+    let d = 1.0 / std.f64.max(1.0 - (a + b) * x / (a + 1.0), 1e-30)
+    let h = d
+    for m in 1u64..500 {
+        let mf = m.to_f64()
+        let num = mf * (b - mf) * x / ((a + 2.0 * mf - 1.0) * (a + 2.0 * mf))
+        d = 1.0 / (1.0 + num * d)
+        c = 1.0 + num / c
+        if d.abs() < 1e-30 { d = 1e-30 }
+        if c.abs() < 1e-30 { c = 1e-30 }
+        h *= d * c
+        let num2 = -(a + mf) * (a + b + mf) * x / ((a + 2.0 * mf) * (a + 2.0 * mf + 1.0))
+        d = 1.0 / (1.0 + num2 * d)
+        c = 1.0 + num2 / c
+        if d.abs() < 1e-30 { d = 1e-30 }
+        if c.abs() < 1e-30 { c = 1e-30 }
+        let delta = d * c
+        h *= delta
+        if (delta - 1.0).abs() < 1e-15 { break }
+    }
+    front * h
+}
+
+// --- Error functions ---
+
+pub fn erf(x: f64) -> f64 { x.erf() }
+pub fn erfc(x: f64) -> f64 { 1.0 - x.erf() }
+
+/// Inverse error function via Winitzki approximation + 3 Halley refinements.
+pub fn erfinv(x: f64) -> f64 {
+    if x <= -1.0 { return if x == -1.0 { -std.f64.INFINITY } else { std.f64.NAN } }
+    if x >= 1.0 { return if x == 1.0 { std.f64.INFINITY } else { std.f64.NAN } }
+    if x == 0.0 { return 0.0 }
+    let a: f64 = 0.147
+    let ln = (1.0 - x * x).ln()
+    let t = 2.0 / (std.f64.PI * a) + ln / 2.0
+    let y = (t * t - ln / a).sqrt() - t
+    let est = if x < 0.0 { -y.sqrt() } else { y.sqrt() }
+    for _ in 0u64..4 {
+        let e = est.erf() - x
+        let d = 2.0 / std.f64.PI.sqrt() * (-est * est).exp()
+        est -= e / (d - est * e)
+    }
+    est
+}
+
+// --- Bessel functions ---
+
+/// Modified Bessel function `I_0(x)`.
+pub fn i0(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax < 3.75 {
+        let t = (ax / 3.75) * (ax / 3.75)
+        1.0 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492 + t * (0.2659732 + t * (0.0360768 + t * 0.0045813)))))
+    } else {
+        let t = 3.75 / ax
+        (ax.exp() / ax.sqrt()) * (0.39894228 + t * (0.01328592 + t * (0.00225319 + t * (-0.00157565 + t * (0.00916281 + t * (-0.02057706 + t * (0.02635537 + t * (-0.01647633 + t * 0.00392377))))))))
+    }
+}
+
+/// Modified Bessel function `I_1(x)`.
+pub fn i1(x: f64) -> f64 {
+    let ax = x.abs()
+    let ans = if ax < 3.75 {
+        let t = (ax / 3.75) * (ax / 3.75)
+        ax * (0.5 + t * (0.87890594 + t * (0.51498869 + t * (0.15084934 + t * (0.02658733 + t * (0.00301532 + t * 0.00032411))))))
+    } else {
+        let t = 3.75 / ax
+        (ax.exp() / ax.sqrt()) * (0.39894228 + t * (-0.03988024 + t * (-0.00362018 + t * (0.00163801 + t * (-0.01031555 + t * (0.02282967 + t * (-0.02895312 + t * (0.01787654 - t * 0.00420059))))))))
+    }
+    if x < 0.0 { -ans } else { ans }
+}
+
+/// Ordinary Bessel function `J_0(x)`.
+pub fn j0(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax < 8.0 {
+        let y = x * x
+        let num = 57568490574.0 + y * (-13362590354.0 + y * (651619640.7 + y * (-11214424.18 + y * (77392.33017 + y * (-184.9052456)))))
+        let den = 57568490411.0 + y * (1029532985.0 + y * (9494680.718 + y * (59272.64853 + y * (267.8532712 + y))))
+        num / den
+    } else {
+        let z = 8.0 / ax
+        let y = z * z
+        let xx = ax - 0.785398164
+        let p = 1.0 + y * (-0.1098628627e-2 + y * (0.2734510407e-4 + y * (-0.2073370639e-5 + y * 0.2093887211e-6)))
+        let q = -0.1562499995e-1 + y * (0.1430488765e-3 + y * (-0.6911147651e-5 + y * (0.7621095161e-6 - y * 0.934935152e-7)))
+        (0.636619772 / ax).sqrt() * (xx.cos() * p - z * xx.sin() * q)
+    }
+}
+
+/// Ordinary Bessel function `J_1(x)`.
+pub fn j1(x: f64) -> f64 {
+    let ax = x.abs()
+    let ans = if ax < 8.0 {
+        let y = x * x
+        let num = x * (72362614232.0 + y * (-7895059235.0 + y * (242396853.1 + y * (-2972611.439 + y * (15704.48260 + y * (-30.16036606))))))
+        let den = 144725228442.0 + y * (2300535178.0 + y * (18583304.74 + y * (99447.43394 + y * (376.9991397 + y))))
+        return num / den
+    } else {
+        let z = 8.0 / ax
+        let y = z * z
+        let xx = ax - 2.356194491
+        let p = 1.0 + y * (0.183105e-2 + y * (-0.3516396496e-4 + y * (0.2457520174e-5 + y * (-0.240337019e-6))))
+        let q = 0.04687499995 + y * (-0.2002690873e-3 + y * (0.8449199096e-5 + y * (-0.88228987e-6 + y * 0.105787412e-6)))
+        (0.636619772 / ax).sqrt() * (xx.cos() * p - z * xx.sin() * q)
+    }
+    if x < 0.0 { -ans } else { ans }
+}
+
+// --- Logistic, Softmax, Combinatorics ---
+
+pub fn expit(x: f64) -> f64 { if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) } }
+pub fn logit(p: f64) -> f64 { (p / (1.0 - p)).ln() }
+pub fn sinc(x: f64) -> f64 { if x == 0.0 { 1.0 } else { let px = std.f64.PI * x; px.sin() / px } }
+
+pub fn logsumexp(x: [f64]) -> f64 fails { Error } {
+    need(!x.is_empty(), "x")?
+    let m = x[0]
+    for v in x { m = std.f64.max(m, v) }
+    if !m.is_finite() { return m }
+    let s: f64 = 0.0
+    for v in x { s += (v - m).exp() }
+    m + s.ln()
+}
+
+pub fn softmax(x: [f64]) -> Vec<f64> fails { Error } {
+    let lse = logsumexp(x)?
+    [(v - lse).exp() for v in x]
+}
+
+pub fn log_softmax(x: [f64]) -> Vec<f64> fails { Error } {
+    let lse = logsumexp(x)?
+    [v - lse for v in x]
+}
+
+pub fn factorial(n: u64) -> f64 { gamma((n + 1).to_f64()) }
+pub fn comb(n: u64, k: u64) -> f64 {
+    if k > n { return 0.0 }
+    (lgamma((n + 1).to_f64()) - lgamma((k + 1).to_f64()) - lgamma((n - k + 1).to_f64())).exp().round()
+}
+pub fn perm(n: u64, k: u64) -> f64 {
+    if k > n { return 0.0 }
+    (lgamma((n + 1).to_f64()) - lgamma((n - k + 1).to_f64())).exp().round()
+}

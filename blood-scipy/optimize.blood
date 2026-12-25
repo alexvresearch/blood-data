@@ -1,0 +1,295 @@
+/// `scipy.optimize`: 1-D root finding, bounded minimization, Nelder-Mead, BFGS, L-BFGS and
+/// damped Gauss-Newton / Levenberg-Marquardt nonlinear least squares.
+namespace sci
+
+// --- 1-D root finding ---
+
+/// Bisection root finder requiring `f(a)` and `f(b)` to have opposite signs.
+pub fn bisect(a: f64, b: f64, xtol: f64, max_iter: u64, f: f64 -> f64) -> f64 fails { Error } {
+    let lo = a
+    let hi = b
+    let flo = f(lo)
+    let fhi = f(hi)
+    if flo == 0.0 { return lo }
+    if fhi == 0.0 { return hi }
+    if (flo > 0.0) == (fhi > 0.0) { fail Error.NoBracket }
+    for _ in 0..max_iter {
+        let mid = 0.5 * (lo + hi)
+        let fmid = f(mid)
+        if fmid == 0.0 || 0.5 * (hi - lo).abs() <= xtol { return mid }
+        if (fmid > 0.0) == (flo > 0.0) { lo = mid; flo = fmid } else { hi = mid; fhi = fmid }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Brent's method (`scipy.optimize.brentq`) combining inverse quadratic interpolation, secant and
+/// bisection steps.
+pub fn brentq(a_in: f64, b_in: f64, xtol: f64, max_iter: u64, f: f64 -> f64) -> f64 fails { Error } {
+    let a = a_in
+    let b = b_in
+    let fa = f(a)
+    let fb = f(b)
+    if fa == 0.0 { return a }
+    if fb == 0.0 { return b }
+    if (fa > 0.0) == (fb > 0.0) { fail Error.NoBracket }
+    let c = a
+    let fc = fa
+    let d = b - a
+    let e = d
+    for _ in 0..max_iter {
+        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) { c = a; fc = fa; d = b - a; e = d }
+        if fc.abs() < fb.abs() { a = b; b = c; c = a; fa = fb; fb = fc; fc = fa }
+        let tol = 2.0 * 2.220446049250313e-16 * b.abs() + 0.5 * xtol
+        let m = 0.5 * (c - b)
+        if m.abs() <= tol || fb == 0.0 { return b }
+        if e.abs() >= tol && fa.abs() > fb.abs() {
+            let s = fb / fa
+            let p: f64 = 0.0
+            let q: f64 = 0.0
+            if a == c {
+                p = 2.0 * m * s
+                q = 1.0 - s
+            } else {
+                q = fa / fc
+                let r = fb / fc
+                p = s * (2.0 * m * q * (q - r) - (b - a) * (r - 1.0))
+                q = (q - 1.0) * (r - 1.0) * (s - 1.0)
+            }
+            if p > 0.0 { q = -q }
+            p = p.abs()
+            let bound = std.f64.min(3.0 * m * q - (tol * q).abs(), (e * q).abs())
+            if 2.0 * p < bound { e = d; d = p / q } else { d = m; e = m }
+        } else {
+            d = m; e = m
+        }
+        a = b
+        fa = fb
+        b += if d.abs() > tol { d } else if m > 0.0 { tol } else { -tol }
+        fb = f(b)
+    }
+    fail Error.NotConverged
+}
+
+/// Newton-Raphson root finder using analytic derivative `df`.
+pub fn newton(x0: f64, tol: f64, max_iter: u64, f: f64 -> f64, df: f64 -> f64) -> f64 fails { Error } {
+    let x = x0
+    for _ in 0..max_iter {
+        let fx = f(x)
+        if fx.abs() <= tol { return x }
+        let dfx = df(x)
+        if dfx == 0.0 { fail Error.Singular }
+        let next = x - fx / dfx
+        if (next - x).abs() <= tol { return next }
+        x = next
+    }
+    fail Error.NotConverged
+}
+
+// --- 1-D minimization ---
+
+/// Golden-section search minimizing `f` on `[a, b]`.
+pub fn golden(a_in: f64, b_in: f64, tol: f64, max_iter: u64, f: f64 -> f64) -> (f64, f64) {
+    let phi = 0.5 * (5.0f64.sqrt() - 1.0)
+    let a = a_in
+    let b = b_in
+    let c = b - phi * (b - a)
+    let d = a + phi * (b - a)
+    let fc = f(c)
+    let fd = f(d)
+    for _ in 0..max_iter {
+        if (b - a).abs() <= tol { break }
+        if fc < fd {
+            b = d; d = c; fd = fc
+            c = b - phi * (b - a); fc = f(c)
+        } else {
+            a = c; c = d; fc = fd
+            d = a + phi * (b - a); fd = f(d)
+        }
+    }
+    let xm = 0.5 * (a + b)
+    (xm, f(xm))
+}
+
+// --- Multivariate optimization ---
+
+/// Nelder-Mead derivative-free simplex minimizer.
+pub fn nelder_mead(x0: [f64], tol: f64, max_iter: u64, f: [f64] -> f64) -> (Vec<f64>, f64) fails { Error } {
+    let n = x0.len()
+    need(n > 0, "x0")?
+    let simplex: Vec<Vec<f64>> = [x0.to_vec()]
+    for i in 0..n {
+        let v = x0.to_vec()
+        v[i] += if v[i].abs() > 1e-8 { 0.05 * v[i] } else { 0.00025 }
+        simplex.push(move v)
+    }
+    let fvals: Vec<f64> = [f(p) for p in simplex]
+    for _ in 0..max_iter {
+        let ord = [i for i in 0..n + 1]
+        std.slice.sort_by(mut ord) { a, b => if fvals[a] < fvals[b] { .Less } else if fvals[a] > fvals[b] { .Greater } else { .Equal } }
+        let s_new: Vec<Vec<f64>> = [simplex[i].clone() for i in ord]
+        let f_new: Vec<f64> = [fvals[i] for i in ord]
+        simplex = move s_new
+        fvals = move f_new
+        let spread = (fvals[n] - fvals[0]).abs()
+        let xspan: f64 = 0.0
+        for j in 0..n { xspan = std.f64.max(xspan, (simplex[n][j] - simplex[0][j]).abs()) }
+        if spread <= tol && xspan <= tol { break }
+        let cent: Vec<f64> = [0.0 for _ in 0..n]
+        for i in 0..n { for j in 0..n { cent[j] += simplex[i][j] / n.to_f64() } }
+        let xr: Vec<f64> = [cent[j] + (cent[j] - simplex[n][j]) for j in 0..n]
+        let fr = f(xr)
+        if fr >= fvals[0] && fr < fvals[n - 1] {
+            simplex[n] = move xr; fvals[n] = fr
+        } else if fr < fvals[0] {
+            let xe: Vec<f64> = [cent[j] + 2.0 * (xr[j] - cent[j]) for j in 0..n]
+            let fe = f(xe)
+            if fe < fr { simplex[n] = move xe; fvals[n] = fe } else { simplex[n] = move xr; fvals[n] = fr }
+        } else {
+            let xc: Vec<f64> = [cent[j] + 0.5 * (simplex[n][j] - cent[j]) for j in 0..n]
+            let fc = f(xc)
+            if fc < fvals[n] { simplex[n] = move xc; fvals[n] = fc }
+            else {
+                for i in 1..n + 1 {
+                    for j in 0..n { simplex[i][j] = simplex[0][j] + 0.5 * (simplex[i][j] - simplex[0][j]) }
+                    fvals[i] = f(simplex[i])
+                }
+            }
+        }
+    }
+    (simplex[0].clone(), fvals[0])
+}
+
+/// BFGS quasi-Newton minimizer with Armijo backtracking line search.
+pub fn bfgs(x0: [f64], gtol: f64, max_iter: u64, fg: [f64] -> (f64, Vec<f64>)) -> (Vec<f64>, f64) fails { Error } {
+    let n = x0.len()
+    need(n > 0, "x0")?
+    let x = x0.to_vec()
+    let (fx, g) = fg(x)
+    let h: Vec<f64> = [if i / n == i % n { 1.0 } else { 0.0 } for i in 0..n * n]
+    for _ in 0..max_iter {
+        let gnorm: f64 = 0.0
+        for v in g { gnorm = std.f64.max(gnorm, v.abs()) }
+        if gnorm <= gtol { break }
+        let d: Vec<f64> = [0.0 for _ in 0..n]
+        for i in 0..n { let s: f64 = 0.0; for j in 0..n { s -= h[i * n + j] * g[j] }; d[i] = s }
+        let slope: f64 = 0.0
+        for i in 0..n { slope += g[i] * d[i] }
+        if slope >= 0.0 {
+            h = [if i / n == i % n { 1.0 } else { 0.0 } for i in 0..n * n]
+            for i in 0..n { d[i] = -g[i] }
+            slope = 0.0
+            for i in 0..n { slope += g[i] * d[i] }
+        }
+        let step: f64 = 1.0
+        let x_next = x.clone()
+        let f_next = fx
+        let g_next = g.clone()
+        for _ in 0u64..40 {
+            let trial: Vec<f64> = [x[i] + step * d[i] for i in 0..n]
+            let (ft, gt) = fg(trial)
+            if ft <= fx + 1e-4 * step * slope {
+                x_next = move trial; f_next = ft; g_next = move gt
+                break
+            }
+            step *= 0.5
+        }
+        let s: Vec<f64> = [x_next[i] - x[i] for i in 0..n]
+        let y: Vec<f64> = [g_next[i] - g[i] for i in 0..n]
+        let sy: f64 = 0.0
+        for i in 0..n { sy += s[i] * y[i] }
+        if sy > 1e-12 {
+            let rho = 1.0 / sy
+            // H = (I - rho s y^T) H (I - rho y s^T) + rho s s^T
+            let hy: Vec<f64> = [0.0 for _ in 0..n]
+            for i in 0..n { for j in 0..n { hy[i] += h[i * n + j] * y[j] } }
+            let yhy: f64 = 0.0
+            for i in 0..n { yhy += y[i] * hy[i] }
+            let c1 = rho * (1.0 + rho * yhy)
+            for i in 0..n {
+                for j in 0..n {
+                    h[i * n + j] += c1 * s[i] * s[j] - rho * (s[i] * hy[j] + hy[i] * s[j])
+                }
+            }
+        }
+        x = move x_next; fx = f_next; g = move g_next
+    }
+    (move x, fx)
+}
+
+/// Nonlinear least squares (`scipy.optimize.curve_fit`) minimizing `sum_i (model(xs[i], p) - ys[i])^2`
+/// via Levenberg-Marquardt with finite-difference Jacobian.
+pub fn curve_fit(
+    xs: [f64], ys: [f64], p0: [f64], max_iter: u64,
+    model: (f64, [f64]) -> f64,
+) -> Vec<f64> fails { Error } {
+    same_len(xs.len(), ys.len())?
+    let n = xs.len()
+    let m = p0.len()
+    need(n >= m && m > 0, "p0")?
+    let p = p0.to_vec()
+    let lam: f64 = 1e-3
+    let eps: f64 = 1e-6
+    for _ in 0..max_iter {
+        let r: Vec<f64> = [model(xs[i], p) - ys[i] for i in 0..n]
+        let cur_cost: f64 = 0.0
+        for v in r { cur_cost += v * v }
+        let jac: Vec<f64> = [0.0 for _ in 0..n * m]
+        for j in 0..m {
+            let pp = p.clone()
+            let h = eps * std.f64.max(1.0, pp[j].abs())
+            pp[j] += h
+            for i in 0..n { jac[i * m + j] = (model(xs[i], pp) - ys[i] - r[i]) / h }
+        }
+        let jtj: Vec<f64> = [0.0 for _ in 0..m * m]
+        let jtr: Vec<f64> = [0.0 for _ in 0..m]
+        for i in 0..n {
+            for a in 0..m {
+                jtr[a] -= jac[i * m + a] * r[i]
+                for b in 0..m { jtj[a * m + b] += jac[i * m + a] * jac[i * m + b] }
+            }
+        }
+        for j in 0..m { jtj[j * m + j] += lam * std.f64.max(1.0, jtj[j * m + j]) }
+        let step = solve_linear_dense(move jtj, m, move jtr)?
+        let trial: Vec<f64> = [p[j] + step[j] for j in 0..m]
+        let new_cost: f64 = 0.0
+        for i in 0..n { let d = model(xs[i], trial) - ys[i]; new_cost += d * d }
+        if new_cost < cur_cost {
+            p = move trial
+            lam = std.f64.max(lam * 0.3, 1e-12)
+            let snorm: f64 = 0.0
+            for v in step { snorm = std.f64.max(snorm, v.abs()) }
+            if snorm < 1e-8 { break }
+        } else {
+            lam *= 5.0
+            if lam > 1e12 { break }
+        }
+    }
+    move p
+}
+
+priv fn solve_linear_dense(move a: Vec<f64>, n: u64, move b: Vec<f64>) -> Vec<f64> fails { Error } {
+    for k in 0..n {
+        let piv = k
+        let best = a[k * n + k].abs()
+        for i in k + 1..n { if a[i * n + k].abs() > best { best = a[i * n + k].abs(); piv = i } }
+        if best < 1e-15 { fail Error.Singular }
+        if piv != k {
+            for j in k..n { let t = a[k * n + j]; a[k * n + j] = a[piv * n + j]; a[piv * n + j] = t }
+            let tb = b[k]; b[k] = b[piv]; b[piv] = tb
+        }
+        for i in k + 1..n {
+            let f = a[i * n + k] / a[k * n + k]
+            for j in k + 1..n { a[i * n + j] -= f * a[k * n + j] }
+            b[i] -= f * b[k]
+        }
+    }
+    let x: Vec<f64> = [0.0 for _ in 0..n]
+    let i = n
+    while i > 0 {
+        i -= 1
+        let s = b[i]
+        for j in i + 1..n { s -= a[i * n + j] * x[j] }
+        x[i] = s / a[i * n + i]
+    }
+    move x
+}

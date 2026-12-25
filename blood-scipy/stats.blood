@@ -1,0 +1,148 @@
+/// `scipy.stats`: probability distributions, hypothesis tests and descriptive statistics.
+namespace sci
+
+// --- Normal distribution ---
+
+pub fn norm_pdf(x: f64, loc: f64 = 0.0, scale: f64 = 1.0) -> f64 {
+    let z = (x - loc) / scale
+    (-0.5 * z * z).exp() / (scale * (2.0 * std.f64.PI).sqrt())
+}
+pub fn norm_cdf(x: f64, loc: f64 = 0.0, scale: f64 = 1.0) -> f64 {
+    0.5 * (1.0 + ((x - loc) / (scale * 2.0f64.sqrt())).erf())
+}
+pub fn norm_ppf(p: f64, loc: f64 = 0.0, scale: f64 = 1.0) -> f64 {
+    loc + scale * 2.0f64.sqrt() * erfinv(2.0 * p - 1.0)
+}
+
+// --- Other continuous & discrete distributions ---
+
+pub fn chi2_cdf(x: f64, df: f64) -> f64 { if x <= 0.0 { 0.0 } else { gammainc(0.5 * df, 0.5 * x) } }
+pub fn gamma_cdf(x: f64, a: f64, scale: f64 = 1.0) -> f64 { if x <= 0.0 { 0.0 } else { gammainc(a, x / scale) } }
+pub fn beta_cdf(x: f64, a: f64, b: f64) -> f64 { betainc(a, b, x) }
+pub fn t_cdf(t: f64, df: f64) -> f64 {
+    let x = df / (df + t * t)
+    let ib = betainc(0.5 * df, 0.5, x)
+    if t >= 0.0 { 1.0 - 0.5 * ib } else { 0.5 * ib }
+}
+pub fn poisson_pmf(k: u64, mu: f64) -> f64 {
+    (k.to_f64() * mu.ln() - mu - lgamma((k + 1).to_f64())).exp()
+}
+pub fn binom_pmf(k: u64, n: u64, p: f64) -> f64 {
+    if k > n { return 0.0 }
+    comb(n, k) * p.pow(k.to_f64()) * (1.0 - p).pow((n - k).to_f64())
+}
+pub fn binom_cdf(k: u64, n: u64, p: f64) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..std.num.min(k, n) + 1 { s += binom_pmf(i, n, p) }
+    s
+}
+
+// --- Descriptive statistics ---
+
+priv fn mean_f(x: [f64]) -> f64 { let s: f64 = 0.0; for v in x { s += v }; s / x.len().to_f64() }
+priv fn var_f(x: [f64], ddof: u64) -> f64 {
+    let m = mean_f(x)
+    let s: f64 = 0.0
+    for v in x { let d = v - m; s += d * d }
+    s / (x.len() - ddof).to_f64()
+}
+
+pub fn gmean(x: [f64]) -> f64 fails { Error } {
+    need(!x.is_empty(), "x")?
+    let s: f64 = 0.0
+    for v in x { need(v > 0.0, "x")?; s += v.ln() }
+    (s / x.len().to_f64()).exp()
+}
+pub fn hmean(x: [f64]) -> f64 fails { Error } {
+    need(!x.is_empty(), "x")?
+    let s: f64 = 0.0
+    for v in x { need(v > 0.0, "x")?; s += 1.0 / v }
+    x.len().to_f64() / s
+}
+pub fn zscore(x: [f64]) -> Vec<f64> fails { Error } {
+    need(x.len() >= 1, "x")?
+    let m = mean_f(x)
+    let sd = var_f(x, 0).sqrt()
+    [(v - m) / sd for v in x]
+}
+pub fn entropy(p: [f64]) -> f64 fails { Error } {
+    need(!p.is_empty(), "p")?
+    let total: f64 = 0.0
+    for v in p { need(v >= 0.0, "p")?; total += v }
+    need(total > 0.0, "p")?
+    let h: f64 = 0.0
+    for v in p { if v > 0.0 { let q = v / total; h -= q * q.ln() } }
+    h
+}
+
+// --- Hypothesis tests ---
+
+/// One-sample Student's t-test returning `(t_stat, two_sided_p_value)`.
+pub fn ttest_1samp(x: [f64], popmean: f64) -> (f64, f64) fails { Error } {
+    need(x.len() >= 2, "x")?
+    let n = x.len().to_f64()
+    let m = mean_f(x)
+    let se = (var_f(x, 1) / n).sqrt()
+    let t = (m - popmean) / se
+    let p = 2.0 * (1.0 - t_cdf(t.abs(), n - 1.0))
+    (t, p)
+}
+
+/// Two-sample Welch's t-test (equal_var = false) or Student's t-test returning `(t_stat, p_value)`.
+pub fn ttest_ind(a: [f64], b: [f64], equal_var: bool = false) -> (f64, f64) fails { Error } {
+    need(a.len() >= 2 && b.len() >= 2, "a")?
+    let na = a.len().to_f64()
+    let nb = b.len().to_f64()
+    let va = var_f(a, 1)
+    let vb = var_f(b, 1)
+    let diff = mean_f(a) - mean_f(b)
+    if equal_var {
+        let df = na + nb - 2.0
+        let sp2 = ((na - 1.0) * va + (nb - 1.0) * vb) / df
+        let t = diff / (sp2 * (1.0 / na + 1.0 / nb)).sqrt()
+        return (t, 2.0 * (1.0 - t_cdf(t.abs(), df)))
+    }
+    let sa = va / na
+    let sb = vb / nb
+    let t = diff / (sa + sb).sqrt()
+    let df = (sa + sb) * (sa + sb) / (sa * sa / (na - 1.0) + sb * sb / (nb - 1.0))
+    (t, 2.0 * (1.0 - t_cdf(t.abs(), df)))
+}
+
+/// Pearson correlation coefficient and two-sided p-value.
+pub fn pearsonr(x: [f64], y: [f64]) -> (f64, f64) fails { Error } {
+    let n = x.len()
+    same_len(n, y.len())?
+    need(n >= 3, "x")?
+    let mx = mean_f(x)
+    let my = mean_f(y)
+    let num: f64 = 0.0
+    let dx2: f64 = 0.0
+    let dy2: f64 = 0.0
+    for i in 0..n {
+        let dx = x[i] - mx
+        let dy = y[i] - my
+        num += dx * dy
+        dx2 += dx * dx
+        dy2 += dy * dy
+    }
+    let r = num / (dx2 * dy2).sqrt()
+    if r.abs() >= 1.0 { return (r, 0.0) }
+    let df = (n - 2).to_f64()
+    let t = r * (df / (1.0 - r * r)).sqrt()
+    (r, 2.0 * (1.0 - t_cdf(t.abs(), df)))
+}
+
+/// Chi-squared goodness-of-fit test returning `(chi2_stat, p_value)`.
+pub fn chisquare(observed: [f64], expected: [f64]) -> (f64, f64) fails { Error } {
+    let n = observed.len()
+    same_len(n, expected.len())?
+    need(n >= 2, "observed")?
+    let stat: f64 = 0.0
+    for i in 0..n {
+        need(expected[i] > 0.0, "expected")?
+        let d = observed[i] - expected[i]
+        stat += d * d / expected[i]
+    }
+    (stat, 1.0 - chi2_cdf(stat, (n - 1).to_f64()))
+}

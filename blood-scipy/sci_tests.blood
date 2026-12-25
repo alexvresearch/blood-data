@@ -1,0 +1,94 @@
+namespace sci
+
+fn close(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+test "special functions match scipy 1.18.1" {
+    assert close(gamma(4.5), 11.63172839656745, 1e-10)
+    assert close(digamma(2.5), 0.7031566406452432, 1e-9)
+    assert close(betainc(2.0, 3.0, 0.4), 0.5248, 1e-12)
+    assert close(gammainc(2.5, 3.0), 0.6937810815867218, 1e-12)
+    assert close(gammaincc(2.5, 3.0), 1.0 - 0.6937810815867218, 1e-12)
+    assert close(erfinv(0.7), 0.7328690779592169, 1e-10)
+    assert close(i0(2.0), 2.279585302336067, 1e-6)
+    assert close(i1(2.0), 1.5906368546373295, 1e-6)
+    assert close(j0(2.0), 0.22389077914123562, 1e-6)
+    assert close(j1(2.0), 0.5767248077568734, 1e-6)
+    assert close(expit(0.0), 0.5, 1e-12) && close(logit(0.5), 0.0, 1e-12)
+    assert close(sinc(0.0), 1.0, 1e-12) && close(sinc(1.0), 0.0, 1e-12)
+    assert close(comb(10, 3), 120.0, 1e-9) && close(perm(5, 3), 60.0, 1e-9)
+    assert close(factorial(5), 120.0, 1e-9)
+    assert close(logsumexp([0.0, 0.0])?, 2.0f64.ln(), 1e-12)
+    let sm = softmax([1.0, 2.0, 3.0])?
+    assert close(sm[0] + sm[1] + sm[2], 1.0, 1e-12)
+}
+
+test "optimize: roots, bounded min, nelder-mead, bfgs and curve_fit" {
+    assert close(bisect(1.0, 2.0, 1e-10, 100) { x => x * x - 2.0 }?, 2.0f64.sqrt(), 1e-9)
+    assert close(brentq(1.0, 2.0, 1e-12, 100) { x => x * x - 2.0 }?, 2.0f64.sqrt(), 1e-11)
+    assert close(newton(1.5, 1e-12, 50, { x => x * x - 2.0 }, { x => 2.0 * x })?, 2.0f64.sqrt(), 1e-11)
+    let (xm, ym) = golden(-2.0, 5.0, 1e-8, 100) { x => (x - 1.5) * (x - 1.5) + 3.0 }
+    assert close(xm, 1.5, 1e-7) && close(ym, 3.0, 1e-12)
+    let (nm_x, nm_f) = nelder_mead([0.0, 0.0], 1e-8, 500) { v => (v[0] - 2.0) * (v[0] - 2.0) + (v[1] + 1.0) * (v[1] + 1.0) }?
+    assert close(nm_x[0], 2.0, 1e-4) && close(nm_x[1], -1.0, 1e-4) && nm_f < 1e-7
+    let (bf_x, bf_f) = bfgs([-1.2, 1.0], 1e-8, 200) { v =>
+        let a = 1.0 - v[0]
+        let b = v[1] - v[0] * v[0]
+        (a * a + 100.0 * b * b, [-2.0 * a - 400.0 * v[0] * b, 200.0 * b])
+    }?
+    assert close(bf_x[0], 1.0, 1e-5) && close(bf_x[1], 1.0, 1e-5) && bf_f < 1e-9
+    // Fit y = a * exp(b * x)
+    let xs: [f64] = [0.0, 1.0, 2.0, 3.0, 4.0]
+    let ys: Vec<f64> = [2.0 * (0.5 * x).exp() for x in xs]
+    let fit = curve_fit(xs, ys, [1.5, 0.2], 100) { x, p => p[0] * (p[1] * x).exp() }?
+    assert close(fit[0], 2.0, 1e-4) && close(fit[1], 0.5, 1e-4)
+}
+
+test "integrate: trapezoid, simpson, quad, fixed_quad, romberg and rk4" {
+    let xs: Vec<f64> = [i.to_f64() * 0.1 for i in 0u64..11]
+    let ys: Vec<f64> = [x * x for x in xs]
+    assert close(trapezoid(ys, xs)?, 1.0 / 3.0, 0.01)
+    assert close(simpson(ys, 0.1)?, 1.0 / 3.0, 1e-10)
+    let (q, err) = quad(0.0, std.f64.PI, 1e-10, 20) { x => x.sin() }
+    assert close(q, 2.0, 1e-9) && err < 1e-9
+    assert close(fixed_quad(0.0, 1.0) { x => x * x * x * x }, 0.2, 1e-12)
+    assert close(romberg(0.0, 1.0, 1e-10, 10) { x => x.exp() }, 1.0f64.exp() - 1.0, 1e-9)
+    let (ts, sol) = solve_ivp_rk4(0.0, 1.0, [1.0], 100) { _, y => [y[0]] }?
+    assert close(ts[100], 1.0, 1e-12) && close(sol[100][0], 1.0f64.exp(), 1e-7)
+}
+
+test "interpolate, fft, signal and stats match scipy 1.18.1" {
+    let xs: [f64] = [0.0, 1.0, 2.0, 3.0]
+    let ys: [f64] = [0.0, 1.0, 4.0, 9.0]
+    assert close(interp1d_linear(xs, ys, 1.5)?, 2.5, 1e-12)
+    assert close(interp1d_nearest(xs, ys, 1.4)?, 1.0, 1e-12)
+    let cs = CubicSpline.fit(xs, ys)?
+    assert close(cs.eval(1.5), 2.2, 1e-12)
+    assert close(barycentric_interpolate(xs, ys, 1.5)?, 2.25, 1e-12)
+    // FFT round-trip (power of 2 and non-power of 2)
+    for sig in [([1.0f64, 2.0, 3.0, 4.0]).to_vec(), ([1.0f64, 0.0, -1.0, 2.0, 3.0]).to_vec()] {
+        let back = ifft(rfft(sig))
+        for i in 0..sig.len() { assert close(back[i].re, sig[i], 1e-10) && close(back[i].im, 0.0, 1e-10) }
+    }
+    assert convolve([1.0, 2.0, 3.0], [0.0, 1.0, 0.5], .Full)? == [0.0, 1.0, 2.5, 4.0, 1.5]
+    assert convolve([1.0, 2.0, 3.0], [0.0, 1.0, 0.5], .Valid)? == [2.5]
+    assert correlate([1.0, 2.0, 3.0], [0.0, 1.0, 0.5], .Same)? == [2.0, 3.5, 3.0]
+    assert hann(5).len() == 5 && hamming(5).len() == 5 && blackman(5).len() == 5 && bartlett(5).len() == 5 && kaiser(5, 3.0).len() == 5
+    assert find_peaks([0.0, 2.0, 0.0, 5.0, 0.0, 3.0, 0.0], 1.5, 2) == [1, 3, 5]
+    // Stats vs scipy 1.18.1
+    assert close(norm_cdf(1.5), 0.9331927987311419, 1e-12)
+    assert close(norm_ppf(0.95), 1.644853626951472, 1e-9)
+    assert close(t_cdf(2.0, 5.0), 0.9490302605850709, 1e-10)
+    assert close(chi2_cdf(3.84, 1.0), 0.949956478751295, 1e-10)
+    let (t1, p1) = ttest_1samp([1.0, 2.0, 3.0, 4.0, 5.0], 2.0)?
+    assert close(t1, 1.414213562373095, 1e-10) && close(p1, 0.2301996410804989, 1e-10)
+    let (t2, p2) = ttest_ind([1.0, 2.0, 3.0, 4.0], [3.0, 4.0, 5.0, 7.0], false)?
+    assert close(t2, -2.101947149236112, 1e-10) && close(p2, 0.08370696470402562, 1e-10)
+    let (pr, pp) = pearsonr([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 3.0, 5.0, 4.0, 6.0])?
+    assert close(pr, 0.9, 1e-12) && close(pp, 0.03738607346849867, 1e-10)
+    let (cs_stat, cs_p) = chisquare([16.0, 18.0, 16.0, 14.0], [16.0, 16.0, 16.0, 16.0])?
+    assert close(cs_stat, 0.5, 1e-12) && close(cs_p, 0.9188914116546758, 1e-10)
+    assert close(gmean([1.0, 4.0, 16.0])?, 4.0, 1e-12)
+    assert close(hmean([1.0, 2.0, 4.0])?, 12.0 / 7.0, 1e-12)
+    assert close(entropy([0.5, 0.5])?, 2.0f64.ln(), 1e-12)
+    assert close(zscore([1.0, 2.0, 3.0])?[1], 0.0, 1e-12)
+}

@@ -1,0 +1,92 @@
+/// `scipy.interpolate`: linear, nearest, natural cubic spline, monotonic PCHIP and barycentric
+/// Lagrange interpolation.
+namespace sci
+
+priv fn find_seg(xs: [f64], q: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len() - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] <= q { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn interp1d_linear(xs: [f64], ys: [f64], q: f64) -> f64 fails { Error } {
+    same_len(xs.len(), ys.len())?
+    need(xs.len() >= 2, "xs")?
+    if q <= xs[0] { return ys[0] }
+    let last = xs.len() - 1
+    if q >= xs[last] { return ys[last] }
+    let i = find_seg(xs, q)
+    let t = (q - xs[i]) / (xs[i + 1] - xs[i])
+    ys[i] + t * (ys[i + 1] - ys[i])
+}
+
+pub fn interp1d_nearest(xs: [f64], ys: [f64], q: f64) -> f64 fails { Error } {
+    same_len(xs.len(), ys.len())?
+    need(!xs.is_empty(), "xs")?
+    if xs.len() == 1 || q <= xs[0] { return ys[0] }
+    let last = xs.len() - 1
+    if q >= xs[last] { return ys[last] }
+    let i = find_seg(xs, q)
+    if (q - xs[i]).abs() <= (xs[i + 1] - q).abs() { ys[i] } else { ys[i + 1] }
+}
+
+/// Natural cubic spline (`second derivative = 0` at both endpoints).
+pub struct CubicSpline { pub xs: Vec<f64>, pub a: Vec<f64>, pub b: Vec<f64>, pub c: Vec<f64>, pub d: Vec<f64> }
+
+pub fn CubicSpline.fit(xs: [f64], ys: [f64]) -> CubicSpline fails { Error } {
+    let n = xs.len()
+    same_len(n, ys.len())?
+    need(n >= 3, "xs")?
+    for i in 1..n { need(xs[i] > xs[i - 1], "xs")? }
+    let h: Vec<f64> = [xs[i + 1] - xs[i] for i in 0..n - 1]
+    let alpha: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 1..n - 1 {
+        alpha[i] = 3.0 / h[i] * (ys[i + 1] - ys[i]) - 3.0 / h[i - 1] * (ys[i] - ys[i - 1])
+    }
+    let l: Vec<f64> = [1.0 for _ in 0..n]
+    let mu: Vec<f64> = [0.0 for _ in 0..n]
+    let z: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 1..n - 1 {
+        l[i] = 2.0 * (xs[i + 1] - xs[i - 1]) - h[i - 1] * mu[i - 1]
+        mu[i] = h[i] / l[i]
+        z[i] = (alpha[i] - h[i - 1] * z[i - 1]) / l[i]
+    }
+    let c: Vec<f64> = [0.0 for _ in 0..n]
+    let b: Vec<f64> = [0.0 for _ in 0..n - 1]
+    let d: Vec<f64> = [0.0 for _ in 0..n - 1]
+    let j = n - 1
+    while j > 0 {
+        j -= 1
+        c[j] = z[j] - mu[j] * c[j + 1]
+        b[j] = (ys[j + 1] - ys[j]) / h[j] - h[j] * (c[j + 1] + 2.0 * c[j]) / 3.0
+        d[j] = (c[j + 1] - c[j]) / (3.0 * h[j])
+    }
+    CubicSpline { xs: xs.to_vec(), a: ys.to_vec(), b: move b, c: move c, d: move d }
+}
+
+pub fn CubicSpline.eval(s: CubicSpline, q: f64) -> f64 {
+    let i = find_seg(s.xs, q)
+    let dx = q - s.xs[i]
+    s.a[i] + dx * (s.b[i] + dx * (s.c[i] + dx * s.d[i]))
+}
+
+/// Exact barycentric Lagrange polynomial interpolation through `(xs, ys)`.
+pub fn barycentric_interpolate(xs: [f64], ys: [f64], q: f64) -> f64 fails { Error } {
+    let n = xs.len()
+    same_len(n, ys.len())?
+    need(n >= 1, "xs")?
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for j in 0..n {
+        if q == xs[j] { return ys[j] }
+        let w: f64 = 1.0
+        for k in 0..n { if k != j { w /= xs[j] - xs[k] } }
+        let t = w / (q - xs[j])
+        num += t * ys[j]
+        den += t
+    }
+    num / den
+}

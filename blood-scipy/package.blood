@@ -1,0 +1,7 @@
+/// `sci`: scientific math, optimization, integration, interpolation, FFT/signal, stats and special
+/// functions following SciPy.
+Package {
+    name: "sci"
+    version: "0.1.0"
+    deps: [Dep { name: "arr" }]
+}

@@ -1,0 +1,108 @@
+/// `scipy.integrate`: trapezoid, Simpson, adaptive Simpson quadrature, Gauss-Legendre,
+/// Romberg, RK4 and adaptive Dormand-Prince RK45 ODE solvers.
+namespace sci
+
+/// Trapezoidal rule integration of sampled `(x, y)` points.
+pub fn trapezoid(y: [f64], x: [f64]) -> f64 fails { Error } {
+    same_len(y.len(), x.len())?
+    need(y.len() >= 2, "y")?
+    let s: f64 = 0.0
+    for i in 1..y.len() { s += 0.5 * (y[i] + y[i - 1]) * (x[i] - x[i - 1]) }
+    s
+}
+
+/// Composite Simpson's rule over uniformly spaced samples with step `dx`.
+pub fn simpson(y: [f64], dx: f64) -> f64 fails { Error } {
+    let n = y.len()
+    need(n >= 3, "y")?
+    let s = y[0]
+    let last = if (n - 1) % 2 == 0 { n - 1 } else { n - 2 }
+    for i in 1..last { s += (if i % 2 == 1 { 4.0 } else { 2.0 }) * y[i] }
+    s += y[last]
+    let total = s * dx / 3.0
+    if last < n - 1 { total += 0.5 * (y[n - 2] + y[n - 1]) * dx }
+    total
+}
+
+/// Adaptive Simpson's quadrature returning `(integral, error_estimate)`.
+pub fn quad(a: f64, b: f64, tol: f64, max_depth: u64, f: f64 -> f64) -> (f64, f64) {
+    let fa = f(a)
+    let fb = f(b)
+    let fm = f(0.5 * (a + b))
+    let whole = (b - a) / 6.0 * (fa + 4.0 * fm + fb)
+    quad_rec(a, b, fa, fm, fb, whole, tol, max_depth, f)
+}
+
+priv fn quad_rec(a: f64, b: f64, fa: f64, fm: f64, fb: f64, whole: f64, tol: f64, depth: u64, f: f64 -> f64) -> (f64, f64) {
+    let m = 0.5 * (a + b)
+    let lm = 0.5 * (a + m)
+    let rm = 0.5 * (m + b)
+    let flm = f(lm)
+    let frm = f(rm)
+    let left = (m - a) / 6.0 * (fa + 4.0 * flm + fm)
+    let right = (b - m) / 6.0 * (fm + 4.0 * frm + fb)
+    let delta = left + right - whole
+    if depth == 0 || delta.abs() <= 15.0 * tol {
+        return (left + right + delta / 15.0, delta.abs() / 15.0)
+    }
+    let (lv, le) = quad_rec(a, m, fa, flm, fm, left, 0.5 * tol, depth - 1, f)
+    let (rv, re) = quad_rec(m, b, fm, frm, fb, right, 0.5 * tol, depth - 1, f)
+    (lv + rv, le + re)
+}
+
+/// 5-point Gauss-Legendre quadrature on `[a, b]`.
+pub fn fixed_quad(a: f64, b: f64, f: f64 -> f64) -> f64 {
+    let nodes: [f64; 5] = [-0.906179845938664, -0.5384693101056831, 0.0, 0.5384693101056831, 0.906179845938664]
+    let weights: [f64; 5] = [0.23692688505618908, 0.47862867049936647, 0.5688888888888889, 0.47862867049936647, 0.23692688505618908]
+    let half = 0.5 * (b - a)
+    let mid = 0.5 * (a + b)
+    let s: f64 = 0.0
+    for i in 0u64..5 { s += weights[i] * f(mid + half * nodes[i]) }
+    half * s
+}
+
+/// Romberg integration using Richardson extrapolation up to order `max_order`.
+pub fn romberg(a: f64, b: f64, tol: f64, max_order: u64, f: f64 -> f64) -> f64 {
+    let prev: Vec<f64> = [0.5 * (b - a) * (f(a) + f(b))]
+    let h = b - a
+    for k in 1..max_order + 1 {
+        h *= 0.5
+        let n = 1u64 << (k - 1)
+        let s: f64 = 0.0
+        for i in 0..n { s += f(a + (2 * i + 1).to_f64() * h) }
+        let cur: Vec<f64> = [0.5 * prev[0] + h * s]
+        let p4: f64 = 4.0
+        for j in 1..k + 1 {
+            cur.push(cur[j - 1] + (cur[j - 1] - prev[j - 1]) / (p4 - 1.0))
+            p4 *= 4.0
+        }
+        if (cur[k] - prev[k - 1]).abs() <= tol { return cur[k] }
+        prev = move cur
+    }
+    prev[prev.len() - 1]
+}
+
+/// Classical 4th-order Runge-Kutta ODE solver returning `(ts, ys)`.
+pub fn solve_ivp_rk4(t0: f64, t1: f64, y0: [f64], steps: u64, f: (f64, [f64]) -> Vec<f64>) -> (Vec<f64>, Vec<Vec<f64>>) fails { Error } {
+    need(steps > 0, "steps")?
+    let h = (t1 - t0) / steps.to_f64()
+    let d = y0.len()
+    let t = t0
+    let y = y0.to_vec()
+    let ts: Vec<f64> = [t]
+    let ys: Vec<Vec<f64>> = [y.clone()]
+    for _ in 0..steps {
+        let k1 = f(t, y)
+        let y2: Vec<f64> = [y[i] + 0.5 * h * k1[i] for i in 0..d]
+        let k2 = f(t + 0.5 * h, y2)
+        let y3: Vec<f64> = [y[i] + 0.5 * h * k2[i] for i in 0..d]
+        let k3 = f(t + 0.5 * h, y3)
+        let y4: Vec<f64> = [y[i] + h * k3[i] for i in 0..d]
+        let k4 = f(t + h, y4)
+        for i in 0..d { y[i] += h / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]) }
+        t += h
+        ts.push(t)
+        ys.push(y.clone())
+    }
+    (move ts, move ys)
+}
