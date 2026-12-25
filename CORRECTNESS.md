@@ -119,8 +119,8 @@ Where the comparison is less than exact:
 - `pinverse` and `lstsq` are for matrices of full rank. PyTorch also handles others.
 - Dropout, starting values and other random draws cannot match PyTorch's. They are tested by their mean,
   spread and shares.
-- safetensors files are tested by writing and reading them here, by hand-made files of the 16 and 64-bit types, and by cutting and
-  damaging files. Files from the original library have not been tried.
+- safetensors files are tested by writing and reading them here, by loading a real file written by Python's
+  `safetensors` library, by hand-made files of the 16 and 64-bit types, and by cutting and damaging files.
 
 To see whether the tests notice mistakes, 41 were planted in `torch` one at a time. The first round
 missed ten; two of those change no result, and tests were added for the other eight, which are now caught.

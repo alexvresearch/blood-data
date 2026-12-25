@@ -619,7 +619,6 @@ pub fn BisectingKMeans.fit(o: BisectingKMeans, x: arr.Array<f64>) -> BisectedClu
     let next_id: u64 = 1
     while next_id < o.n_clusters {
         // Compute inertia of each current cluster and pick the largest.
-        let best_c: u64 = 0
         let best_sse: f64 = -1.0
         let best_rows: Vec<u64> = []
         for c in 0..next_id {
@@ -629,7 +628,7 @@ pub fn BisectingKMeans.fit(o: BisectingKMeans, x: arr.Array<f64>) -> BisectedClu
             for i in member { for j in 0..cols { mean[j] += v[i * cols + j] / member.len().to_f64() } }
             let sse: f64 = 0.0
             for i in member { for j in 0..cols { let d = v[i * cols + j] - mean[j]; sse += d * d } }
-            if sse > best_sse { best_sse = sse; best_c = c; best_rows = move member }
+            if sse > best_sse { best_sse = sse; best_rows = move member }
         }
         if best_rows.len() < 2 { break }
         let sub = take_rows(x, best_rows)?

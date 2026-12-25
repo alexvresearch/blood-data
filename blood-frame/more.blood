@@ -258,14 +258,14 @@ priv fn escape_html(s: str) -> str {
 
 /// Formats the table as an HTML `<table>` (`DataFrame.to_html`).
 pub fn Frame.to_html(f: Frame, na_rep: str = "NaN") -> str {
+    let na = escape_html(na_rep)
     let out = "<table>\n<thead>\n<tr>"
     for n in f.names { out.push("<th>${escape_html(n)}</th>") }
     out.push("</tr>\n</thead>\n<tbody>\n")
     for r in 0..f.rows {
         out.push("<tr>")
         for k in 0..f.cols.len() {
-            let cell = if missing_at(f.cols[k], r) { na_rep.clone() } else { text_at(f.cols[k], r) }
-            out.push("<td>${escape_html(cell)}</td>")
+            if missing_at(f.cols[k], r) { out.push("<td>$na</td>") } else { out.push("<td>${escape_html(text_at(f.cols[k], r))}</td>") }
         }
         out.push("</tr>\n")
     }
@@ -279,13 +279,14 @@ priv fn escape_latex(s: str) -> str {
 
 /// Formats the table as a LaTeX `tabular` environment (`DataFrame.to_latex`).
 pub fn Frame.to_latex(f: Frame, na_rep: str = "NaN") -> str {
+    let na = escape_latex(na_rep)
     let align = ""
     for _ in f.names { align.push("l") }
     let out = "\\begin{tabular}{$align}\n\\toprule\n"
     let hdr: Vec<str> = [escape_latex(n) for n in f.names]
     out.push("${std.text.join(hdr, " & ")} \\\\\n\\midrule\n")
     for r in 0..f.rows {
-        let cells: Vec<str> = [escape_latex(if missing_at(f.cols[k], r) { na_rep.clone() } else { text_at(f.cols[k], r) }) for k in 0..f.cols.len()]
+        let cells: Vec<str> = [if missing_at(f.cols[k], r) { na.clone() } else { escape_latex(text_at(f.cols[k], r)) } for k in 0..f.cols.len()]
         out.push("${std.text.join(cells, " & ")} \\\\\n")
     }
     out.push("\\bottomrule\n\\end{tabular}")

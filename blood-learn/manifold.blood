@@ -255,6 +255,7 @@ pub fn TSNE.fit_transform(o: TSNE, x: arr.Array<f64>) -> arr.Array<f64> fails { 
 @derive(Copy)
 pub struct HDBSCAN { pub min_cluster_size: u64 = 5, pub min_samples: Option<u64> = .None }
 
+@derive(Copy)
 priv struct LinkEdge { u: u64, v: u64, w: f64 }
 
 priv fn lam_of(w: f64) -> f64 { if w <= 1e-12 { 1e12 } else { 1.0 / w } }
