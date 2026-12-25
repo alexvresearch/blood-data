@@ -128,6 +128,16 @@ priv fn layout(g: Groups) -> (Vec<u64>, Vec<u64>) {
 /// Groups rows by the named columns: in order of the keys, or of appearance without `sort`.
 /// Rows with a missing key are left out unless `dropna` is off.
 pub fn Frame.group_by(f: Frame, keys: [str], sort: bool = true, dropna: bool = true) -> Groups fails { Error } {
+    // Fast path for a single key with no dropna and no sort: `codes` already numbers groups
+    // 0, 1, .. in order of first appearance, so no `gone` or `place` table is needed.
+    if keys.len() == 1 && !dropna && !sort {
+        let ids = codes(f.cols[index_of(f, keys[0])?])
+        let first: Vec<u64> = []
+        for r in 0..ids.len() {
+            if ids[r] == first.len() { first.push(r) }
+        }
+        return Groups { ids: move ids, first: move first, keys: keys.to_vec() }
+    }
     let ids: Vec<u64> = [0u64 for _ in 0..f.rows]
     let gone: Vec<bool> = [false for _ in 0..f.rows]
     for k in 0..keys.len() {

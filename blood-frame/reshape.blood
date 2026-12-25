@@ -16,6 +16,14 @@ pub fn Frame.merge(f: Frame, other: Frame, on: [str], how: How = .Inner, left_su
 pub fn Frame.merge_on(f: Frame, other: Frame, left_on: [str], right_on: [str], how: How = .Inner, left_suffix: str = "_x", right_suffix: str = "_y") -> Frame fails { Error } {
     if left_on.len() != right_on.len() { fail Error.BadLength { expected: left_on.len(), actual: right_on.len() } }
     if (how == .Cross) != left_on.is_empty() { fail Error.BadArgument { name: "on" } }
+    // Fast single-key I64 hash-join for Inner/Left: hash only `other`, stream over `f` once.
+    if left_on.len() == 1 && (how == .Inner || how == .Left) {
+        let lc = f.column(left_on[0])?
+        let rc = other.column(right_on[0])?
+        if lc is .I64(lv) && rc is .I64(rv) {
+            return merge_i64_hash(f, other, left_on[0], right_on[0], lv, rv, how == .Left, left_suffix, right_suffix)?
+        }
+    }
     // Number the keys of both tables together.
     let keys = Frame.new()
     for k in 0..left_on.len() {
@@ -23,9 +31,15 @@ pub fn Frame.merge_on(f: Frame, other: Frame, left_on: [str], right_on: [str], h
     }
     keys.rows = f.rows + other.rows
     // pandas sorts missing times first here, which is where their numbers fall.
-    let plain = keys.clone()
-    for k in 0..plain.cols.len() { if keys.cols[k] is .Time(v) { plain.cols[k] = Column.I64(v.clone()) } }
-    let g = plain.group_by(plain.names, how == .Outer, false)?
+    let has_time = false
+    for k in 0..keys.cols.len() { if keys.cols[k] is .Time(_) { has_time = true; break } }
+    let g = if has_time {
+        let plain = keys.clone()
+        for k in 0..plain.cols.len() { if keys.cols[k] is .Time(v) { plain.cols[k] = Column.I64(v.clone()) } }
+        plain.group_by(plain.names, how == .Outer, false)?
+    } else {
+        keys.group_by(keys.names, how == .Outer, false)?
+    }
     let (left, right) = match_rows(g.ids[0..f.rows], g.ids[f.rows..g.ids.len()], g.first.len(), how)
 
     let shared = [left_on[k].clone() for k in 0..left_on.len() if left_on[k] == right_on[k]]
@@ -46,6 +60,100 @@ pub fn Frame.merge_on(f: Frame, other: Frame, left_on: [str], right_on: [str], h
         if shared.contains(name) { continue }
         let clash = position_of(f, name).is_some()
         append(mut out, if clash { "$name$right_suffix" } else { name.clone() }, take_or_missing(other.cols[i], right))?
+    }
+    out.rows = left.len()
+    move out
+}
+
+priv fn merge_i64_hash(
+    f: Frame, other: Frame, lk: str, rk: str, lv: [i64], rv: [i64], keep_left: bool,
+    left_suffix: str, right_suffix: str,
+) -> Frame fails { Error } {
+    // Build open-addressing hash table over `other`'s I64 keys only.
+    let rn = rv.len()
+    let bits: u64 = 4
+    while (1u64 << bits) < rn * 2 { bits = bits + 1 }
+    let mask = (1u64 << bits) - 1
+    let slots: Vec<u64> = [NONE for _ in 0..mask + 1]
+    let head: Vec<u64> = [NONE for _ in 0..rn]
+    let next_row: Vec<u64> = [NONE for _ in 0..rn]
+    let unique_right = true
+    for j in 0..rn {
+        let key = rv[j]
+        let h = key.to_u64()
+        h = (h ^ (h >> 32)).wrapping_mul(0x9E3779B97F4A7C15)
+        let at = h >> (64 - bits)
+        while slots[at] != NONE && rv[slots[at]] != key { at = (at + 1) & mask }
+        if slots[at] == NONE {
+            slots[at] = j
+            head[j] = j
+        } else {
+            unique_right = false
+            let first_j = slots[at]
+            next_row[j] = head[first_j]
+            head[first_j] = j
+        }
+    }
+    // Reverse duplicate chains so emission order matches `other`'s row order.
+    let chain_head: Vec<u64> = [NONE for _ in 0..rn]
+    if !unique_right {
+        for j in 0..rn {
+            if head[j] == NONE { continue }
+            let cur = head[j]
+            let prev: u64 = NONE
+            while cur != NONE {
+                let nxt = next_row[cur]
+                next_row[cur] = prev
+                prev = cur
+                cur = nxt
+            }
+            chain_head[j] = prev
+        }
+    }
+    let ln = lv.len()
+    let shift = 64 - bits
+    let left: Vec<u64> = Vec.with_capacity<u64>(ln)
+    let right: Vec<u64> = Vec.with_capacity<u64>(ln)
+    let identity = unique_right
+    for i in 0..ln {
+        let key = lv[i]
+        let h = key.to_u64()
+        h = (h ^ (h >> 32)).wrapping_mul(0x9E3779B97F4A7C15)
+        let at = h >> shift
+        while slots[at] != NONE && rv[slots[at]] != key { at = (at + 1) & mask }
+        if slots[at] == NONE {
+            identity = false
+            if keep_left { left.push(i); right.push(NONE) }
+        } else if unique_right {
+            left.push(i)
+            right.push(slots[at])
+        } else {
+            let cur = chain_head[slots[at]]
+            while cur != NONE {
+                left.push(i)
+                right.push(cur)
+                cur = next_row[cur]
+            }
+        }
+    }
+    let shared_key = lk == rk
+    let out = Frame.new()
+    for i in 0..f.cols.len() {
+        let name = f.names[i]
+        if shared_key && name == lk {
+            append(mut out, name, if identity { f.cols[i].clone() } else { take_rows(f.cols[i], left) })?
+            continue
+        }
+        let clash = position_of(other, name).is_some()
+        let out_name = if clash { "$name$left_suffix" } else { name.clone() }
+        append(mut out, out_name, if identity { f.cols[i].clone() } else { take_rows(f.cols[i], left) })?
+    }
+    for i in 0..other.cols.len() {
+        let name = other.names[i]
+        if shared_key && name == rk { continue }
+        let clash = position_of(f, name).is_some()
+        let out_name = if clash { "$name$right_suffix" } else { name.clone() }
+        append(mut out, out_name, take_or_missing(other.cols[i], right))?
     }
     out.rows = left.len()
     move out

@@ -241,10 +241,18 @@ pub enum Keep { First, Last, Neither }
 /// `subset`, or in every column if it is empty.
 pub fn Frame.duplicated(f: Frame, subset: [str] = NO_NAMES, keep: Keep = .First) -> Vec<bool> fails { Error } {
     let g = f.group_by(if subset.is_empty() { f.names.view_of() } else { subset }, false, false)?
+    let out: Vec<bool> = Vec.with_capacity<bool>(f.rows)
+    if keep == .First {
+        let seen: Vec<bool> = [false for _ in 0..g.len()]
+        for id in g.ids {
+            out.push(seen[id])
+            seen[id] = true
+        }
+        return move out
+    }
     let sizes: Vec<u64> = [0u64 for _ in 0..g.len()]
     for id in g.ids { sizes[id] = sizes[id] + 1 }
     let seen: Vec<u64> = [0u64 for _ in 0..g.len()]
-    let out: Vec<bool> = []
     for id in g.ids {
         seen[id] = seen[id] + 1
         out.push(match keep { .First => seen[id] > 1, .Last => seen[id] < sizes[id], .Neither => sizes[id] > 1 })
@@ -253,6 +261,10 @@ pub fn Frame.duplicated(f: Frame, subset: [str] = NO_NAMES, keep: Keep = .First)
 }
 
 pub fn Frame.drop_duplicates(f: Frame, subset: [str] = NO_NAMES, keep: Keep = .First) -> Frame fails { Error } {
+    if keep == .First {
+        let g = f.group_by(if subset.is_empty() { f.names.view_of() } else { subset }, false, false)?
+        return pick_rows(f, g.first)
+    }
     let mask: Vec<bool> = [!d for d in f.duplicated(subset, keep)?]
     f.filter(mask)?
 }

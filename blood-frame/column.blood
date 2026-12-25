@@ -63,7 +63,7 @@ priv const NONE: u64 = u64.MAX
 /// The values at `rows`, where `NONE` is a missing cell.
 priv fn take_or_missing(c: Column, rows: [u64]) -> Column {
     let full = true
-    for i in rows { if i == NONE { full = false } }
+    for i in rows { if i == NONE { full = false; break } }
     if full { return take_rows(c, rows) }
     match c {
         .Str(v) => Column.Str([if i == NONE { Option.None } else { v[i].clone() } for i in rows]),
