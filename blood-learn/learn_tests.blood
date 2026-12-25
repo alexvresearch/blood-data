@@ -281,3 +281,65 @@ test "tfidf vectorizer, selectors, multi-task cv and threshold helpers" {
     let (ms, al) = MultiTaskElasticNetCV { alphas: [10.0, 1.0, 0.1], l1_ratio: 1.0, cv: 3 }.fit(x, ym)?
     assert ms.len() == 2 && al == 0.1
 }
+
+test "scorers, chunked distances, cv linear models and robust regressors" {
+    let yr: [f64] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let pr: [f64] = [1.0, 2.0, 3.0, 4.0, 5.0, 7.0]
+    assert get_scorer("r2", yr, pr)? == r2_score(yr, pr)?
+    assert get_scorer("neg_mean_squared_error", yr, pr)? == -mean_squared_error(yr, pr)?
+    assert get_scorer_names().contains("accuracy")
+    assert check_scoring("accuracy", [0, 1, 1, 0], [0, 1, 0, 0])? == 0.75
+    assert make_scorer<f64, Error>(yr, pr, false) { a, b => mean_absolute_error(a, b)? }? == -mean_absolute_error(yr, pr)?
+    let x = grid([1.0, 0.0, 2.0, 0.2, 3.0, -0.1, 4.0, 0.3, 5.0, -0.2, 6.0, 0.1, 7.0, 0.2, 8.0, -0.3], 8, 2)?
+    let y: [f64] = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
+    let seen_rows: u64 = 0
+    pairwise_distances_chunked<Error>(x, x, 3, .Euclidean) { _, blk => seen_rows += blk.shape()[0] }?
+    assert seen_rows == 8
+    let (lcv, lk) = LarsCV { cv: 4 }.fit(x, y)?
+    assert lk >= 1 && r2_score(y, lcv.predict(x)?)? > 0.99
+    let (llcv, _) = LassoLarsCV { alphas: [10.0, 1.0, 0.01], cv: 4 }.fit(x, y)?
+    assert r2_score(y, llcv.predict(x)?)? > 0.99
+    let (omp, _) = OrthogonalMatchingPursuitCV { cv: 4 }.fit(x, y)?
+    assert r2_score(y, omp.predict(x)?)? > 0.99
+    let ym = grid([2.0, 1.0, 4.0, 2.0, 6.0, 3.0, 8.0, 4.0, 10.0, 5.0, 12.0, 6.0, 14.0, 7.0, 16.0, 8.0], 8, 2)?
+    let (mtl, _) = MultiTaskLassoCV { alphas: [10.0, 0.1], cv: 4 }.fit(x, ym)?
+    assert mtl.len() == 2
+    let xc = grid([-2.0, -2.0, -1.5, -1.0, -1.0, -2.0, -2.5, -1.5, 2.0, 2.0, 1.5, 1.0, 1.0, 2.0, 2.5, 1.5], 8, 2)?
+    let yc: [i64] = [0, 0, 0, 0, 1, 1, 1, 1]
+    let (lrc, _) = LogisticRegressionCV { cs: [0.1, 1.0, 10.0], cv: 2 }.fit(xc, yc)?
+    assert accuracy_score(yc, lrc.predict(xc)?)? == 1.0
+    // Outliers pull OLS hard; Theil-Sen and RANSAC ignore them.
+    let xo = grid([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 8, 1)?
+    let yo: [f64] = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 200.0]
+    let ts = TheilSenRegressor { n_subsamples: 60, seed: 1 }.fit(xo, yo)?
+    assert (ts.coef[0] - 2.0).abs() < 0.2
+    let rs = RANSACRegressor { residual_threshold: 1.0, max_trials: 80, seed: 1 }.fit(xo, yo)?
+    assert (rs.model.coef[0] - 2.0).abs() < 1e-6 && !rs.inliers[7]
+    let platt = fit_platt_scaling([-3.0, -2.0, -1.0, 1.0, 2.0, 3.0], [0, 0, 0, 1, 1, 1])?
+    let pp = platt.predict_proba([-5.0, 5.0])?
+    assert pp.values()[1] < 0.1 && pp.values()[3] > 0.9
+}
+
+test "kernel approximations and random projections preserve similarity" {
+    let x = grid([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 2.0, 1.0, 1.0], 4, 4)?
+    let exact = kernel_matrix(x, x, .Rbf { gamma: 0.5 })?
+    let ny = Nystroem { kernel: .Rbf { gamma: 0.5 }, n_components: 4, seed: 0 }.fit(x)?
+    let z = ny.transform(x)?
+    let zv = z.values()
+    // Full-rank Nystroem reproduces the exact kernel matrix.
+    for i in 0u64..4 { for j in 0u64..4 {
+        let s: f64 = 0.0
+        for k in 0u64..4 { s += zv[i * 4 + k] * zv[j * 4 + k] }
+        assert (s - exact.values()[i * 4 + j]).abs() < 1e-6
+    } }
+    let rbf = RBFSampler { gamma: 0.5, n_components: 200, seed: 7 }.fit(x)?
+    let rz = rbf.transform(x)?
+    assert rz.shape()[0] == 4 && rz.shape()[1] == 200
+    let chi = SkewedChi2Sampler { skewedness: 1.0, n_components: 100, seed: 7 }.fit(x)?
+    let cz = chi.transform(x)?
+    assert cz.shape()[0] == 4 && cz.shape()[1] == 100
+    let gp = GaussianRandomProjection { n_components: 32, seed: 5 }.fit(x)?
+    assert gp.transform(x)?.shape()[1] == 32
+    let sp = SparseRandomProjection { n_components: 32, seed: 5 }.fit(x)?
+    assert sp.transform(x)?.shape()[1] == 32
+}

@@ -152,8 +152,8 @@ that is not there yet. A name that counts can still lack some of its options.
 | pandas `Series` | 152 of 203 |
 | pandas `Series.str` | 57 of 57 |
 | pandas `Series.dt` | 32 of 42 |
-| scikit-learn estimators | 144 of 207 |
-| `sklearn.metrics` | 74 of 79 |
+| scikit-learn estimators | 156 of 207 |
+| `sklearn.metrics` | 79 of 79 |
 | `torch.nn` layers | 101 of 118 |
 | `torch.nn.functional` | 86 of 101 |
 | `torch.optim` | 14 of 15 |

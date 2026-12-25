@@ -1,0 +1,439 @@
+/// Further scikit-learn scoring helpers, cross-validated linear models, robust regressors,
+/// calibration, kernel approximations and random projections.
+namespace learn
+
+// --- Scoring helpers (closing sklearn.metrics) ---
+
+/// Runs `visit` on `chunk_size`-row blocks of pairwise distances between `a` and `b`.
+pub fn pairwise_distances_chunked<E>(
+    a: arr.Array<f64>, b: arr.Array<f64>,
+    chunk_size: u64 = 100, metric: Metric = .Euclidean,
+    visit: (u64, arr.Array<f64>) -> () fails E,
+) fails { Error, E } {
+    need(chunk_size > 0, "chunk_size")?
+    let (n, cols) = table(a)?
+    let (_, _) = table_like(b, cols)?
+    let start: u64 = 0
+    while start < n {
+        let stop = std.num.min(start + chunk_size, n)
+        let rows: Vec<u64> = [i for i in start..stop]
+        let block = pairwise_distances(take_rows(a, rows)?, b, metric)?
+        visit(start, block)?
+        start = stop
+    }
+}
+
+/// Supported scorer names for `get_scorer` and `check_scoring`.
+pub fn get_scorer_names() -> Vec<str> {
+    [
+        "neg_mean_squared_error",
+        "neg_root_mean_squared_error",
+        "neg_mean_absolute_error",
+        "r2",
+        "explained_variance",
+        "neg_median_absolute_error",
+        "max_error",
+        "accuracy",
+        "balanced_accuracy",
+        "f1",
+        "f1_macro",
+        "f1_weighted",
+        "precision",
+        "recall",
+    ]
+}
+
+/// Scores continuous predictions using a named regression metric (`sklearn.metrics.get_scorer`).
+/// Error metrics are negated so higher is always better.
+pub fn get_scorer(name: str, want: [f64], got: [f64]) -> f64 fails { Error } {
+    match name {
+        "neg_mean_squared_error" => -mean_squared_error(want, got)?,
+        "neg_root_mean_squared_error" => -root_mean_squared_error(want, got)?,
+        "neg_mean_absolute_error" => -mean_absolute_error(want, got)?,
+        "r2" => r2_score(want, got)?,
+        "explained_variance" => explained_variance_score(want, got)?,
+        "neg_median_absolute_error" => -median_absolute_error(want, got)?,
+        "max_error" => -max_error(want, got)?,
+        _ => fail Error.BadOption { name: name.clone() },
+    }
+}
+
+/// Scores class predictions using a named classification metric (`sklearn.metrics.check_scoring`).
+pub fn check_scoring(name: str, want: [i64], got: [i64]) -> f64 fails { Error } {
+    match name {
+        "accuracy" => accuracy_score(want, got)?,
+        "balanced_accuracy" => balanced_accuracy_score(want, got)?,
+        "f1" => f1_score(want, got, .Binary(1))?,
+        "f1_macro" => f1_score(want, got, .Macro)?,
+        "f1_weighted" => f1_score(want, got, .Weighted)?,
+        "precision" => precision_score(want, got, .Binary(1))?,
+        "recall" => recall_score(want, got, .Binary(1))?,
+        _ => fail Error.BadOption { name: name.clone() },
+    }
+}
+
+/// Wraps a scoring function, flipping its sign when `greater_is_better` is false (`sklearn.metrics.make_scorer`).
+pub fn make_scorer<T: arr.Elem + std.Copy, E>(
+    want: [T], got: [T], greater_is_better: bool = true,
+    metric: ([T], [T]) -> f64 fails E,
+) -> f64 fails { E } {
+    let s = metric(want, got)?
+    if greater_is_better { s } else { -s }
+}
+
+// --- Cross-validated linear models ---
+
+/// `MultiTaskLassoCV`: `MultiTaskElasticNetCV` with `l1_ratio = 1.0`.
+pub struct MultiTaskLassoCV { pub alphas: Vec<f64>, pub cv: u64 = 5, pub max_iter: u64 = 1000, pub tol: f64 = 0.0001 }
+pub fn MultiTaskLassoCV.fit(o: MultiTaskLassoCV, x: arr.Array<f64>, y: arr.Array<f64>) -> (Vec<LinearModel>, f64) fails { Error } {
+    MultiTaskElasticNetCV { alphas: o.alphas.clone(), l1_ratio: 1.0, cv: o.cv, max_iter: o.max_iter, tol: o.tol }.fit(x, y)?
+}
+
+/// `LogisticRegressionCV`: picks the inverse penalty `c` with the highest mean accuracy over
+/// stratified (or unshuffled) k-fold splits.
+pub struct LogisticRegressionCV { pub cs: Vec<f64> = [0.01, 0.1, 1.0, 10.0, 100.0], pub cv: u64 = 5, pub fit_intercept: bool = true }
+pub fn LogisticRegressionCV.fit(o: LogisticRegressionCV, x: arr.Array<f64>, y: [i64]) -> (Logistic, f64) fails { Error } {
+    let (rows, _) = table(x)?
+    same_len(rows, y.len())?
+    let folds = StratifiedKFold { n_splits: o.cv }.split(y)?
+    let best: Option<(f64, f64)> = .None
+    for c in o.cs {
+        need(c > 0.0, "cs")?
+        let score: f64 = 0.0
+        for f in folds {
+            let m = LogisticRegression { c, fit_intercept: o.fit_intercept }.fit(take_rows(x, f.train)?, take(y, f.train))?
+            score += accuracy_score(take(y, f.held), m.predict(take_rows(x, f.held)?)?)?
+        }
+        let better = if best is .Some(b) { score > b.0 } else { true }
+        if better { best = .Some((score, c)) }
+    }
+    let .Some(b) = best else { fail Error.BadOption { name: "cs" } }
+    (LogisticRegression { c: b.1, fit_intercept: o.fit_intercept }.fit(x, y)?, b.1)
+}
+
+/// `LarsCV`: picks the number of nonzero coefficients minimizing k-fold mean squared error.
+@derive(Copy)
+pub struct LarsCV { pub cv: u64 = 5, pub fit_intercept: bool = true }
+pub fn LarsCV.fit(o: LarsCV, x: arr.Array<f64>, y: [f64]) -> (LinearModel, u64) fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    let folds = KFold { n_splits: o.cv }.split(rows)?
+    let best: Option<(f64, u64)> = .None
+    for k in 1..cols + 1 {
+        let miss: f64 = 0.0
+        for f in folds {
+            let m = Lars { n_nonzero_coefs: k, fit_intercept: o.fit_intercept }.fit(take_rows(x, f.train)?, take(y, f.train))?
+            miss += mean_squared_error(take(y, f.held), m.predict(take_rows(x, f.held)?)?)?
+        }
+        let better = if best is .Some(b) { miss < b.0 } else { true }
+        if better { best = .Some((miss, k)) }
+    }
+    let .Some(b) = best else { fail Error.BadShape }
+    (Lars { n_nonzero_coefs: b.1, fit_intercept: o.fit_intercept }.fit(x, y)?, b.1)
+}
+
+/// `LassoLarsCV`: picks the `alpha` minimizing k-fold mean squared error using `LassoLars`.
+pub struct LassoLarsCV { pub alphas: Vec<f64>, pub cv: u64 = 5, pub fit_intercept: bool = true }
+pub fn LassoLarsCV.fit(o: LassoLarsCV, x: arr.Array<f64>, y: [f64]) -> (LinearModel, f64) fails { Error } {
+    let (rows, _) = table(x)?
+    same_len(rows, y.len())?
+    let folds = KFold { n_splits: o.cv }.split(rows)?
+    let alphas = sorted(o.alphas)
+    alphas.reverse()
+    let best: Option<(f64, f64)> = .None
+    for alpha in alphas {
+        need(alpha >= 0.0, "alphas")?
+        let miss: f64 = 0.0
+        for f in folds {
+            let m = LassoLars { alpha, fit_intercept: o.fit_intercept }.fit(take_rows(x, f.train)?, take(y, f.train))?
+            miss += mean_squared_error(take(y, f.held), m.predict(take_rows(x, f.held)?)?)?
+        }
+        let better = if best is .Some(b) { miss < b.0 } else { true }
+        if better { best = .Some((miss, alpha)) }
+    }
+    let .Some(b) = best else { fail Error.BadOption { name: "alphas" } }
+    (LassoLars { alpha: b.1, fit_intercept: o.fit_intercept }.fit(x, y)?, b.1)
+}
+
+/// `OrthogonalMatchingPursuitCV`: picks `n_nonzero_coefs` minimizing k-fold mean squared error.
+@derive(Copy)
+pub struct OrthogonalMatchingPursuitCV { pub cv: u64 = 5 }
+pub fn OrthogonalMatchingPursuitCV.fit(o: OrthogonalMatchingPursuitCV, x: arr.Array<f64>, y: [f64]) -> (LinearModel, u64) fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    let folds = KFold { n_splits: o.cv }.split(rows)?
+    let best: Option<(f64, u64)> = .None
+    for k in 1..cols + 1 {
+        let miss: f64 = 0.0
+        for f in folds {
+            let m = orthogonal_matching_pursuit(take_rows(x, f.train)?, take(y, f.train), k)?
+            miss += mean_squared_error(take(y, f.held), m.predict(take_rows(x, f.held)?)?)?
+        }
+        let better = if best is .Some(b) { miss < b.0 } else { true }
+        if better { best = .Some((miss, k)) }
+    }
+    let .Some(b) = best else { fail Error.BadShape }
+    (orthogonal_matching_pursuit(x, y, b.1)?, b.1)
+}
+
+// --- Robust regressors & calibration ---
+
+/// `TheilSenRegressor`: fits `LinearRegression` on `n_subsamples` random subsets of size `cols + 1`
+/// and takes the coordinate-wise median of the fitted coefficients and intercept.
+@derive(Copy)
+pub struct TheilSenRegressor { pub n_subsamples: u64 = 100, pub fit_intercept: bool = true, pub seed: u64 = 0 }
+pub fn TheilSenRegressor.fit(o: TheilSenRegressor, x: arr.Array<f64>, y: [f64]) -> LinearModel fails { Error } {
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let need_rows = cols + (if o.fit_intercept { 1 } else { 0 })
+    need(rows >= need_rows, "x")?
+    need(o.n_subsamples > 0, "n_subsamples")?
+    let r = std.rand.seeded(o.seed)
+    let coefs: Vec<Vec<f64>> = [[] for _ in 0..cols]
+    let icepts: Vec<f64> = []
+    let line = [i for i in 0..rows]
+    for _ in 0..o.n_subsamples {
+        r.shuffle(mut line)
+        let sub = line[0..need_rows].to_vec()
+        let ok: Option<LinearModel> = try {
+            let m = LinearRegression { fit_intercept: o.fit_intercept }.fit(take_rows(x, sub)?, take(y, sub))?
+            Option.Some(m)
+        } catch { _ => Option.None }
+        if ok is .Some(m) {
+            for j in 0..cols { coefs[j].push(m.coef[j]) }
+            icepts.push(m.intercept)
+        }
+    }
+    if icepts.is_empty() { fail Error.Singular }
+    LinearModel { coef: [median_of(c) for c in coefs], intercept: median_of(icepts) }
+}
+
+/// `RANSACRegressor`: iteratively fits `LinearRegression` on minimal random subsets, selects the
+/// model with the most inliers within `residual_threshold`, and refits on all inliers.
+@derive(Copy)
+pub struct RANSACRegressor { pub residual_threshold: f64, pub max_trials: u64 = 100, pub fit_intercept: bool = true, pub seed: u64 = 0 }
+pub struct RansacModel { pub model: LinearModel, pub inliers: Vec<bool> }
+pub fn RANSACRegressor.fit(o: RANSACRegressor, x: arr.Array<f64>, y: [f64]) -> RansacModel fails { Error } {
+    need(o.residual_threshold > 0.0, "residual_threshold")?
+    need(o.max_trials > 0, "max_trials")?
+    let (rows, cols) = table(x)?
+    same_len(rows, y.len())?
+    all_finite(y)?
+    let need_rows = cols + (if o.fit_intercept { 1 } else { 0 })
+    need(rows >= need_rows, "x")?
+    let r = std.rand.seeded(o.seed)
+    let line = [i for i in 0..rows]
+    let best_count: u64 = 0
+    let best_mask: Vec<bool> = [false for _ in 0..rows]
+    for _ in 0..o.max_trials {
+        r.shuffle(mut line)
+        let sub = line[0..need_rows].to_vec()
+        let ok: Option<LinearModel> = try {
+            let m = LinearRegression { fit_intercept: o.fit_intercept }.fit(take_rows(x, sub)?, take(y, sub))?
+            Option.Some(m)
+        } catch { _ => Option.None }
+        let .Some(m) = ok else { continue }
+        let preds = m.predict(x)?
+        let mask: Vec<bool> = [(preds[i] - y[i]).abs() <= o.residual_threshold for i in 0..rows]
+        let cnt: u64 = 0
+        for b in mask { if b { cnt += 1 } }
+        if cnt > best_count { best_count = cnt; best_mask = move mask }
+    }
+    if best_count < need_rows { fail Error.NotConverged }
+    let in_rows: Vec<u64> = [i for i in 0..rows if best_mask[i]]
+    let refit = LinearRegression { fit_intercept: o.fit_intercept }.fit(take_rows(x, in_rows)?, take(y, in_rows))?
+    RansacModel { model: move refit, inliers: move best_mask }
+}
+pub fn RansacModel.predict(m: RansacModel, x: arr.Array<f64>) -> Vec<f64> fails { Error } { m.model.predict(x)? }
+
+/// `CalibratedClassifierCV` (sigmoid / Platt scaling): maps raw binary decision scores to
+/// calibrated probabilities `1 / (1 + exp(-(a * s + b)))`.
+pub struct PlattCalibrator { pub a: f64, pub b: f64 }
+pub fn fit_platt_scaling(scores_in: [f64], y: [i64]) -> PlattCalibrator fails { Error } {
+    paired(scores_in.len(), y.len())?
+    all_finite(scores_in)?
+    let (_, codes) = classes_of(y)
+    need(codes.len() == y.len(), "y")?
+    let x = grid(scores_in.to_vec(), scores_in.len(), 1)?
+    let yi: Vec<i64> = [c.to_i64() for c in codes]
+    let m = LogisticRegression { c: 1e6, fit_intercept: true }.fit(x, yi)?
+    PlattCalibrator { a: m.linear.coef[0][0], b: m.linear.intercept[0] }
+}
+pub fn PlattCalibrator.predict_proba(m: PlattCalibrator, scores_in: [f64]) -> arr.Array<f64> fails { Error } {
+    all_finite(scores_in)?
+    let out: Vec<f64> = []
+    for s in scores_in {
+        let p = sigmoid(m.a * s + m.b)
+        out.push(1.0 - p)
+        out.push(p)
+    }
+    grid(move out, scores_in.len(), 2)?
+}
+
+// --- Kernel approximations and random projections ---
+
+/// Draws a standard normal scalar using Box-Muller.
+priv fn randn(mut r: std.rand.Rng) -> f64 {
+    let u1 = std.f64.max(r.range_f64(0.0, 1.0), 1e-15)
+    let u2 = r.range_f64(0.0, 1.0)
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std.f64.PI * u2).cos()
+}
+
+/// `RBFSampler`: random Fourier features approximating an RBF kernel.
+@derive(Copy)
+pub struct RBFSampler { pub gamma: f64 = 1.0, pub n_components: u64 = 100, pub seed: u64 = 0 }
+pub struct FittedRBF { pub weights: arr.Array<f64>, pub offset: Vec<f64> }
+pub fn RBFSampler.fit(o: RBFSampler, x: arr.Array<f64>) -> FittedRBF fails { Error } {
+    need(o.gamma > 0.0, "gamma")?
+    need(o.n_components > 0, "n_components")?
+    let (_, cols) = table(x)?
+    let r = std.rand.seeded(o.seed)
+    let scale = (2.0 * o.gamma).sqrt()
+    let w: Vec<f64> = [scale * randn(mut r) for _ in 0..cols * o.n_components]
+    let b: Vec<f64> = [r.range_f64(0.0, 2.0 * std.f64.PI) for _ in 0..o.n_components]
+    FittedRBF { weights: grid(move w, cols, o.n_components)?, offset: move b }
+}
+pub fn FittedRBF.transform(m: FittedRBF, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.weights.shape()[0])?
+    let k = m.offset.len()
+    let xv = x.values()
+    let wv = m.weights.values()
+    let norm = (2.0 / k.to_f64()).sqrt()
+    let out: Vec<f64> = [0.0 for _ in 0..rows * k]
+    for i in 0..rows {
+        for j in 0..k {
+            let s = m.offset[j]
+            for c in 0..cols { s += xv[i * cols + c] * wv[c * k + j] }
+            out[i * k + j] = norm * s.cos()
+        }
+    }
+    grid(move out, rows, k)?
+}
+
+/// `SkewedChi2Sampler`: Monte Carlo feature map approximating the skewed chi-squared kernel.
+@derive(Copy)
+pub struct SkewedChi2Sampler { pub skewedness: f64 = 1.0, pub n_components: u64 = 100, pub seed: u64 = 0 }
+pub struct FittedSkewedChi2 { pub weights: arr.Array<f64>, pub offset: Vec<f64>, pub skewedness: f64 }
+pub fn SkewedChi2Sampler.fit(o: SkewedChi2Sampler, x: arr.Array<f64>) -> FittedSkewedChi2 fails { Error } {
+    need(o.n_components > 0, "n_components")?
+    let (_, cols) = table(x)?
+    let r = std.rand.seeded(o.seed)
+    let w: Vec<f64> = []
+    for _ in 0..cols * o.n_components {
+        let u = std.f64.clamp(r.range_f64(0.0, 1.0), 1e-12, 1.0 - 1e-12)
+        // Inverse CDF of sech density (1 / (pi * cosh(x))) -> ln(tan(pi * u / 2)).
+        w.push((std.f64.PI * u / 2.0).tan().ln())
+    }
+    let b: Vec<f64> = [r.range_f64(0.0, 2.0 * std.f64.PI) for _ in 0..o.n_components]
+    FittedSkewedChi2 { weights: grid(move w, cols, o.n_components)?, offset: move b, skewedness: o.skewedness }
+}
+pub fn FittedSkewedChi2.transform(m: FittedSkewedChi2, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.weights.shape()[0])?
+    let k = m.offset.len()
+    let xv = x.values()
+    let wv = m.weights.values()
+    let norm = (2.0 / k.to_f64()).sqrt()
+    let out: Vec<f64> = [0.0 for _ in 0..rows * k]
+    for i in 0..rows {
+        let lx: Vec<f64> = []
+        for c in 0..cols {
+            let shifted = xv[i * cols + c] + m.skewedness
+            need(shifted > 0.0, "x")?
+            lx.push(shifted.ln())
+        }
+        for j in 0..k {
+            let s = m.offset[j]
+            for c in 0..cols { s += lx[c] * wv[c * k + j] }
+            out[i * k + j] = norm * s.cos()
+        }
+    }
+    grid(move out, rows, k)?
+}
+
+/// `Nystroem`: approximates a kernel map using a subset of training rows.
+@derive(Copy)
+pub struct Nystroem { pub kernel: Kernel = .Rbf { gamma: 1.0 }, pub n_components: u64 = 100, pub seed: u64 = 0 }
+pub struct FittedNystroem { pub basis: arr.Array<f64>, pub norm: arr.Array<f64>, pub kernel: Kernel }
+pub fn Nystroem.fit(o: Nystroem, x: arr.Array<f64>) -> FittedNystroem fails { Error } {
+    let (rows, _) = table(x)?
+    need(o.n_components > 0, "n_components")?
+    let k = std.num.min(o.n_components, rows)
+    let line = [i for i in 0..rows]
+    let r = std.rand.seeded(o.seed)
+    r.shuffle(mut line)
+    let basis = take_rows(x, line[0..k].to_vec())?
+    let km = kernel_matrix(basis, basis, o.kernel)?
+    let (vals, vecs) = symmetric_eigen(km.values().to_vec(), k)?
+    // K^{-1/2} = V * diag(1 / sqrt(max(val, 1e-12))) * V^T
+    let norm: Vec<f64> = [0.0 for _ in 0..k * k]
+    for e in 0..k {
+        let s = 1.0 / std.f64.max(vals[e], 1e-12).sqrt()
+        for i in 0..k { for j in 0..k { norm[i * k + j] += s * vecs[e * k + i] * vecs[e * k + j] } }
+    }
+    FittedNystroem { basis: move basis, norm: grid(move norm, k, k)?, kernel: o.kernel }
+}
+pub fn FittedNystroem.transform(m: FittedNystroem, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, _) = table_like(x, m.basis.shape()[1])?
+    let k = m.basis.shape()[0]
+    let kx = kernel_matrix(x, m.basis, m.kernel)?
+    let a = kx.values()
+    let b = m.norm.values()
+    let out: Vec<f64> = [0.0 for _ in 0..rows * k]
+    for i in 0..rows {
+        for j in 0..k {
+            let s: f64 = 0.0
+            for t in 0..k { s += a[i * k + t] * b[t * k + j] }
+            out[i * k + j] = s
+        }
+    }
+    grid(move out, rows, k)?
+}
+
+/// `GaussianRandomProjection`: projects rows to `n_components` dimensions preserving pairwise
+/// distances in expectation (Johnson-Lindenstrauss).
+@derive(Copy)
+pub struct GaussianRandomProjection { pub n_components: u64, pub seed: u64 = 0 }
+pub struct RandomProjection { pub components: arr.Array<f64> }
+pub fn GaussianRandomProjection.fit(o: GaussianRandomProjection, x: arr.Array<f64>) -> RandomProjection fails { Error } {
+    let (_, cols) = table(x)?
+    need(o.n_components > 0, "n_components")?
+    let r = std.rand.seeded(o.seed)
+    let scale = 1.0 / o.n_components.to_f64().sqrt()
+    let w: Vec<f64> = [scale * randn(mut r) for _ in 0..cols * o.n_components]
+    RandomProjection { components: grid(move w, cols, o.n_components)? }
+}
+
+/// `SparseRandomProjection`: sparse {-1, 0, +1} random projection (Achlioptas / Li density).
+@derive(Copy)
+pub struct SparseRandomProjection { pub n_components: u64, pub density: Option<f64> = .None, pub seed: u64 = 0 }
+pub fn SparseRandomProjection.fit(o: SparseRandomProjection, x: arr.Array<f64>) -> RandomProjection fails { Error } {
+    let (_, cols) = table(x)?
+    need(o.n_components > 0, "n_components")?
+    let d = o.density ?? (1.0 / cols.to_f64().sqrt())
+    need(d > 0.0 && d <= 1.0, "density")?
+    let r = std.rand.seeded(o.seed)
+    let scale = (1.0 / d / o.n_components.to_f64()).sqrt()
+    let w: Vec<f64> = []
+    for _ in 0..cols * o.n_components {
+        let u = r.range_f64(0.0, 1.0)
+        w.push(if u < d / 2.0 { scale } else if u < d { -scale } else { 0.0 })
+    }
+    RandomProjection { components: grid(move w, cols, o.n_components)? }
+}
+
+pub fn RandomProjection.transform(m: RandomProjection, x: arr.Array<f64>) -> arr.Array<f64> fails { Error } {
+    let (rows, cols) = table_like(x, m.components.shape()[0])?
+    let k = m.components.shape()[1]
+    let xv = x.values()
+    let wv = m.components.values()
+    let out: Vec<f64> = [0.0 for _ in 0..rows * k]
+    for i in 0..rows {
+        for j in 0..k {
+            let s: f64 = 0.0
+            for c in 0..cols { s += xv[i * cols + c] * wv[c * k + j] }
+            out[i * k + j] = s
+        }
+    }
+    grid(move out, rows, k)?
+}
