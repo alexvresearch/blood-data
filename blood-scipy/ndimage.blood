@@ -1,0 +1,177 @@
+/// `scipy.ndimage`: 1-D and 2-D convolution, Gaussian, uniform, Sobel and median filters.
+namespace sci
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Boundary { Reflect, Nearest, Zero }
+
+priv fn sample_index(idx: i64, n: u64, mode: Boundary) -> Option<u64> {
+    let ni = n.to_i64()
+    if idx >= 0 && idx < ni { return .Some(idx.to_u64()) }
+    match mode {
+        .Zero => .None,
+        .Nearest => .Some(if idx < 0 { 0 } else { n - 1 }),
+        .Reflect => {
+            if n <= 1 { return .Some(0) }
+            let period = 2 * ni
+            let r = idx % period
+            if r < 0 { r += period }
+            .Some(if r < ni { r.to_u64() } else { (period - 1 - r).to_u64() })
+        }
+    }
+}
+
+/// 1-D correlation/convolution filter matching `scipy.ndimage.correlate1d` with odd kernel length.
+pub fn convolve1d(x: [f64], kernel: [f64], mode: Boundary = .Reflect) -> Vec<f64> fails { Error } {
+    let n = x.len()
+    let k = kernel.len()
+    need(k > 0, "kernel")?
+    let origin = (k / 2).to_i64()
+    let out: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..n {
+        let acc: f64 = 0.0
+        for j in 0..k {
+            let pos = i.to_i64() + origin - j.to_i64()
+            if sample_index(pos, n, mode) is .Some(idx) { acc += x[idx] * kernel[j] }
+        }
+        out[i] = acc
+    }
+    move out
+}
+
+/// Generates a normalized 1-D Gaussian kernel (or derivative order 0/1) for `sigma > 0`.
+pub fn gaussian_kernel1d(sigma: f64, order: u64 = 0, truncate: f64 = 4.0) -> Vec<f64> fails { Error } {
+    need(sigma > 0.0 && truncate > 0.0, "sigma")?
+    need(order <= 1, "order")?
+    let radius = (truncate * sigma + 0.5).to_i64()
+    let s2 = sigma * sigma
+    let raw: Vec<f64> = []
+    let sum: f64 = 0.0
+    for d in -radius..radius + 1 {
+        let df = d.to_f64()
+        let v = (-0.5 * df * df / s2).exp()
+        raw.push(v)
+        sum += v
+    }
+    let out: Vec<f64> = [v / sum for v in raw]
+    if order == 1 {
+        for i in 0..out.len() {
+            let df = (i.to_i64() - radius).to_f64()
+            out[i] = out[i] * (-df / s2)
+        }
+    }
+    move out
+}
+
+/// 1-D Gaussian smoothing filter (`scipy.ndimage.gaussian_filter1d`).
+pub fn gaussian_filter1d(x: [f64], sigma: f64, order: u64 = 0, mode: Boundary = .Reflect) -> Vec<f64> fails { Error } {
+    let k = gaussian_kernel1d(sigma, order)?
+    convolve1d(x, k, mode)?
+}
+
+priv fn apply_rows(a: [f64], rows: u64, cols: u64, kernel: [f64], mode: Boundary) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = [0.0 for _ in 0..rows * cols]
+    for r in 0..rows {
+        let row = a[r * cols..(r + 1) * cols].to_vec()
+        let f = convolve1d(row, kernel, mode)?
+        for c in 0..cols { out[r * cols + c] = f[c] }
+    }
+    move out
+}
+
+priv fn apply_cols(a: [f64], rows: u64, cols: u64, kernel: [f64], mode: Boundary) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = [0.0 for _ in 0..rows * cols]
+    for c in 0..cols {
+        let col: Vec<f64> = [a[r * cols + c] for r in 0..rows]
+        let f = convolve1d(col, kernel, mode)?
+        for r in 0..rows { out[r * cols + c] = f[r] }
+    }
+    move out
+}
+
+/// Separable 2-D Gaussian filter (`scipy.ndimage.gaussian_filter`).
+pub fn gaussian_filter2d(img: arr.Array<f64>, sigma: f64, mode: Boundary = .Reflect) -> arr.Array<f64> fails { Error, arr.Error } {
+    let sh = img.shape().to_vec()
+    need(sh.len() == 2, "img")?
+    let k = gaussian_kernel1d(sigma, 0)?
+    let tmp = apply_rows(img.values(), sh[0], sh[1], k, mode)?
+    let out = apply_cols(tmp, sh[0], sh[1], k, mode)?
+    arr.from_vec(out, sh)?
+}
+
+/// Separable 2-D box-mean filter (`scipy.ndimage.uniform_filter`).
+pub fn uniform_filter2d(img: arr.Array<f64>, size: u64, mode: Boundary = .Reflect) -> arr.Array<f64> fails { Error, arr.Error } {
+    let sh = img.shape().to_vec()
+    need(sh.len() == 2 && size > 0, "img")?
+    let k: Vec<f64> = [1.0 / size.to_f64() for _ in 0..size]
+    let tmp = apply_rows(img.values(), sh[0], sh[1], k, mode)?
+    let out = apply_cols(tmp, sh[0], sh[1], k, mode)?
+    arr.from_vec(out, sh)?
+}
+
+/// 2-D Sobel gradient along columns (axis=1) matching `scipy.ndimage.sobel(img, axis=1)`.
+pub fn sobel_x(img: arr.Array<f64>, mode: Boundary = .Reflect) -> arr.Array<f64> fails { Error, arr.Error } {
+    let sh = img.shape().to_vec()
+    need(sh.len() == 2, "img")?
+    let tmp = apply_cols(img.values(), sh[0], sh[1], [1.0, 2.0, 1.0], mode)?
+    let out = apply_rows(tmp, sh[0], sh[1], [1.0, 0.0, -1.0], mode)?
+    arr.from_vec<f64>(out, sh)?
+}
+
+/// 2-D Sobel gradient along rows (axis=0) matching `scipy.ndimage.sobel(img, axis=0)`.
+pub fn sobel_y(img: arr.Array<f64>, mode: Boundary = .Reflect) -> arr.Array<f64> fails { Error, arr.Error } {
+    let sh = img.shape().to_vec()
+    need(sh.len() == 2, "img")?
+    let tmp = apply_rows(img.values(), sh[0], sh[1], [1.0, 2.0, 1.0], mode)?
+    let out = apply_cols(tmp, sh[0], sh[1], [1.0, 0.0, -1.0], mode)?
+    arr.from_vec<f64>(out, sh)?
+}
+
+priv fn med_of(mut vals: Vec<f64>) -> f64 {
+    std.slice.sort_by(mut vals) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = vals.len()
+    if n % 2 == 1 { vals[n / 2] } else { 0.5 * (vals[n / 2 - 1] + vals[n / 2]) }
+}
+
+/// 1-D median filter (`scipy.ndimage.median_filter`).
+pub fn median_filter1d(x: [f64], size: u64, mode: Boundary = .Reflect) -> Vec<f64> fails { Error } {
+    need(size > 0, "size")?
+    let n = x.len()
+    let half = (size / 2).to_i64()
+    let out: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..n {
+        let win: Vec<f64> = []
+        for j in 0..size {
+            let pos = i.to_i64() + j.to_i64() - half
+            let v = match sample_index(pos, n, mode) { .Some(idx) => x[idx], .None => 0.0 }
+            win.push(v)
+        }
+        out[i] = med_of(mut win)
+    }
+    move out
+}
+
+/// 2-D median filter (`scipy.ndimage.median_filter`).
+pub fn median_filter2d(img: arr.Array<f64>, size: u64, mode: Boundary = .Reflect) -> arr.Array<f64> fails { Error, arr.Error } {
+    let sh = img.shape().to_vec()
+    need(sh.len() == 2 && size > 0, "img")?
+    let rows = sh[0]
+    let cols = sh[1]
+    let half = (size / 2).to_i64()
+    let src = img.values()
+    let out: Vec<f64> = [0.0 for _ in 0..rows * cols]
+    for r in 0..rows {
+        for c in 0..cols {
+            let win: Vec<f64> = []
+            for dr in 0..size {
+                for dc in 0..size {
+                    let sr = sample_index(r.to_i64() + dr.to_i64() - half, rows, mode)
+                    let sc = sample_index(c.to_i64() + dc.to_i64() - half, cols, mode)
+                    let v = match (sr, sc) { (.Some(rr), .Some(cc)) => src[rr * cols + cc], _ => 0.0 }
+                    win.push(v)
+                }
+            }
+            out[r * cols + c] = med_of(mut win)
+        }
+    }
+    arr.from_vec(out, sh)?
+}

@@ -230,3 +230,66 @@ pub fn mannwhitneyu(a: [f64], b: [f64]) -> (f64, f64) fails { Error } {
     let z = (u1 - mu).abs() / sigma
     (u1, 2.0 * (1.0 - norm_cdf(z)))
 }
+
+/// Asymptotic Kolmogorov survival probability `P(sqrt(n) D_n >= x)` via alternating series.
+priv fn ks_survival(lam: f64) -> f64 {
+    if lam <= 0.0 { return 1.0 }
+    let sum: f64 = 0.0
+    let sign = 1.0
+    for k in 1u64..100 {
+        let kf = k.to_f64()
+        let term = 2.0 * sign * (-2.0 * kf * kf * lam * lam).exp()
+        sum += term
+        if term.abs() < 1e-12 { break }
+        sign = -sign
+    }
+    std.f64.max(std.f64.min(sum, 1.0), 0.0)
+}
+
+/// One-sample Kolmogorov-Smirnov goodness-of-fit test returning `(statistic, approx_p_value)`.
+pub fn ks_1samp(x: [f64], cdf: f64 -> f64) -> (f64, f64) fails { Error } {
+    need(!x.is_empty(), "x")?
+    let s = x.to_vec()
+    std.slice.sort_by(mut s) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = s.len().to_f64()
+    let d: f64 = 0.0
+    for i in 0..s.len() {
+        let f = cdf(s[i])
+        let d_plus = (i + 1).to_f64() / n - f
+        let d_minus = f - i.to_f64() / n
+        d = std.f64.max(d, std.f64.max(d_plus, d_minus))
+    }
+    let en = n.sqrt()
+    let lam = (en + 0.12 + 0.11 / en) * d
+    (d, ks_survival(lam))
+}
+
+/// Kendall's tau-b rank correlation coefficient and asymptotic two-sided p-value.
+pub fn kendalltau(x: [f64], y: [f64]) -> (f64, f64) fails { Error } {
+    let n = x.len()
+    same_len(n, y.len())?
+    need(n >= 2, "x")?
+    let conc: f64 = 0.0
+    let disc: f64 = 0.0
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    for i in 0..n {
+        for j in i + 1..n {
+            let dx = x[i] - x[j]
+            let dy = y[i] - y[j]
+            if dx == 0.0 && dy == 0.0 { continue }
+            if dx == 0.0 { tx += 1.0 }
+            else if dy == 0.0 { ty += 1.0 }
+            else if dx * dy > 0.0 { conc += 1.0 }
+            else { disc += 1.0 }
+        }
+    }
+    let n0 = 0.5 * n.to_f64() * (n - 1).to_f64()
+    let denom = ((n0 - tx) * (n0 - ty)).sqrt()
+    if denom == 0.0 { return (std.f64.NAN, std.f64.NAN) }
+    let tau = (conc - disc) / denom
+    let nf = n.to_f64()
+    let var = (2.0 * (2.0 * nf + 5.0)) / (9.0 * nf * (nf - 1.0))
+    let z = tau.abs() / var.sqrt()
+    (tau, 2.0 * (1.0 - norm_cdf(z)))
+}

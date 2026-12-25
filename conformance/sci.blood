@@ -74,6 +74,62 @@ fn check_scipy(line: str) -> Verdict fails { std.Malformed, sci.Error } {
         "blackman" => sci.blackman(real(p[0])?.to_u64()),
         "bartlett" => sci.bartlett(real(p[0])?.to_u64()),
         "kaiser" => sci.kaiser(real(p[0])?.to_u64(), real(p[1])?),
+        "linprog" => {
+            let m = real(p[0])?.to_u64()
+            let n = real(p[1])?.to_u64()
+            let mat = try { arr.from_vec<f64>(arrs[1].clone(), [m, n])? } catch { _ => fail sci.Error.BadArgument { name: "a_ub" } }
+            let res = sci.linprog(a, mat, arrs[2])?
+            if !res.success { return .Different }
+            // Check primal feasibility (A x <= b, x >= 0) and exact optimal objective value.
+            for j in 0..n { if res.x[j] < -tol { return .Different } }
+            for i in 0..m {
+                let lhs: f64 = 0.0
+                for j in 0..n { lhs += arrs[1][i * n + j] * res.x[j] }
+                if lhs > arrs[2][i] + tol { return .Different }
+            }
+            return if (res.fun - want[want.len() - 1]).abs() <= tol { .Same } else { .Different }
+        }
+        "savgol_coeffs" => {
+            let w = real(p[0])?.to_u64()
+            let poly = real(p[1])?.to_u64()
+            let d = real(p[2])?.to_u64()
+            try { sci.savgol_coeffs(w, poly, d)? } catch { _ => fail sci.Error.BadArgument { name: "savgol" } }
+        }
+        "savgol_filter" => {
+            let w = real(p[0])?.to_u64()
+            let poly = real(p[1])?.to_u64()
+            try { sci.savgol_filter(a, w, poly)? } catch { _ => fail sci.Error.BadArgument { name: "savgol" } }
+        }
+        "gaussian_filter1d" => sci.gaussian_filter1d(a, real(p[0])?)?,
+        "median_filter1d" => sci.median_filter1d(a, real(p[0])?.to_u64())?,
+        "gaussian_filter2d" => {
+            let r = real(p[0])?.to_u64(); let c = real(p[1])?.to_u64(); let sig = real(p[2])?
+            try { sci.gaussian_filter2d(arr.from_vec<f64>(a.clone(), [r, c])?, sig)?.values().to_vec() } catch { _ => fail sci.Error.BadArgument { name: "img" } }
+        }
+        "uniform_filter2d" => {
+            let r = real(p[0])?.to_u64(); let c = real(p[1])?.to_u64(); let sz = real(p[2])?.to_u64()
+            try { sci.uniform_filter2d(arr.from_vec<f64>(a.clone(), [r, c])?, sz)?.values().to_vec() } catch { _ => fail sci.Error.BadArgument { name: "img" } }
+        }
+        "sobel_x" => {
+            let r = real(p[0])?.to_u64(); let c = real(p[1])?.to_u64()
+            try { sci.sobel_x(arr.from_vec<f64>(a.clone(), [r, c])?, .Nearest)?.values().to_vec() } catch { _ => fail sci.Error.BadArgument { name: "img" } }
+        }
+        "sobel_y" => {
+            let r = real(p[0])?.to_u64(); let c = real(p[1])?.to_u64()
+            try { sci.sobel_y(arr.from_vec<f64>(a.clone(), [r, c])?, .Nearest)?.values().to_vec() } catch { _ => fail sci.Error.BadArgument { name: "img" } }
+        }
+        "median_filter2d" => {
+            let r = real(p[0])?.to_u64(); let c = real(p[1])?.to_u64(); let sz = real(p[2])?.to_u64()
+            try { sci.median_filter2d(arr.from_vec<f64>(a.clone(), [r, c])?, sz)?.values().to_vec() } catch { _ => fail sci.Error.BadArgument { name: "img" } }
+        }
+        "kendalltau" => { let (t, _) = sci.kendalltau(a, arrs[1])?; [t] }
+        "ks_1samp" => { let (d, _) = sci.ks_1samp(a) { z => sci.norm_cdf(z) }?; [d] }
+        "welch" => {
+            let (f, pxx) = sci.welch(a, real(p[0])?, real(p[1])?.to_u64())?
+            let out = f.clone()
+            for v in pxx { out.push(v) }
+            move out
+        }
         _ => return .Unknown,
     }
     if same_numbers(want, got, tol) { .Same } else { .Different }

@@ -138,3 +138,48 @@ test "spatial, sparse csr, cg, pchip, rk45 and rank stats" {
     let (u, _) = mannwhitneyu([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])?
     assert close(u, 0.0, 1e-12)
 }
+
+test "linprog, savgol, welch, ndimage, ks_1samp and kendalltau" {
+    // min -x - 2y s.t. x + y <= 4, x <= 2, y <= 3, x,y >= 0 -> (1, 3), fun = -7
+    let a = arr.from_vec<f64>([1.0, 1.0, 1.0, 0.0, 0.0, 1.0], [3, 2])?
+    let lp = linprog([-1.0, -2.0], a, [4.0, 2.0, 3.0])?
+    assert lp.success && lp.status == 0
+    assert close(lp.x[0], 1.0, 1e-9) && close(lp.x[1], 3.0, 1e-9) && close(lp.fun, -7.0, 1e-9)
+    // Two-phase with negative RHS: min x + y s.t. -x - y <= -2 (x + y >= 2), x <= 3, y <= 3
+    let a2 = arr.from_vec<f64>([-1.0, -1.0, 1.0, 0.0, 0.0, 1.0], [3, 2])?
+    let lp2 = linprog([1.0, 1.0], a2, [-2.0, 3.0, 3.0])?
+    assert lp2.success && close(lp2.fun, 2.0, 1e-9)
+    // Infeasible LP: x <= 1 and -x <= -2 (x >= 2)
+    let a_inf = arr.from_vec<f64>([1.0, -1.0], [2, 1])?
+    let lp_inf = linprog([1.0], a_inf, [1.0, -2.0])?
+    assert !lp_inf.success && lp_inf.status == 2
+    // Savitzky-Golay reproduces a quadratic exactly
+    let quad: Vec<f64> = [i.to_f64() * i.to_f64() for i in 0u64..9]
+    let sg = savgol_filter(quad, 5, 2)?
+    for i in 2u64..7 { assert close(sg[i], quad[i], 1e-9) }
+    // Welch PSD peaks at the injected cosine frequency (bin 4 of 32 at fs=32 Hz -> 4 Hz)
+    let sig: Vec<f64> = [(2.0 * std.f64.PI * 4.0 * i.to_f64() / 32.0).cos() for i in 0u64..128]
+    let (freqs, psd) = welch(sig, 32.0, 32)?
+    let peak: u64 = 0
+    for k in 1..psd.len() { if psd[k] > psd[peak] { peak = k } }
+    assert close(freqs[peak], 4.0, 1e-12)
+    // ndimage filters
+    let g1 = gaussian_filter1d([5.0, 5.0, 5.0, 5.0, 5.0], 1.0)?
+    for v in g1 { assert close(v, 5.0, 1e-9) }
+    let med = median_filter1d([1.0, 100.0, 2.0, 3.0, 4.0], 3)?
+    assert close(med[1], 2.0, 1e-12)
+    let ramp = arr.from_vec<f64>([0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0], [3, 3])?
+    let sx = sobel_x(ramp, .Nearest)?
+    assert close(sx.values()[4], 8.0, 1e-12)
+    let u2 = uniform_filter2d(ramp, 3, .Nearest)?
+    assert close(u2.values()[4], 1.0, 1e-12)
+    let g2 = gaussian_filter2d(arr.from_vec<f64>([3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0], [3, 3])?, 1.0)?
+    assert close(g2.values()[4], 3.0, 1e-9)
+    // ks_1samp & kendalltau
+    let (kd, kp) = ks_1samp([-1.0, -0.5, 0.0, 0.5, 1.0]) { z => norm_cdf(z) }?
+    assert kd < 0.3 && kp > 0.5
+    let (tau, _) = kendalltau([1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0])?
+    assert close(tau, 1.0, 1e-12)
+    let (taur, _) = kendalltau([1.0, 2.0, 3.0, 4.0], [40.0, 30.0, 20.0, 10.0])?
+    assert close(taur, -1.0, 1e-12)
+}

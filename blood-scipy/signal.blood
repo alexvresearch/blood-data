@@ -158,3 +158,89 @@ pub fn find_peaks(x: [f64], height: f64 = -1e308, distance: u64 = 1) -> Vec<u64>
     kept.sort()
     move kept
 }
+
+// --- Savitzky-Golay filter & Welch PSD ---
+
+/// Computes Savitzky-Golay FIR filter coefficients (`scipy.signal.savgol_coeffs`) for odd
+/// `window_length` and polynomial order `polyorder < window_length`.
+pub fn savgol_coeffs(window_length: u64, polyorder: u64, deriv: u64 = 0, delta: f64 = 1.0) -> Vec<f64> fails { Error, arr.Error } {
+    need(window_length % 2 == 1 && polyorder < window_length && deriv <= polyorder && delta > 0.0, "savgol")?
+    let half = (window_length / 2).to_i64()
+    let p = polyorder + 1
+    // Normal matrix A = V^T V where V[i, k] = (i - half)^k.
+    let ata: Vec<f64> = [0.0 for _ in 0..p * p]
+    for i in 0..window_length {
+        let t = (i.to_i64() - half).to_f64()
+        let pw: Vec<f64> = [1.0 for _ in 0..p]
+        for k in 1..p { pw[k] = pw[k - 1] * t }
+        for r in 0..p {
+            for c in 0..p { ata[r * p + c] += pw[r] * pw[c] }
+        }
+    }
+    let rhs: Vec<f64> = [0.0 for _ in 0..p]
+    let fact: f64 = 1.0
+    for k in 2..deriv + 1 { fact *= k.to_f64() }
+    rhs[deriv] = fact / delta.pow(deriv.to_f64())
+    let coeff_poly = arr.solve(arr.from_vec(ata, [p, p])?, arr.from_vec(rhs, [p])?)?.values().to_vec()
+    let h: Vec<f64> = [0.0 for _ in 0..window_length]
+    for i in 0..window_length {
+        let t = (half - i.to_i64()).to_f64()
+        let val: f64 = 0.0
+        let tp: f64 = 1.0
+        for k in 0..p { val += coeff_poly[k] * tp; tp *= t }
+        h[i] = val
+    }
+    move h
+}
+
+/// Applies a Savitzky-Golay smoothing/derivative filter with nearest-edge padding.
+pub fn savgol_filter(x: [f64], window_length: u64, polyorder: u64, deriv: u64 = 0, delta: f64 = 1.0) -> Vec<f64> fails { Error, arr.Error } {
+    let n = x.len()
+    need(n >= window_length, "x")?
+    let h = savgol_coeffs(window_length, polyorder, deriv, delta)?
+    let half = (window_length / 2).to_i64()
+    let out: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..n {
+        let acc: f64 = 0.0
+        for j in 0..window_length {
+            let idx = i.to_i64() + j.to_i64() - half
+            let clamped = if idx < 0 { 0 } else if idx >= n.to_i64() { n - 1 } else { idx.to_u64() }
+            acc += x[clamped] * h[window_length - 1 - j]
+        }
+        out[i] = acc
+    }
+    move out
+}
+
+/// Estimates power spectral density via Welch's method using a Hann window and 50% overlap.
+/// Returns `(freqs, psd)` for frequencies `0..=fs/2`.
+pub fn welch(x: [f64], fs: f64 = 1.0, nperseg: u64 = 256) -> (Vec<f64>, Vec<f64>) fails { Error } {
+    need(fs > 0.0 && nperseg >= 2 && x.len() >= nperseg, "welch")?
+    // SciPy's welch uses a periodic Hann window (sym=False).
+    let win: Vec<f64> = [0.5 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / nperseg.to_f64()).cos() for i in 0..nperseg]
+    let win_pow: f64 = 0.0
+    for w in win { win_pow += w * w }
+    let step = nperseg / 2
+    let nfreqs = nperseg / 2 + 1
+    let psd: Vec<f64> = [0.0 for _ in 0..nfreqs]
+    let nseg: u64 = 0
+    let start: u64 = 0
+    while start + nperseg <= x.len() {
+        let seg: Vec<f64> = [x[start + i] for i in 0..nperseg]
+        let mean: f64 = 0.0
+        for v in seg { mean += v }
+        mean /= nperseg.to_f64()
+        let windowed: Vec<f64> = [(seg[i] - mean) * win[i] for i in 0..nperseg]
+        let spec = rfft(windowed)
+        for k in 0..nfreqs {
+            let p = (spec[k].re * spec[k].re + spec[k].im * spec[k].im) / (fs * win_pow)
+            let scale = if k == 0 || (nperseg % 2 == 0 && k == nperseg / 2) { 1.0 } else { 2.0 }
+            psd[k] += scale * p
+        }
+        nseg += 1
+        start += step
+    }
+    let freqs: Vec<f64> = [k.to_f64() * fs / nperseg.to_f64() for k in 0..nfreqs]
+    let out_psd: Vec<f64> = [p / nseg.to_f64() for p in psd]
+    (move freqs, move out_psd)
+}

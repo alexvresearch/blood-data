@@ -10,7 +10,7 @@ recorded from the original.
 | [`df`](blood-frame) | pandas 3.1.2 | 51,474 of 51,474 |
 | [`learn`](blood-learn) | scikit-learn 1.10.0 | 8,948 of 8,948 |
 | [`torch`](blood-torch) | PyTorch 2.16.0, on the CPU | 4,906 of 4,906, in single and in double precision |
-| [`sci`](blood-scipy) | SciPy 1.18.1 (special, optimize, integrate, interpolate, fft/signal, stats, spatial, sparse) | 1,122 of 1,122 |
+| [`sci`](blood-scipy) | SciPy 1.18.1 (special, optimize/linprog, integrate, interpolate, fft/signal, ndimage, stats, spatial, sparse) | 1,226 of 1,226 |
 | [`llm`](blood-llm) | Decoder-only LLM primitives (BPE, RoPE, GQA, SwiGLU, KV cache, beam search, sampling) | 6 tests |
 
 The ports are unofficial and unfinished; [how much is there](#how-much-is-there) counts what is

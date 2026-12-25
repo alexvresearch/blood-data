@@ -115,6 +115,6 @@ test "every recorded SciPy result is reproduced" {
             if check_scipy(line)? != Verdict.Same { std.sys.Stdio.write_out("$line\n")?; assert false }
             same = same + 1
         }
-        assert same == 1122
+        assert same == 1226
     }
 }

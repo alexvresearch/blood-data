@@ -1,0 +1,138 @@
+/// `scipy.optimize.linprog`: two-phase Simplex solver for linear programs
+/// `min c^T x` subject to `A_ub x <= b_ub, x >= 0`.
+namespace sci
+
+pub struct LinprogResult {
+    pub x: Vec<f64>,
+    pub fun: f64,
+    pub success: bool,
+    pub status: u64,
+    pub nit: u64,
+}
+
+priv fn pivot(mut tab: Vec<f64>, rows: u64, cols: u64, pr: u64, pc: u64) {
+    let pv = tab[pr * cols + pc]
+    for j in 0..cols { tab[pr * cols + j] /= pv }
+    for i in 0..rows {
+        if i == pr { continue }
+        let factor = tab[i * cols + pc]
+        if factor == 0.0 { continue }
+        for j in 0..cols { tab[i * cols + j] -= factor * tab[pr * cols + j] }
+    }
+}
+
+/// Runs simplex iterations on the objective row `rows - 1` using Bland's anti-cycling rule.
+priv fn simplex_phase(
+    mut tab: Vec<f64>, mut basis: Vec<u64>, rows: u64, cols: u64, n_vars: u64, max_iter: u64,
+) -> (u64, u64) {
+    let m = rows - 1
+    let rhs = cols - 1
+    let eps = 1e-10
+    let nit: u64 = 0
+    while nit < max_iter {
+        let enter: Option<u64> = .None
+        for j in 0..n_vars {
+            if tab[m * cols + j] < -eps { enter = .Some(j); break }
+        }
+        let pc = match enter { .Some(j) => j, .None => return (0, nit) }
+        let leave: Option<u64> = .None
+        let best_ratio = std.f64.INFINITY
+        for i in 0..m {
+            let aij = tab[i * cols + pc]
+            if aij > eps {
+                let ratio = tab[i * cols + rhs] / aij
+                if ratio < best_ratio - eps || ((ratio - best_ratio).abs() <= eps && match leave { .Some(li) => basis[i] < basis[li], .None => true }) {
+                    best_ratio = ratio
+                    leave = .Some(i)
+                }
+            }
+        }
+        let pr = match leave { .Some(i) => i, .None => return (3, nit) }
+        pivot(mut tab, rows, cols, pr, pc)
+        basis[pr] = pc
+        nit += 1
+    }
+    (1, nit)
+}
+
+/// Solves `min c^T x` subject to `A_ub x <= b_ub, x >= 0` via the two-phase Simplex algorithm.
+/// Status codes match SciPy: `0` optimal, `1` iteration limit, `2` infeasible, `3` unbounded.
+pub fn linprog(
+    c: [f64], a_ub: arr.Array<f64>, b_ub: [f64], max_iter: u64 = 10000,
+) -> LinprogResult fails { Error } {
+    let shape = a_ub.shape().to_vec()
+    need(shape.len() == 2, "a_ub")?
+    let m = shape[0]
+    let n = shape[1]
+    need(c.len() == n, "c")?
+    need(b_ub.len() == m, "b_ub")?
+    let av = a_ub.values()
+    // Identify rows with negative RHS needing artificial variables.
+    let art_rows: Vec<u64> = [i for i in 0..m if b_ub[i] < 0.0]
+    let na = art_rows.len()
+    let total_vars = n + m + na
+    let cols = total_vars + 1
+    let rows = m + 1
+    let tab: Vec<f64> = [0.0 for _ in 0..rows * cols]
+    let basis: Vec<u64> = [0 for _ in 0..m]
+    let a_idx: u64 = 0
+    for i in 0..m {
+        let sign = if b_ub[i] < 0.0 { -1.0 } else { 1.0 }
+        for j in 0..n { tab[i * cols + j] = sign * av[i * n + j] }
+        tab[i * cols + n + i] = sign
+        tab[i * cols + total_vars] = sign * b_ub[i]
+        if b_ub[i] < 0.0 {
+            let ac = n + m + a_idx
+            tab[i * cols + ac] = 1.0
+            basis[i] = ac
+            a_idx += 1
+        } else {
+            basis[i] = n + i
+        }
+    }
+    let nit: u64 = 0
+    if na > 0 {
+        for k in 0..na { tab[m * cols + n + m + k] = 1.0 }
+        for i in art_rows {
+            for j in 0..cols { tab[m * cols + j] -= tab[i * cols + j] }
+        }
+        let (st1, it1) = simplex_phase(mut tab, mut basis, rows, cols, total_vars, max_iter)
+        nit += it1
+        if st1 != 0 || tab[m * cols + total_vars] < -1e-7 {
+            return LinprogResult { x: [0.0 for _ in 0..n], fun: 0.0, success: false, status: 2, nit }
+        }
+        // Pivot any remaining artificial variable out of the basis if possible.
+        for i in 0..m {
+            if basis[i] >= n + m {
+                for j in 0..n + m {
+                    if tab[i * cols + j].abs() > 1e-10 {
+                        pivot(mut tab, rows, cols, i, j)
+                        basis[i] = j
+                        break
+                    }
+                }
+            }
+        }
+    }
+    // Phase II: install true objective row and price out basic variables.
+    for j in 0..cols { tab[m * cols + j] = 0.0 }
+    for j in 0..n { tab[m * cols + j] = c[j] }
+    for i in 0..m {
+        let bv = basis[i]
+        if bv < n {
+            let cb = c[bv]
+            if cb != 0.0 {
+                for j in 0..cols { tab[m * cols + j] -= cb * tab[i * cols + j] }
+            }
+        }
+    }
+    let (st2, it2) = simplex_phase(mut tab, mut basis, rows, cols, n + m, max_iter)
+    nit += it2
+    let x: Vec<f64> = [0.0 for _ in 0..n]
+    for i in 0..m {
+        if basis[i] < n { x[basis[i]] = std.f64.max(tab[i * cols + total_vars], 0.0) }
+    }
+    let fun: f64 = 0.0
+    for j in 0..n { fun += c[j] * x[j] }
+    LinprogResult { x: move x, fun, success: st2 == 0, status: st2, nit }
+}

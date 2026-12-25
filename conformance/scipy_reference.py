@@ -126,6 +126,45 @@ def main():
         case("blackman", [m], [], signal.windows.blackman(m), 1e-10)
         case("bartlett", [m], [], signal.windows.bartlett(m), 1e-10)
         case("kaiser", [m, "3.5"], [], signal.windows.kaiser(m, 3.5), 1e-6)
+    # --- linprog, savgol, welch, ndimage, kendalltau, ks_1samp ---
+    from scipy import optimize, ndimage
+    lps = [
+        ([-1.0, -2.0], [[1.0, 1.0], [1.0, 0.0], [0.0, 1.0]], [4.0, 2.0, 3.0]),
+        ([-3.0, -5.0], [[1.0, 0.0], [0.0, 2.0], [3.0, 2.0]], [4.0, 12.0, 18.0]),
+        ([1.0, 1.0], [[-1.0, -1.0], [1.0, 0.0], [0.0, 1.0]], [-2.0, 3.0, 3.0]),
+        ([-2.0, -3.0, -4.0], [[3.0, 2.0, 1.0], [2.0, 5.0, 3.0]], [10.0, 15.0]),
+        ([2.0, 3.0], [[-1.0, -2.0], [-2.0, -1.0]], [-4.0, -5.0]),
+    ]
+    for c, a_ub, b_ub in lps:
+        res = optimize.linprog(c, A_ub=a_ub, b_ub=b_ub, method="highs")
+        flat = [v for row in a_ub for v in row]
+        case("linprog", [len(a_ub), len(c)], [c, flat, b_ub], list(res.x) + [float(res.fun)], 1e-7)
+    for wlen, poly, deriv in [(5, 2, 0), (7, 2, 0), (7, 3, 1), (9, 3, 2)]:
+        case("savgol_coeffs", [wlen, poly, deriv], [], signal.savgol_coeffs(wlen, poly, deriv=deriv, use="conv"), 1e-9)
+    for _ in range(10):
+        x = rng.normal(size=12)
+        case("savgol_filter", [5, 2], [x], signal.savgol_filter(x, 5, 2, mode="nearest"), 1e-9)
+        case("gaussian_filter1d", ["1.2"], [x], ndimage.gaussian_filter1d(x, 1.2, mode="reflect"), 1e-9)
+        case("median_filter1d", [3], [x], ndimage.median_filter(x, size=3, mode="reflect"), 1e-9)
+    for _ in range(8):
+        img = rng.normal(size=(5, 6))
+        flat = img.ravel()
+        case("gaussian_filter2d", [5, 6, "1.0"], [flat], ndimage.gaussian_filter(img, 1.0, mode="reflect").ravel(), 1e-9)
+        case("uniform_filter2d", [5, 6, 3], [flat], ndimage.uniform_filter(img, size=3, mode="reflect").ravel(), 1e-9)
+        case("sobel_x", [5, 6], [flat], ndimage.sobel(img, axis=1, mode="nearest").ravel(), 1e-9)
+        case("sobel_y", [5, 6], [flat], ndimage.sobel(img, axis=0, mode="nearest").ravel(), 1e-9)
+        case("median_filter2d", [5, 6, 3], [flat], ndimage.median_filter(img, size=3, mode="reflect").ravel(), 1e-9)
+    for _ in range(10):
+        x = rng.normal(size=15)
+        y = rng.normal(size=15)
+        kt = stats.kendalltau(x, y, variant="b")
+        case("kendalltau", [], [x, y], [kt.statistic], 1e-9)
+        ks = stats.ks_1samp(x, stats.norm.cdf)
+        case("ks_1samp", [], [x], [ks.statistic], 1e-9)
+    for _ in range(5):
+        sig = rng.normal(size=64)
+        f, pxx = signal.welch(sig, fs=16.0, window="hann", nperseg=16, noverlap=8, scaling="density")
+        case("welch", ["16.0", 16], [sig], list(f) + list(pxx), 1e-8)
     print("\n".join(OUT))
 
 
